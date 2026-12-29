@@ -1541,7 +1541,7 @@ spec fn audit_path(fs:Seq<Function>,bytes:Seq<u8>,rust:Seq<u8>,split:usize,
 
 // The successful audit and host projection concern the same complete file.
 #[verifier::spinoff_prover]
-fn from_audit<'a,E,C:FnOnce(&'a [u8])->Result<(),E>>(fs:&[Function],bytes:&[u8],end:&ReplayStart,
+fn from_audit<'a,E,C:FnOnce(&'a [u8])->Result<render::RuntimeRun,E>>(fs:&[Function],bytes:&[u8],end:&ReplayStart,
         Ghost(rust):Ghost<Seq<u8>>,Ghost(split):Ghost<usize>,Ghost(nodes):Ghost<Seq<u8>>,
         Ghost(seal):Ghost<Option<Seal>>,Ghost(check):Ghost<C>)->(machine:H)
     requires bytes@.len()<=524288,

@@ -286,7 +286,7 @@ pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> 
     Ok(report(root, seal, fuel, observe))
 }
 
-// verus-boundary cde073e2ce0d22a345238081f622b1864c3877640cb5a3fd926a01fe7f3bb89f 传入宿主运行时投影检查，联合审计成功后汇总统计，保留核心和运行时首错。
+// verus-boundary eec175c8cbb81f3ac8d70c33efb72a7b81696ea7d5a104daf1094462da15e427 传入原宿主投影准备并消费同次联合审计，按原优先次序报告核心、宿主和 run 末段拒绝。
 pub(super) fn audit(functions: &[Function], bytes: &[u8], rust: &[u8], split: usize, nodes: &[u8])
     -> Result<Run>
 {
@@ -294,10 +294,13 @@ pub(super) fn audit(functions: &[Function], bytes: &[u8], rust: &[u8], split: us
     let mut observe = RunObserver::default();
     let error = match procedure_render::audit_with_runtime(
         functions, bytes, super::ARTIFACT_LIMIT, rust, split, nodes, TICK_LIMIT, &mut observe,
-        super::check_runtime,
+        super::prepare_runtime,
     ) {
         Ok((root, seal)) => return Ok(report(root, seal, TICK_LIMIT, observe)),
         Err(RuntimeAuditError::Runtime(e)) => return Err(e),
+        Err(RuntimeAuditError::Run(run, first)) => {
+            return Err(super::runtime_run_error(&rust[..split], &run, first));
+        },
         Err(RuntimeAuditError::Core(e)) => e,
     };
     match error {

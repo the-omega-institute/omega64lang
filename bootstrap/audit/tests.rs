@@ -4,11 +4,15 @@ use super::{audit, compare, source};
 const PUBLISH: &str = "fn publish(&mut self,)->u64{\n";
 const IO_CHECK: &str = "fn io_check(&mut self,mut r0:u64,)->u64{\n";
 
+fn project_run_text(source: &str) -> Result<String, String> {
+    Ok(String::from_utf8(super::project_run(source)?).unwrap())
+}
+
 fn runtime_tail() -> String {
     let source = include_str!("../../crates/omega64lang-core/src/procedure_render/buffers.rs");
     let binary = include_str!("../../crates/omega64lang-core/src/procedure_render/binary.rs");
     super::project_publish(source).unwrap() + &super::project_launch(source).unwrap()
-        + &super::project_run(binary).unwrap()
+        + &project_run_text(binary).unwrap()
 }
 
 const SELF: &[u8] = br#"fn main | : `program.rs` 1 save `program.nodes` 1 save 0 ;
@@ -403,14 +407,18 @@ fn audit_checks_nodes_after_a_matching_rust_output() {
     let changed = method.replacen("a^b", "a|b", 1);
     let numbers = bootstrap_numbers();
     let save = "`program.nodes` nodes save";
-    for (body, replacement, expected) in [
-        (&method, save, None),
-        (&method, "", Some("replay did not save program.nodes")),
-        (&method, "`program.nodes` buf save", Some("replay -> program.nodes: line 1, byte 0: expected EOF,")),
-        (&changed, save, Some("program.rs H::binary: line ")),
+    for (body, replacement, expected, wrong_run) in [
+        (&method, save, None, false),
+        (&method, "", Some("replay did not save program.nodes"), false),
+        (&method, "`program.nodes` buf save", Some("replay -> program.nodes: line 1, byte 0: expected EOF,"), false),
+        (&changed, save, Some("program.rs H::binary: line "), false),
+        (&method, save, Some("program.rs H::run: line "), true),
     ] {
         let state = super::STATE;
         let tail = runtime_tail();
+        let expected_files = "files: Default::default(),";
+        let wrong_files = "files: Default::default();";
+        let tail = if wrong_run { tail.replacen(expected_files, wrong_files, 1) } else { tail };
         let prefix = format!("{numbers}{state}impl H{{\n{stack}{charge}{fresh}{text}{io}{read}{handle}{cells}{append}{formatting}{packing}{saving}{body}{arm}{tail}");
         let compiler = compiler.replacen("rust runtime drop", &format!("rust @{prefix}@ cat"), 1);
         let text = format!("{}fn main | : 1 compile_self ;\n", compiler.replacen(save, replacement, 1));
@@ -419,21 +427,28 @@ fn audit_checks_nodes_after_a_matching_rust_output() {
         let (user, nodes) = source::render(&program, input, super::ARTIFACT_LIMIT).unwrap();
         let rust = [prefix.as_bytes(), &user].concat();
         let result = audit(input, &rust, &nodes);
-        if body == &changed {
+        if body == &changed || wrong_run {
             let mut bad_nodes = nodes.clone();
             bad_nodes[0] = b'9';
             let error = audit(input, &rust, &bad_nodes).err().unwrap();
             assert_eq!(error, "source -> program.nodes: line 1, byte 0: expected 0x30, got 0x39");
+        }
 
+        if body == &changed {
             // Core replay must reject the same runtime-prefix mutation before
             // its result can be consumed as an H-state witness.
             let replay_error = super::replay::audit(&program, input, &rust, prefix.len(), &nodes)
                 .err().expect("runtime prefix mutation must fail the replay bridge");
             assert!(replay_error.starts_with("program.rs H::binary: line "), "{replay_error}");
         }
-        if let Some(prefix) = expected {
+        if let Some(subject) = expected {
             let err = result.err().unwrap();
-            assert!(err.starts_with(prefix), "{err}");
+            assert!(err.starts_with(subject), "{err}");
+            if wrong_run {
+                let byte = prefix.find(wrong_files).unwrap() + wrong_files.len() - 1;
+                let line = prefix.as_bytes()[..byte].iter().filter(|&&b| b == b'\n').count() + 1;
+                assert_eq!(err, format!("program.rs H::run: line {line}, byte {byte}: expected 0x2c, got 0x3b"));
+            }
         } else {
             let run = result.unwrap();
             assert_eq!(run.files.nodes, Some(nodes));
@@ -2237,6 +2252,79 @@ fn main | : `program.rs` `saved` save `program.nodes` 1 save 0 0 plus relay plus
     }
 
     #[test]
+    fn joint_audit_rejects_a_run_receipt_from_another_record() {
+        use omega64lang_core::procedure_render::{RuntimeAuditError, RuntimeRun};
+
+        let compiler = concat!(
+            include_str!("../predicates.o64"),
+            include_str!("../words.o64"),
+            include_str!("../self.o64"),
+            include_str!("../compile.o64"),
+        );
+        let binary = include_str!("../../crates/omega64lang-core/src/procedure_render/binary.rs");
+        let canonical = super::project_run_text(binary).unwrap();
+        let changed_model = binary.replacen("\nmode: 0,\n", "\nmode: 1,\n", 1);
+        let alternate = super::project_run_text(&changed_model).unwrap();
+        let first = canonical.find("\nmode: 0,\n").unwrap() + "\nmode: ".len();
+        assert_eq!(alternate, canonical.replacen("\nmode: 0,\n", "\nmode: 1,\n", 1));
+        assert_eq!(canonical.len(), alternate.len());
+
+        // This test supplies the tail at the joint auditor's host boundary.
+        // The production include and full runtime are covered by the host tests.
+        let prelude = "impl H{\n";
+        let tails = [canonical.as_bytes(), alternate.as_bytes()];
+        let limit = super::super::ARTIFACT_LIMIT;
+        let budget = super::super::replay::TICK_LIMIT;
+        assert!(compiler.contains("rust runtime drop"));
+        for (record, tail) in [canonical.as_str(), alternate.as_str()].into_iter().enumerate() {
+            let prefix = format!("{prelude}{tail}");
+            let compiler = compiler.replacen("rust runtime drop", &format!("rust @{prefix}@ cat"), 1);
+            let input = format!("{compiler}fn main | : 1 compile_self ;\n");
+            let input = input.as_bytes();
+            let functions = source::parse(input).unwrap();
+            let (user, nodes) = source::render(&functions, input, limit).unwrap();
+            let rust = [prefix.as_bytes(), user.as_slice()].concat();
+            let split = prefix.len();
+
+            for (receipt, tail) in tails.into_iter().enumerate() {
+                let result = procedure_render::audit_with_runtime(
+                    &functions, input, limit, &rust, split, &nodes, budget,
+                    &mut StopObserver::default(),
+                    |actual_prefix| {
+                        assert_eq!(actual_prefix, prefix.as_bytes());
+                        Ok::<_, ()>(RuntimeRun { line: 2, start: prelude.len(), bytes: tail.to_vec() })
+                    },
+                );
+                match result {
+                    Ok((root, _)) if record == receipt => {
+                        assert_eq!(root.files.rust.as_deref(), Some(rust.as_slice()));
+                        assert_eq!(root.files.nodes.as_deref(), Some(nodes.as_slice()));
+                    }
+                    Err(RuntimeAuditError::Run(run, offset)) if record != receipt => {
+                        assert_eq!(run.start, prelude.len());
+                        assert_eq!(run.bytes.as_slice(), tail);
+                        assert_eq!(offset, first);
+                    }
+                    _ => panic!("unexpected joint audit result for record {record}, receipt {receipt}"),
+                }
+            }
+
+            let mut foreign_rust = rust.clone();
+            foreign_rust[prelude.len() + first] = tails[1 - record][first];
+            let result = procedure_render::audit_with_runtime(
+                &functions, input, limit, &foreign_rust, split, &nodes, budget,
+                &mut StopObserver::default(),
+                |_| -> Result<RuntimeRun, ()> { panic!("host callback ran before core rejection") },
+            );
+            let Err(RuntimeAuditError::Core(AuditError::Files(saved))) = result else {
+                panic!("expected saved-file rejection for record {record}");
+            };
+            assert_eq!(saved.rust.as_deref(), Some(rust.as_slice()));
+            assert_eq!(saved.nodes.as_deref(), Some(nodes.as_slice()));
+        }
+    }
+
+    #[test]
     fn save_failure_preserves_the_paid_prefix() {
         use omega64lang_core::procedure::SaveFault::{Duplicate, Name, NonByte};
         use DataFault::{Handle, Host, Take};
@@ -2870,8 +2958,8 @@ fn runtime_method_requires_order_and_immediate_stops_in_the_model() {
         (launch, super::project_launch, "let s0={*publish=true;0u64};"),
         (publish, super::project_publish, "let a=s0;req.writes.push(a);"),
         (publish, super::project_publish, "let rename_error=true;"),
-        (run, super::project_run, "heap.push(Vec::new());"),
-        (run, super::project_run, "name: Vec::new(),"),
+        (run, project_run_text, "heap.push(Vec::new());"),
+        (run, project_run_text, "name: Vec::new(),"),
     ] {
         check(source).unwrap();
         for changed in [String::new(),format!("{line}\n{line}"),format!("{line}extra")] {
@@ -2893,10 +2981,10 @@ fn runtime_method_requires_order_and_immediate_stops_in_the_model() {
 #[test]
 fn source_binding_checks_run_against_canonical_constructor() {
     let binary = include_str!("../../crates/omega64lang-core/src/procedure_render/binary.rs");
-    let canonical_run = super::project_run(binary).unwrap();
+    let canonical_run = project_run_text(binary).unwrap();
     let edited = binary.replacen("\nmode: 0,\n", "\nmode: 1,\n", 1);
     assert_ne!(edited, binary);
-    let alternate_run = super::project_run(&edited).unwrap();
+    let alternate_run = project_run_text(&edited).unwrap();
     assert_eq!(alternate_run, canonical_run.replacen("\nmode: 0,\n", "\nmode: 1,\n", 1));
     assert_ne!(alternate_run, canonical_run);
 
@@ -2927,14 +3015,18 @@ fn run_constructor_preserves_marker_order_and_line_endings() {
     let (_, rest) = source.split_once(begin).unwrap();
     let (model, _) = rest.split_once(end).unwrap();
     let canonical = format!("{begin}{model}{end}");
-    let expected = super::project_run(&canonical).unwrap();
+    let expected = project_run_text(&canonical).unwrap();
 
     for accepted in [
         format!("{end}{canonical}{end}"),
         format!("{begin}{}{end}", model.replace('\n', "\r\n")),
     ] {
-        assert_eq!(super::project_run(&accepted).unwrap(), expected);
+        assert_eq!(super::project_run(&accepted).unwrap().as_slice(), expected.as_bytes());
     }
+    let changed_model = model.replace("mode: 0,", "mode: 0, // λ");
+    let with_unicode = format!("{begin}{}{end}", changed_model.replace('\n', "\r\n"));
+    let expected_unicode = expected.replace("mode: 0,", "mode: 0, // λ");
+    assert_eq!(super::project_run(&with_unicode).unwrap().as_slice(), expected_unicode.as_bytes());
 
     for rejected in [
         canonical[1..].to_owned(),
@@ -2956,4 +3048,56 @@ fn run_constructor_preserves_marker_order_and_line_endings() {
         "heap: heap,\nstack: Vec::new(),",
     );
     assert_eq!(super::project_run(&wrong_order).unwrap_err(), "invalid runtime host call projection");
+
+    let pending = "pending: Vec::new(),\n";
+    for replacement in [
+        "",
+        "pending: Vec::new(),\npending: Vec::new(),\n",
+        "pending: Vec::new(), // extra\n",
+        "pending: Vec::new(),name: Vec::new(),\n",
+    ] {
+        let changed = canonical.replacen(pending, replacement, 1);
+        assert_eq!(super::project_run(&changed).unwrap_err(), "invalid runtime host call projection");
+    }
+}
+
+#[test]
+fn run_files_projection_distinguishes_source_alignment_from_field_rejection() {
+    use omega64lang_core::business_runtime::{
+        project_run_from_source, run_constructor_span, RUN_CONSTRUCTOR_HEAD, RUN_CONSTRUCTOR_TAIL,
+    };
+
+    fn project(source: &str, body: &str) -> Option<Result<Vec<u8>, &'static str>> {
+        let source = source.as_bytes();
+        let (begin, end) = run_constructor_span(source).unwrap();
+        project_run_from_source(source, begin, end, body.as_bytes())
+    }
+
+    let source = include_str!("../../crates/omega64lang-core/src/procedure_render/binary.rs");
+    let (begin, end) = run_constructor_span(source.as_bytes()).unwrap();
+    let (_, contents) = source[begin..end].split_once(RUN_CONSTRUCTOR_HEAD).unwrap();
+    let body = contents.strip_suffix(RUN_CONSTRUCTOR_TAIL).unwrap();
+    let files = "files: ReplayOutputs{rust:None,nodes:None},";
+    let replacement = b"files: Default::default(),\ndest: Default::default(),\nstage: Default::default(),\nio: Ok(()),\n";
+    let run = project(source, body).unwrap().unwrap();
+    assert_eq!(run, super::project_run(source).unwrap());
+    assert!(run.windows(replacement.len()).any(|window| window == replacement));
+
+    let changed_line = files.replace("nodes:None", "nodes:0000");
+    let changed_source = source.replacen(files, &changed_line, 1);
+    assert_eq!(source.len(), changed_source.len());
+    assert!(project(&changed_source, body).is_none());
+
+    let error = "invalid runtime host call projection";
+    let extra_line = format!("{files} // extra");
+    for malformed in [changed_line.as_str(), extra_line.as_str()] {
+        let changed_source = source.replacen(files, malformed, 1);
+        let changed_body = body.replacen(files, malformed, 1);
+        assert_eq!(project(&changed_source, &changed_body), Some(Err(error)));
+        assert_eq!(super::project_run(&changed_source).unwrap_err(), error);
+    }
+
+    let crlf = format!("{}{}{}", &source[..begin], source[begin..end].replace('\n', "\r\n"), &source[end..]);
+    assert!(project(&crlf, body).is_none());
+    assert_eq!(super::project_run(&crlf).unwrap(), run);
 }
