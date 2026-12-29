@@ -3289,6 +3289,109 @@ pub(super) proof fn short_board_trial_mask_on_trace(fs: Seq<Function>, bytes: Se
     }
 }
 
+/// Recover the short slot call and its mask store from an ordinary
+/// execution. The return index is selected by saved frame depth.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_short_slot_return(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    start: int, limit: int, trial: usize, slots: usize, hard: usize) -> (back: int)
+    requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        trial_dispatch_code(fs, trial, slots, hard),
+        0 <= start <= limit < path.v.len(),
+        ({
+            let a = path.v[start];
+            let end = path.v[limit];
+            &&& a.active.id == trial && a.active.vm.frame.pc == 142
+            &&& a.active.slots.len() == 14
+            &&& end.callers.len() <= a.callers.len()
+            &&& matches!(end.active.kind(fs), Kind::Return | Kind::Finish)
+        }),
+    ensures ({
+        let v = path.v;
+        let call = start + 4;
+        let a = v[start];
+        let c = v[call];
+        let entered = v[call + 1];
+        let exit = v[back - 1];
+        let resumed = v[back];
+        let saved = v[back + 1];
+        let l = a.active.slots;
+        &&& call + 1 < back < limit
+        &&& RowTrace::ordinary_shallower(v, call + 1).index_of_first(true) == Some(back - call - 1)
+        &&& c.active.id == trial && c.active.vm.frame.pc == 146 && c.callers == a.callers
+        &&& c.active.slots == l && c.heaps == a.heaps
+        &&& c.active.vm.stack == a.active.vm.stack.push(l[8]).push(l[0]).push(l[1]).push(l[9])
+        &&& c.active.vm.fuel + 4 == a.active.vm.fuel
+        &&& c.call(fs, entered) && entered.active.id == slots && entered.active.vm.frame.pc == 0
+        &&& entered.active.slots.take(4) == seq![l[8], l[0], l[1], l[9]]
+        &&& entered.active.vm.stack == a.active.vm.stack && entered.heaps == c.heaps
+        &&& entered.active.vm.fuel + 8 == a.active.vm.fuel
+        &&& path.seg[start] == path.seg[call] && path.seg[call] == path.seg[call + 1]
+        &&& exit.active.id == slots && exit.callers == c.callers.push(c.active)
+        &&& exit.active.vm.frame.base == entered.active.vm.frame.base
+        &&& exit.active.vm.frame.depth == entered.active.vm.frame.depth
+        &&& exit.resume(fs, resumed) && exit.heaps == resumed.heaps
+        &&& exit.active.vm.fuel <= entered.active.vm.fuel
+        &&& resumed.active.id == trial && resumed.active.vm.frame.pc == 147 && resumed.callers == a.callers
+        &&& resumed.active.slots == l && resumed.active.vm.stack == exit.active.vm.stack
+        &&& resumed.active.vm.fuel == exit.active.vm.fuel
+        &&& string_local(fs, trial, resumed, saved) && saved.active.vm.frame.pc == 148
+        &&& saved.active.slots == l.update(8, exit.active.vm.stack.last())
+        &&& saved.active.vm.fuel + 1 == exit.active.vm.fuel
+        &&& path.seg[back - 1] == path.seg[back] && path.seg[back] == path.seg[back + 1]
+    }),
+{
+    let v = path.v;
+    let a = v[start];
+    let l = a.active.slots;
+    let id = trial as int;
+    assert(fs[id].code@[142].kind == Kind::Local(Get(8))
+        && fs[id].code@[143].kind == Kind::Local(Get(0))
+        && fs[id].code@[144].kind == Kind::Local(Get(1))
+        && fs[id].code@[145].kind == Kind::Local(Get(9))
+        && fs[id].code@[146].kind == Kind::Call(slots)
+        && fs[id].code@[147].kind == Kind::Local(Set(8))
+        && fs[slots as int].args == 4
+        && fs[id].code@.len() > 159) by { reveal(trial_dispatch_code); }
+    RowTrace::parse_recover_line_local(fs, bytes, v, start, limit);
+    assert(v[start + 1].active.vm.frame.pc == 143);
+    RowTrace::parse_recover_line_local(fs, bytes, v, start + 1, limit);
+    assert(v[start + 2].active.vm.frame.pc == 144);
+    RowTrace::parse_recover_line_local(fs, bytes, v, start + 2, limit);
+    assert(v[start + 3].active.vm.frame.pc == 145);
+    RowTrace::parse_recover_line_local(fs, bytes, v, start + 3, limit);
+    let i = start + 4;
+    let c = v[i];
+    assert(c.active.vm.frame.pc == 146 && c.active.kind(fs) == Kind::Call(slots));
+    assert(i < limit);
+    let back = RowTrace::ordinary_walk_call_return(fs, bytes, v, i, limit);
+    let entered = v[i + 1];
+    let exit = v[back - 1];
+    let resumed = v[back];
+    assert(entered.active.slots.take(4) =~= seq![l[8], l[0], l[1], l[9]]);
+    let last = (back - 1) as nat;
+    vm_project(fs, bytes, v, last);
+    let prefix = vm_trace(fs, v, last);
+    prefix.nested_progress(fs, bytes, last);
+    assert(exit.active.linked(fs, exit.callers, v[0].active));
+    assert(exit.callers.last() == c.active);
+    assert(exit.active.id == slots);
+    assert(exit.active.vm.frame.base == entered.active.vm.frame.base);
+    assert(exit.active.vm.frame.depth == entered.active.vm.frame.depth) by {
+        vm_project(fs, bytes, v, (i + 1) as nat);
+        assert(exit.callers == entered.callers);
+    }
+    RowTrace::ordinary_parse_fuel(fs, bytes, v, i + 1, back - 1);
+    assert(resumed.active.vm.stack == exit.active.vm.stack && resumed.active.vm.fuel == exit.active.vm.fuel);
+    RowTrace::parse_recover_line_local(fs, bytes, v, back, limit);
+    let seg = path.seg;
+    assert forall |k: int| start <= k < i + 1 implies #[trigger] seg[k] == seg[k + 1] by {
+        assert(RowTrace::ordinary_operation(fs, bytes, v[k], v[k + 1], seg[k], seg[k + 1]));
+    }
+    assert(RowTrace::ordinary_operation(fs, bytes, exit, resumed, seg[back - 1], seg[back]));
+    assert(RowTrace::ordinary_operation(fs, bytes, resumed, v[back + 1], seg[back], seg[back + 1]));
+    back
+}
+
 /// Fetch the two actual table indices and build the six digit-sum arguments.
 #[verifier::spinoff_prover]
 proof fn short_board_digits_entry(fs: Seq<Function>, bytes: Seq<u8>, reader: usize, board: usize,
