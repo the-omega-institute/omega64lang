@@ -18,28 +18,35 @@ mod tests;
 #[path = "audit/meter.rs"]
 mod meter;
 
-use omega64lang_core::audit_rules::first_difference;
+use omega64lang_core::audit_rules::{compare_next, first_difference};
 use omega64lang_core::procedure::ARTIFACT_LIMIT;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::time::Instant;
 
-// verus-boundary 5e46859bc0fa22f288456231cb20ff097207a75167ac67e5a4ac784eec1aa813 从文件起始坐标调用首差诊断。
+// verus-boundary f168cd4dbc54239966a48632436a2fe536074b308b46020e596e98bccab5fbfc 从文件起始坐标调用首差诊断。
 fn compare(subject: &str, expected: &[u8], actual: &[u8]) -> Result<(), String> {
-    compare_at(subject, expected, actual, 1, 0)
+    let mut cursor = 0;
+    compare_at(subject, expected, actual, 1, &mut cursor, actual.len())
 }
 
-// verus-boundary 762dd577050e799dc97bb8daadb2e6378810863384bdfb08cdbdff8868b35273 调用经 Verus 核验的字节首差判据并格式化完整文件坐标和十六进制或 EOF 诊断。
+// verus-boundary d4985621fc664c359d010f23e9d0c1a2ef1a7402719f5e63d8ef38e2ddcd1c86 调用同一首差判据，匹配后推进游标，拒绝时保留分段 EOF 和完整文件坐标。
 fn compare_at(
     subject: &str,
     expected: &[u8],
     actual: &[u8],
     start_line: usize,
-    offset: usize,
+    cursor: &mut usize,
+    end: usize,
 ) -> Result<(), String> {
-    let Some(first) = first_difference(expected, actual) else {
-        return Ok(());
+    let offset = *cursor;
+    let first = match compare_next(actual, offset, end, expected) {
+        Ok(next) => {
+            *cursor = next;
+            return Ok(());
+        },
+        Err(first) => first,
     };
     let line = start_line
         + expected[..first]
@@ -51,7 +58,7 @@ fn compare_at(
         line,
         offset + first,
         expected.get(first).copied(),
-        actual.get(first).copied()
+        actual[offset..end].get(first).copied(),
     ))
 }
 
@@ -205,15 +212,19 @@ fn project_save(body: &str) -> Result<String, String> {
 }
 
 // Each modeled operation must occupy one whole line and occur once, in order.
-// verus-boundary edff9aa41422116b52ded617716c9cb102396eb2be0bf059fc1d3b9809c5fd2f 宿主按已知次序将完整的输入或保存语句转换为标准库调用，核对各出现一次。
+// verus-boundary e976d9e49a236361fe9c7344c0890bd6bd37b98949d1a4a22b9ced4c02f62f5f 宿主按既有顺序选择规则，复用整行比较后写入原替换文本。
 fn project_host_calls(methods: &str, calls: &[(&str, &str)]) -> Result<String, String> {
     let invalid = "invalid runtime host call projection";
     let mut out = String::with_capacity(methods.len());
     let mut next = 0;
     for line in methods.lines() {
         if let Some(i) = calls.iter().position(|&(model, _)| line.contains(model)) {
-            if i != next || line != calls[i].0 { return Err(invalid.into()); }
-            out.push_str(calls[i].1);
+            if i != next { return Err(invalid.into()); }
+            let (model, replacement) = calls[i];
+            let replacement = omega64lang_core::business_runtime::project_host_line(
+                line.as_bytes(), model.as_bytes(), replacement,
+            ).ok_or(invalid)?;
+            out.push_str(replacement);
             next += 1;
         } else {
             out.push_str(line);
@@ -358,12 +369,12 @@ const STATE: &str = concat!(
     "dest:std::path::PathBuf,\nstage:std::path::PathBuf,\nio:std::io::Result<()>,\n}\n",
 );
 
-// verus-boundary f15ff4a40ec632f0f5d1669afba6e2c6d61a322b5d7e4d0e774f721755d79cd7 将空机器构造和宿主初始值转换为入口包装，核对一次启动调用。
+// verus-boundary dfb932ab465617ec3607aaeaa2cf9bd183d8bbf726e559bf19e31d0be3d870c9 选取构造器源码范围后，将空机器构造和宿主初始值转换为入口包装，核对一次启动调用。
 fn project_run(src: &str) -> Result<String, String> {
     let invalid = "invalid run constructor";
-    let (_, rest) = src.split_once("\n// Begin run constructor\n").ok_or(invalid)?;
-    let (model, tail) = rest.split_once("// End run constructor\n").ok_or(invalid)?;
-    if tail.contains("// Begin run constructor") { return Err(invalid.into()); }
+    let (begin, end) = omega64lang_core::business_runtime::run_constructor_span(src.as_bytes())
+        .ok_or(invalid)?;
+    let model = src.get(begin..end).ok_or(invalid)?;
     let body = project_methods(model, &[], (1, 0, 0), &[])?;
     let body = body.strip_prefix(concat!(
         "fn start_machine()->H{\nlet mut heap=Vec::new();\nheap.push(Vec::new());\nH{\n"
@@ -462,14 +473,15 @@ fn check_stops(methods: &str, calls: &[&str]) -> Result<(), String> {
 }
 
 // Recognize the generator's standalone boundary lines, not arbitrary Rust.
-// verus-boundary de1287e3f782040baf747fea88af766782090f23260244162bfe05afca4fa357 主机逐段转换运行时及宿主边界，将数值函数、结构、方法和入口包装连续核对到用户区，输出首差。
+// verus-boundary 534cf94c5b84ffcfba91eb477370d0df8026cb448929cbe8382dc72dbd61f675 主机逐段转换运行时及宿主边界，将数值函数、结构、方法和入口包装连续核对到用户区，输出首差。
 fn check_runtime(prefix: &[u8]) -> Result<(), String> {
     // The bootstrap shares the numeric methods up to the business-only row wrapper.
     let proved = omega64lang_core::business_runtime::proved_prefix()?;
     let numeric = omega64lang_core::business_runtime::bootstrap_numeric_prefix(proved.as_bytes())
         .ok_or("missing numeric runtime boundary")?;
     let end = numeric.len();
-    compare("program.rs numeric", numeric, &prefix[..end.min(prefix.len())])?;
+    let mut at = 0;
+    compare_at("program.rs numeric", numeric, prefix, 1, &mut at, end.min(prefix.len()))?;
 
     let invalid = |offset| format!("program.rs: byte {offset}: missing or ambiguous runtime method boundaries");
     let labels: [&[u8]; 19] = [
@@ -494,38 +506,43 @@ fn check_runtime(prefix: &[u8]) -> Result<(), String> {
     let [owner, tick, _, _, charge, fresh, text, io, read, handle, stream, append, cut, pack, filename, _, start, op, publish] = positions;
     if tick.1 != owner.1 + labels[0].len() { return Err(invalid(tick.1)); }
     if owner.1 < end { return Err(invalid(owner.1)); }
-    compare_at("program.rs H::state", STATE.as_bytes(), &prefix[end..owner.1],
-        proved[..end].lines().count() + 1, end)?;
-    compare_at("program.rs H::tick/p/take", stack.as_bytes(), &prefix[tick.1..charge.1], tick.0, tick.1)?;
-    compare_at("program.rs H::charge", fee.as_bytes(), &prefix[charge.1..fresh.1], charge.0, charge.1)?;
-    compare_at("program.rs H::fresh", allocation.as_bytes(), &prefix[fresh.1..text.1], fresh.0, fresh.1)?;
-    compare_at("program.rs H::text", literal.as_bytes(), &prefix[text.1..io.1], text.0, text.1)?;
-    compare_at("program.rs H::io_check", status.as_bytes(), &prefix[io.1..read.1], io.0, io.1)?;
-    compare_at("program.rs H::read_into", input.as_bytes(), &prefix[read.1..handle.1], read.0, read.1)?;
-    compare_at("program.rs H::handle", lookup.as_bytes(), &prefix[handle.1..stream.1], handle.0, handle.1)?;
-    compare_at("program.rs H::buffers", cells.as_bytes(), &prefix[stream.1..append.1], stream.0, stream.1)?;
-    compare_at("program.rs H::append/copy", copying.as_bytes(), &prefix[append.1..cut.1], append.0, append.1)?;
-    compare_at("program.rs H::cut/decimal", formatting.as_bytes(), &prefix[cut.1..pack.1], cut.0, cut.1)?;
-    compare_at("program.rs H::pack", packing.as_bytes(), &prefix[pack.1..filename.1], pack.0, pack.1)?;
-    compare_at("program.rs H::save", save.as_bytes(), &prefix[filename.1..start.1], filename.0, filename.1)?;
-    compare_at("program.rs H::binary", binary.as_bytes(), &prefix[start.1..op.1], start.0, start.1)?;
-    compare_at("program.rs H::op", arm.as_bytes(), &prefix[op.1..publish.1], op.0, op.1)?;
+    compare_at("program.rs H::state", STATE.as_bytes(), prefix,
+        proved[..end].lines().count() + 1, &mut at, owner.1)?;
+    // The ordered line scan matched impl H{\n and tick starts immediately after it.
+    at += labels[0].len();
+    for (subject, text, line, next) in [
+        ("program.rs H::tick/p/take", stack, tick.0, charge.1),
+        ("program.rs H::charge", fee, charge.0, fresh.1),
+        ("program.rs H::fresh", allocation, fresh.0, text.1),
+        ("program.rs H::text", literal, text.0, io.1),
+        ("program.rs H::io_check", status, io.0, read.1),
+        ("program.rs H::read_into", input, read.0, handle.1),
+        ("program.rs H::handle", lookup, handle.0, stream.1),
+        ("program.rs H::buffers", cells, stream.0, append.1),
+        ("program.rs H::append/copy", copying, append.0, cut.1),
+        ("program.rs H::cut/decimal", formatting, cut.0, pack.1),
+        ("program.rs H::pack", packing, pack.0, filename.1),
+        ("program.rs H::save", save, filename.0, start.1),
+        ("program.rs H::binary", binary, start.0, op.1),
+        ("program.rs H::op", arm, op.0, publish.1),
+    ] {
+        compare_at(subject, text.as_bytes(), prefix, line, &mut at, next)?;
+    }
     if !prefix[publish.1..].starts_with(b"fn publish(&mut self,)->u64{\n") { return Err(invalid(publish.1)); }
     // Every byte between the numeric code and the user marker has an owner.
     // Use the projected lengths, not a search for launch/run in unverified text.
     let buffers = include_str!("../crates/omega64lang-core/src/procedure_render/buffers.rs");
     let binary = include_str!("../crates/omega64lang-core/src/procedure_render/binary.rs");
-    let (mut line, mut at) = publish;
+    let mut line = publish.0;
     for (subject, text) in [
         ("program.rs H::publish", project_publish(buffers)?),
         ("program.rs H::launch", project_launch(buffers)?),
     ] {
         let last = at.saturating_add(text.len()).min(prefix.len());
-        compare_at(subject, text.as_bytes(), &prefix[at..last], line, at)?;
+        compare_at(subject, text.as_bytes(), prefix, line, &mut at, last)?;
         line += text.lines().count();
-        at = last;
     }
-    compare_at("program.rs H::run", project_run(binary)?.as_bytes(), &prefix[at..], line, at)
+    compare_at("program.rs H::run", project_run(binary)?.as_bytes(), prefix, line, &mut at, prefix.len())
 }
 
 // verus-boundary 740fd9730144c2267ef86d4f94d87e06e47a8d7a78f6da5f01143204e08209aa 解析同一源码并定位用户区，把完整文件和分割位置交给联合审计。

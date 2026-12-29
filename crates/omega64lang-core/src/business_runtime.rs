@@ -28,6 +28,9 @@ const ROW_HEAD: [u8; 9] = *b"fn m_row(";
 const SELF_NUMERIC_END: [u8; 10] = *b"\nfn m_row(";
 const ROW_BODY: [u8; 8] = *b")->u64{\n";
 const ROW_ASSERTION: [u8; 52] = *b"\nlet a=s0;let b=s1;assert!(a!=0,\"row {b} {label}\");\n";
+const RUN_OPEN: [u8; 26] = *b"\n// Begin run constructor\n";
+const RUN_CLOSE: [u8; 23] = *b"// End run constructor\n";
+const RUN_REOPEN: [u8; 24] = *b"// Begin run constructor";
 
 enum Emission {
     Omit,
@@ -53,6 +56,14 @@ spec fn first_marker_at(
 
 pub closed spec fn bootstrap_numeric_end_at(reference: Seq<u8>, end: int) -> bool {
     first_marker_at(reference, SELF_NUMERIC_END@, 0, reference.len() as int, end - 1)
+}
+
+pub closed spec fn run_constructor_span_at(source: Seq<u8>, begin: int, end: int) -> bool {
+    let open = begin - RUN_OPEN@.len();
+    let tail = end + RUN_CLOSE@.len();
+    &&& first_marker_at(source, RUN_OPEN@, 0, source.len() as int, open)
+    &&& first_marker_at(source, RUN_CLOSE@, begin, source.len() as int, end)
+    &&& forall |i: int| tail <= i ==> !#[trigger] marker_at(source, RUN_REOPEN@, i, source.len() as int)
 }
 
 spec fn marked_region(source: Seq<u8>, begin: int, end: int) -> bool {
@@ -220,6 +231,24 @@ pub fn bootstrap_numeric_prefix(reference: &[u8]) -> Option<&[u8]> {
     Some(&reference[..boundary + 1])
 }
 
+/// Locate the constructor body using the host projector's literal markers.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures result.is_some() ==> {
+        let (begin, end) = result.unwrap();
+        &&& begin <= end <= source.len()
+        &&& run_constructor_span_at(source@, begin as int, end as int)
+    },
+))]
+pub fn run_constructor_span(source: &[u8]) -> Option<(usize, usize)> {
+    let open = first_marker(source, &RUN_OPEN, 0, source.len())?;
+    let begin = open + RUN_OPEN.len();
+    let end = first_marker(source, &RUN_CLOSE, begin, source.len())?;
+    if first_marker(source, &RUN_REOPEN, end + RUN_CLOSE.len(), source.len()).is_some() {
+        return None;
+    }
+    Some((begin, end))
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     ensures
         result.is_ok() ==> {
@@ -254,6 +283,21 @@ fn runtime_region(source: &[u8]) -> Result<(usize, usize), &'static str> {
 ))]
 fn starts_with(line: &[u8], prefix: &[u8]) -> bool {
     prefix.len() <= line.len() && first_difference(&line[..prefix.len()], prefix).is_none()
+}
+
+/// Select a replacement for one complete, already selected host line.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures
+        result.is_some() <==> line@ == model@,
+        result.is_some() ==> result.unwrap() == replacement,
+))]
+pub fn project_host_line<'a>(
+    line: &[u8], model: &[u8], replacement: &'a str,
+) -> Option<&'a str> {
+    if first_difference(model, line).is_some() {
+        return None;
+    }
+    Some(replacement)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
