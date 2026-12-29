@@ -369,8 +369,8 @@ const STATE: &str = concat!(
     "dest:std::path::PathBuf,\nstage:std::path::PathBuf,\nio:std::io::Result<()>,\n}\n",
 );
 
-// verus-boundary dfb932ab465617ec3607aaeaa2cf9bd183d8bbf726e559bf19e31d0be3d870c9 选取构造器源码范围后，将空机器构造和宿主初始值转换为入口包装，核对一次启动调用。
-fn project_run(src: &str) -> Result<String, String> {
+// verus-boundary 8c6b03c580fd653904a75f7e5273f3c542eb45caa2d4fe09a9b693e45adc5162 选取构造器源码范围、剥离注解及外壳，将有序投影写出的同一字节缓冲交给宿主比较。
+fn project_run(src: &str) -> Result<Vec<u8>, String> {
     let invalid = "invalid run constructor";
     let (begin, end) = omega64lang_core::business_runtime::run_constructor_span(src.as_bytes())
         .ok_or(invalid)?;
@@ -379,17 +379,7 @@ fn project_run(src: &str) -> Result<String, String> {
     let body = body.strip_prefix(concat!(
         "fn start_machine()->H{\nlet mut heap=Vec::new();\nheap.push(Vec::new());\nH{\n"
     )).and_then(|s| s.strip_suffix("fault: 0,\n}\n}\n")).ok_or(invalid)?;
-    let fields = project_host_calls(body, &[
-        ("stack: Vec::new(),", "stack: vec![],\n"),
-        ("heap: heap,", "heap: vec![vec![]],\n"),
-        ("bytes: [Vec::new(),Vec::new()],", "bytes: [vec![],vec![]],\n"),
-        ("pending: Vec::new(),", "args: vec![],\ninput: String::new(),\npending: vec![],\n"),
-        ("name: Vec::new(),", "name: String::new(),\nkeys: vec![],\n"),
-        ("files: ReplayOutputs{rust:None,nodes:None},", concat!(
-            "files: Default::default(),\ndest: Default::default(),\nstage: Default::default(),\nio: Ok(()),\n"
-        )),
-    ])?;
-    Ok(format!("}}\nfn run(entry:fn(&mut H)){{\nlet mut h=H{{\n{fields}}};\nh.launch(entry);\n}}\n"))
+    Ok(omega64lang_core::business_runtime::project_run_fields(body.as_bytes())?)
 }
 
 // The two halves of the launch contract meet at the user entry. No claim
@@ -473,7 +463,7 @@ fn check_stops(methods: &str, calls: &[&str]) -> Result<(), String> {
 }
 
 // Recognize the generator's standalone boundary lines, not arbitrary Rust.
-// verus-boundary 534cf94c5b84ffcfba91eb477370d0df8026cb448929cbe8382dc72dbd61f675 主机逐段转换运行时及宿主边界，将数值函数、结构、方法和入口包装连续核对到用户区，输出首差。
+// verus-boundary 86f6847f45a1a0e0c9002519e1e1d83024a14b1875c3cf6d443b4e03894890de 主机逐段转换运行时及宿主边界，将数值函数、结构、方法和入口包装连续核对到用户区，输出首差。
 fn check_runtime(prefix: &[u8]) -> Result<(), String> {
     // The bootstrap shares the numeric methods up to the business-only row wrapper.
     let proved = omega64lang_core::business_runtime::proved_prefix()?;
@@ -542,7 +532,8 @@ fn check_runtime(prefix: &[u8]) -> Result<(), String> {
         compare_at(subject, text.as_bytes(), prefix, line, &mut at, last)?;
         line += text.lines().count();
     }
-    compare_at("program.rs H::run", project_run(binary)?.as_bytes(), prefix, line, &mut at, prefix.len())
+    let run = project_run(binary)?;
+    compare_at("program.rs H::run", &run, prefix, line, &mut at, prefix.len())
 }
 
 // verus-boundary 740fd9730144c2267ef86d4f94d87e06e47a8d7a78f6da5f01143204e08209aa 解析同一源码并定位用户区，把完整文件和分割位置交给联合审计。

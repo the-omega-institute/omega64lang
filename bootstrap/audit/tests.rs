@@ -4,11 +4,15 @@ use super::{audit, compare, source};
 const PUBLISH: &str = "fn publish(&mut self,)->u64{\n";
 const IO_CHECK: &str = "fn io_check(&mut self,mut r0:u64,)->u64{\n";
 
+fn project_run_text(source: &str) -> Result<String, String> {
+    Ok(String::from_utf8(super::project_run(source)?).unwrap())
+}
+
 fn runtime_tail() -> String {
     let source = include_str!("../../crates/omega64lang-core/src/procedure_render/buffers.rs");
     let binary = include_str!("../../crates/omega64lang-core/src/procedure_render/binary.rs");
     super::project_publish(source).unwrap() + &super::project_launch(source).unwrap()
-        + &super::project_run(binary).unwrap()
+        + &project_run_text(binary).unwrap()
 }
 
 const SELF: &[u8] = br#"fn main | : `program.rs` 1 save `program.nodes` 1 save 0 ;
@@ -2870,8 +2874,8 @@ fn runtime_method_requires_order_and_immediate_stops_in_the_model() {
         (launch, super::project_launch, "let s0={*publish=true;0u64};"),
         (publish, super::project_publish, "let a=s0;req.writes.push(a);"),
         (publish, super::project_publish, "let rename_error=true;"),
-        (run, super::project_run, "heap.push(Vec::new());"),
-        (run, super::project_run, "name: Vec::new(),"),
+        (run, project_run_text, "heap.push(Vec::new());"),
+        (run, project_run_text, "name: Vec::new(),"),
     ] {
         check(source).unwrap();
         for changed in [String::new(),format!("{line}\n{line}"),format!("{line}extra")] {
@@ -2893,10 +2897,10 @@ fn runtime_method_requires_order_and_immediate_stops_in_the_model() {
 #[test]
 fn source_binding_checks_run_against_canonical_constructor() {
     let binary = include_str!("../../crates/omega64lang-core/src/procedure_render/binary.rs");
-    let canonical_run = super::project_run(binary).unwrap();
+    let canonical_run = project_run_text(binary).unwrap();
     let edited = binary.replacen("\nmode: 0,\n", "\nmode: 1,\n", 1);
     assert_ne!(edited, binary);
-    let alternate_run = super::project_run(&edited).unwrap();
+    let alternate_run = project_run_text(&edited).unwrap();
     assert_eq!(alternate_run, canonical_run.replacen("\nmode: 0,\n", "\nmode: 1,\n", 1));
     assert_ne!(alternate_run, canonical_run);
 
@@ -2927,14 +2931,18 @@ fn run_constructor_preserves_marker_order_and_line_endings() {
     let (_, rest) = source.split_once(begin).unwrap();
     let (model, _) = rest.split_once(end).unwrap();
     let canonical = format!("{begin}{model}{end}");
-    let expected = super::project_run(&canonical).unwrap();
+    let expected = project_run_text(&canonical).unwrap();
 
     for accepted in [
         format!("{end}{canonical}{end}"),
         format!("{begin}{}{end}", model.replace('\n', "\r\n")),
     ] {
-        assert_eq!(super::project_run(&accepted).unwrap(), expected);
+        assert_eq!(super::project_run(&accepted).unwrap().as_slice(), expected.as_bytes());
     }
+    let changed_model = model.replace("mode: 0,", "mode: 0, // λ");
+    let with_unicode = format!("{begin}{}{end}", changed_model.replace('\n', "\r\n"));
+    let expected_unicode = expected.replace("mode: 0,", "mode: 0, // λ");
+    assert_eq!(super::project_run(&with_unicode).unwrap().as_slice(), expected_unicode.as_bytes());
 
     for rejected in [
         canonical[1..].to_owned(),
@@ -2956,4 +2964,15 @@ fn run_constructor_preserves_marker_order_and_line_endings() {
         "heap: heap,\nstack: Vec::new(),",
     );
     assert_eq!(super::project_run(&wrong_order).unwrap_err(), "invalid runtime host call projection");
+
+    let pending = "pending: Vec::new(),\n";
+    for replacement in [
+        "",
+        "pending: Vec::new(),\npending: Vec::new(),\n",
+        "pending: Vec::new(), // extra\n",
+        "pending: Vec::new(),name: Vec::new(),\n",
+    ] {
+        let changed = canonical.replacen(pending, replacement, 1);
+        assert_eq!(super::project_run(&changed).unwrap_err(), "invalid runtime host call projection");
+    }
 }

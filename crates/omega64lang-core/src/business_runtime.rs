@@ -7,6 +7,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 const START: [u8; 34] = *b"// Generated runtime starts here.\n";
 const END: [u8; 29] = *b"// End of generated runtime.\n";
@@ -31,6 +33,17 @@ const ROW_ASSERTION: [u8; 52] = *b"\nlet a=s0;let b=s1;assert!(a!=0,\"row {b} {l
 const RUN_OPEN: [u8; 26] = *b"\n// Begin run constructor\n";
 const RUN_CLOSE: [u8; 23] = *b"// End run constructor\n";
 const RUN_REOPEN: [u8; 24] = *b"// Begin run constructor";
+const RUN_HEAD: &[u8] = b"}\nfn run(entry:fn(&mut H)){\nlet mut h=H{\n";
+const RUN_TAIL: &[u8] = b"};\nh.launch(entry);\n}\n";
+const RUN_FIELDS: [(&[u8], &str); 6] = [
+    (b"stack: Vec::new(),", "stack: vec![],\n"),
+    (b"heap: heap,", "heap: vec![vec![]],\n"),
+    (b"bytes: [Vec::new(),Vec::new()],", "bytes: [vec![],vec![]],\n"),
+    (b"pending: Vec::new(),", "args: vec![],\ninput: String::new(),\npending: vec![],\n"),
+    (b"name: Vec::new(),", "name: String::new(),\nkeys: vec![],\n"),
+    (b"files: ReplayOutputs{rust:None,nodes:None},",
+        "files: Default::default(),\ndest: Default::default(),\nstage: Default::default(),\nio: Ok(()),\n"),
+];
 
 enum Emission {
     Omit,
@@ -319,6 +332,211 @@ fn line_bounds(source: &[u8], from: usize) -> (usize, usize) {
     }
     let end = if lf > from && source[lf - 1] == b'\r' { lf - 1 } else { lf };
     (end, lf + 1)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+spec fn contains_run_field(line: Seq<u8>, rule: int) -> bool {
+    exists |at: int| #[trigger] marker_at(line, RUN_FIELDS@[rule].0@, at, line.len() as int)
+}
+
+struct RunFieldSpan {
+    from: usize,
+    end: usize,
+    after: usize,
+    output_from: usize,
+    output_end: usize,
+}
+
+spec fn run_field_written(body: Seq<u8>, out: Seq<u8>, at: RunFieldSpan, i: int) -> bool {
+    &&& physical_line(body, at.from as int, at.end as int, at.after as int)
+    &&& RUN_HEAD@.len() <= at.output_from <= at.output_end <= out.len()
+    &&& body.subrange(at.from as int, at.end as int) == RUN_FIELDS@[i].0@
+    &&& forall |j: int| 0 <= j < i ==>
+        !#[trigger] contains_run_field(body.subrange(at.from as int, at.end as int), j)
+    &&& out.subrange(at.output_from as int, at.output_end as int) == RUN_FIELDS@[i].1.spec_bytes()
+}
+
+spec fn run_field_follows(spans: Seq<RunFieldSpan>, i: int, cursor: int) -> bool {
+    let at = spans[i];
+    &&& at.after <= cursor
+    &&& i > 0 ==> spans[i - 1].after <= at.from && spans[i - 1].output_end <= at.output_from
+}
+
+spec fn run_fields_written(
+    body: Seq<u8>, out: Seq<u8>, spans: Seq<RunFieldSpan>, cursor: int,
+) -> bool {
+    &&& spans.len() <= RUN_FIELDS@.len()
+    &&& forall |i: int| 0 <= i < spans.len() ==>
+        run_field_written(body, out, #[trigger] spans[i], i) && run_field_follows(spans, i, cursor)
+}
+
+pub closed spec fn run_fields_projected(body: Seq<u8>, out: Seq<u8>) -> bool {
+    let end = out.len() - RUN_TAIL@.len();
+    &&& RUN_HEAD@.len() <= end
+    &&& out.take(RUN_HEAD@.len() as int) == RUN_HEAD@
+    &&& out.skip(end) == RUN_TAIL@
+    &&& exists |spans: Seq<RunFieldSpan>| spans.len() == RUN_FIELDS@.len()
+        && #[trigger] run_fields_written(body, out.take(end), spans, body.len() as int)
+}
+
+proof fn advance_run_fields(
+    body: Seq<u8>, old: Seq<u8>, out: Seq<u8>, spans: Seq<RunFieldSpan>,
+    cursor: int, after: int, matched: Option<RunFieldSpan>,
+)
+    requires
+        run_fields_written(body, old, spans, cursor), cursor <= after,
+        old.len() <= out.len(), out.take(old.len() as int) == old,
+        matched.is_some() ==> {
+            let span = matched.unwrap();
+            &&& spans.len() < RUN_FIELDS@.len()
+            &&& span.from == cursor && span.after == after
+            &&& span.output_from == old.len()
+            &&& run_field_written(body, out, span, spans.len() as int)
+        },
+    ensures run_fields_written(body, out, match matched {
+        Some(span) => spans.push(span),
+        None => spans,
+    }, after),
+{
+    let written = match matched {
+        Some(span) => spans.push(span),
+        None => spans,
+    };
+    assert forall |i: int| 0 <= i < written.len() implies
+        run_field_written(body, out, #[trigger] written[i], i) && run_field_follows(written, i, after)
+    by {
+        let span = written[i];
+        if i < spans.len() {
+            assert(span == spans[i]);
+            assert(out.subrange(span.output_from as int, span.output_end as int)
+                =~= old.subrange(span.output_from as int, span.output_end as int));
+        } else {
+            assert(i == spans.len() && span == matched.unwrap());
+        }
+        if i > 0 {
+            assert(written[i - 1] == spans[i - 1]);
+        }
+    }
+}
+
+} // verus!
+
+#[cfg_attr(verus_keep_ghost, verus_spec(found =>
+    ensures
+        match found {
+            Some(i) => i < RUN_FIELDS.len() && contains_run_field(line@, i as int)
+                && forall |j: int| 0 <= j < i ==> !#[trigger] contains_run_field(line@, j),
+            None => forall |j: int| 0 <= j < RUN_FIELDS@.len() ==> !#[trigger] contains_run_field(line@, j),
+        },
+))]
+fn run_field_index(line: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= RUN_FIELDS.len(),
+            forall |j: int| 0 <= j < i ==> !#[trigger] contains_run_field(line@, j),
+        decreases RUN_FIELDS.len() - i,
+    ))]
+    while i < RUN_FIELDS.len() {
+        let model = RUN_FIELDS[i].0;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4 || i == 5);
+            assert(model@.len() > 0);
+        }
+        if let Some(_at) = first_marker(line, model, 0, line.len()) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(marker_at(line@, model@, _at as int, line.len() as int));
+                assert(contains_run_field(line@, i as int));
+            }
+            return Some(i);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(!contains_run_field(line@, i as int)); }
+        i += 1;
+    }
+    None
+}
+
+/// Project the constructor fields and write the same run that the host compares.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures result.is_ok() ==> run_fields_projected(body@, result.unwrap()@),
+))]
+pub fn project_run_fields(body: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let invalid = "invalid runtime host call projection";
+    let mut out = Vec::new();
+    append(&mut out, RUN_HEAD);
+    let mut cursor = 0;
+    let mut next_rule = 0;
+    #[cfg(verus_keep_ghost)]
+    vstd::prelude::proof_decl! { let ghost mut spans = Seq::<RunFieldSpan>::empty(); }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            cursor <= body.len(), next_rule == spans.len(),
+            out@.take(RUN_HEAD@.len() as int) == RUN_HEAD@,
+            RUN_HEAD@.len() <= out.len(),
+            run_fields_written(body@, out@, spans, cursor as int),
+        decreases body.len() - cursor,
+    ))]
+    while cursor < body.len() {
+        let (end, after) = line_bounds(body, cursor);
+        let line = &body[cursor..end];
+        #[cfg(verus_keep_ghost)]
+        vstd::prelude::proof_decl! { let ghost previous = out@; }
+        if let Some(i) = run_field_index(line) {
+            if i != next_rule {
+                return Err(invalid);
+            }
+            let (model, replacement) = RUN_FIELDS[i];
+            let replacement = project_host_line(line, model, replacement).ok_or(invalid)?;
+            append(&mut out, replacement.as_bytes());
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let span = RunFieldSpan {
+                    from: cursor, end, after,
+                    output_from: previous.len() as usize, output_end: out@.len() as usize,
+                };
+                assert(out@.take(previous.len() as int) == previous);
+                assert(out@.subrange(previous.len() as int, out@.len() as int)
+                    == replacement.spec_bytes());
+                assert(line@ == body@.subrange(cursor as int, end as int));
+                assert(run_field_written(body@, out@, span, i as int));
+                advance_run_fields(body@, previous, out@, spans, cursor as int, after as int, Some(span));
+                spans = spans.push(span);
+            }
+            next_rule += 1;
+        } else {
+            append(&mut out, line);
+            out.push(b'\n');
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(out@.take(previous.len() as int) == previous);
+                advance_run_fields(body@, previous, out@, spans, cursor as int, after as int, None);
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(out@.take(RUN_HEAD@.len() as int) == previous.take(RUN_HEAD@.len() as int)); }
+        cursor = after;
+    }
+    if next_rule != RUN_FIELDS.len() {
+        return Err(invalid);
+    }
+    #[cfg(verus_keep_ghost)]
+    vstd::prelude::proof_decl! { let ghost body_out = out@; }
+    append(&mut out, RUN_TAIL);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(out@.take(body_out.len() as int) == body_out);
+        assert(out@.skip(body_out.len() as int) == RUN_TAIL@);
+        assert(out@.take(RUN_HEAD@.len() as int) == RUN_HEAD@);
+        assert(exists |matches: Seq<RunFieldSpan>| matches.len() == RUN_FIELDS@.len()
+            && #[trigger] run_fields_written(body@, body_out, matches, body@.len() as int)) by {
+            assert(run_fields_written(body@, body_out, spans, body@.len() as int));
+        }
+    }
+    Ok(out)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
