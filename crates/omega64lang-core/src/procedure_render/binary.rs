@@ -1975,7 +1975,7 @@ spec fn route(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath)->bool 
 }
 
 #[path = "relay.rs"]
-mod relay;
+pub(super) mod relay;
 
 // The host wrapper supplies empty standard-library values. The one
 // sentinel word vector is present before the first call to fresh.

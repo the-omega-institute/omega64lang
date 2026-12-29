@@ -15,6 +15,10 @@ pub mod flow;
 pub mod statement;
 #[cfg(verus_keep_ghost)]
 mod buffers;
+#[cfg(verus_keep_ghost)]
+pub use buffers::{HStateProjection, erased_step, erased_file_step, erased_prefix, erased_root, audited_erasure, saved_replay_erasure};
+#[cfg(verus_keep_ghost)]
+use buffers::{prove_audited_erasure, prove_saved_replay_erasure};
 
 pub const USER_FUNCTIONS: &[u8; 22] = b"// o64 user functions\n";
 
@@ -2155,6 +2159,29 @@ pub enum AuditError {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+pub enum SavedDiscrepancy {
+    RustMissing,
+    RustBytes,
+    NodesMissing,
+    NodesBytes,
+}
+
+/// The first discrepancy in the order used by the file audit.
+pub open spec fn first_saved_discrepancy(saved: crate::procedure::ReplayFiles,
+    rust: Seq<u8>, nodes: Seq<u8>) -> Option<SavedDiscrepancy> {
+    if saved.rust.is_none() {
+        Some(SavedDiscrepancy::RustMissing)
+    } else if saved.rust != Some(rust) {
+        Some(SavedDiscrepancy::RustBytes)
+    } else if saved.nodes.is_none() {
+        Some(SavedDiscrepancy::NodesMissing)
+    } else if saved.nodes != Some(nodes) {
+        Some(SavedDiscrepancy::NodesBytes)
+    } else {
+        None
+    }
+}
+
 /// Projection applies to the actual prefix in drive_failed, including the
 /// last fetched instruction. A failed attempt does not append an edge.
 pub open spec fn rejected(fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, split: usize,
@@ -2299,10 +2326,19 @@ pub open spec fn runtime_checked<'a, E, C: FnOnce(&'a [u8]) -> Result<(), E>>(
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires forall |prefix: &'a [u8]| #[trigger] check_runtime.requires((prefix,)),
     ensures match out {
-        Ok((root, seal)) =>
-            audited(fs@, bytes@, rust@, split, nodes@, budget, root, seal)
-            && runtime_checked(rust@, split, check_runtime),
-        Err(RuntimeAuditError::Core(e)) => rejected(fs@, bytes@, rust@, split, nodes@, budget, e),
+        Ok((root, seal)) => {
+            &&& audited(fs@, bytes@, rust@, split, nodes@, budget, root, seal)
+            &&& runtime_checked(rust@, split, check_runtime)
+            &&& bytes@.len() <= 524288 && budget == 500000000 ==>
+                audited_erasure(fs@, bytes@, rust@, split, nodes@, budget, root, seal)
+        },
+        Err(RuntimeAuditError::Core(e)) => {
+            &&& rejected(fs@, bytes@, rust@, split, nodes@, budget, e)
+            &&& if let AuditError::Files(saved) = &e {
+                bytes@.len() <= 524288 && budget == 500000000 ==>
+                    saved_replay_erasure(fs@, bytes@, rust@, split, nodes@, budget, saved.view())
+            } else { true }
+        },
         Err(RuntimeAuditError::Runtime(_)) => true,
     },
 ))]
@@ -2313,7 +2349,17 @@ pub fn audit_with_runtime<'a, O: ReplayObserver, E, C: FnOnce(&'a [u8]) -> Resul
 ) -> Result<(ReplayStart, Option<Seal>), RuntimeAuditError<E>> {
     let (root, seal) = match audit(fs, bytes, limit, rust, split, nodes, budget, observe) {
         Ok(result) => result,
-        Err(e) => return Err(RuntimeAuditError::Core(e)),
+        Err(e) => {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                if bytes@.len() <= 524288 && budget == 500000000 {
+                    if let AuditError::Files(saved) = &e {
+                        prove_saved_replay_erasure(fs@, bytes@, rust@, split, nodes@, *saved);
+                    }
+                }
+            }
+            return Err(RuntimeAuditError::Core(e));
+        },
     };
     let prefix = &rust[..split];
     let checked = check_runtime(prefix);
@@ -2325,6 +2371,9 @@ pub fn audit_with_runtime<'a, O: ReplayObserver, E, C: FnOnce(&'a [u8]) -> Resul
                 assert(prefix@ == rust@.take(split as int));
                 assert(check_runtime.ensures((prefix,), checked));
                 assert(runtime_checked(rust@, split, check_runtime));
+                if bytes@.len() <= 524288 && budget == 500000000 {
+                    prove_audited_erasure(fs@, bytes@, rust@, split, nodes@, root, seal);
+                }
             }
             Ok((root, seal))
         },

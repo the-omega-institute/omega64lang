@@ -15,6 +15,7 @@ use vstd::std_specs::cmp::PartialEqSpec;
 
 #[path = "binary.rs"]
 mod binary;
+pub use binary::relay::{HStateProjection, erased_step, erased_file_step, erased_prefix, erased_root, audited_erasure, saved_replay_erasure, prove_audited_erasure, prove_saved_replay_erasure};
 
 struct H { table:u64,mode:u64, heap:Vec<Vec<u64>>,bytes:[Vec<u8>;2],pending:Vec<u8>,fuel:u64,memory:u64,budget:u64,name:Vec<u8>,files:crate::procedure::ReplayOutputs,stack:Vec<u64>,fault:u8 }
 impl H {
