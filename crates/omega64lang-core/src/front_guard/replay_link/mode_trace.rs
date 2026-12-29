@@ -554,6 +554,86 @@ pub(super) proof fn first_unaffordable(fs: Seq<Function>, bytes: Seq<u8>, p: Pla
     (k + 1, before, after)
 }
 
+pub(super) open spec fn scalar_fuel_edge(kind: Kind) -> bool {
+    matches!(kind, Kind::Local(_) | Kind::Op(0..=11 | 22) | Kind::Call(_) | Kind::If(_) | Kind::Loop)
+}
+
+/// An unfunded scalar instruction stops at the same host instruction.
+#[verifier::spinoff_prover]
+pub(super) proof fn mode_unfunded_scalar(fs: Seq<Function>, bytes: Seq<u8>, total: int,
+    a: ModeMachine, b: ModeMachine, p: Plain, q: Plain, out: ModeAnswer)
+    requires mode_poised(fs, total, a, p), mode_host(fs, bytes, a, b, out),
+        p.turn(fs, bytes) == Turn::Go(q), p.paid <= total < q.paid,
+        scalar_fuel_edge(super::leaf_scalars::at(fs, p, 0)),
+    ensures out == (ModeAnswer { told: Answer::Stopped, fault: None }),
+{
+    let kind = kind_at(fs, p);
+    let h = other(fs, bytes, total, a, b, p, out);
+    let m = a.on(h);
+    let n = b.on(h);
+    let p0 = p.shifted(h.used() - p.used);
+    let vm = m.b.vm;
+    let len = fs[p.id as int].code@.len() as usize;
+    assert(vm.fuel + p.paid == total);
+
+    match kind {
+        Kind::Local(_) | Kind::Op(_) => {
+            let (op, r) = data_entry(fs, bytes, total, m, n, p0, out.told);
+            match kind {
+                Kind::Op(i) if i <= 11 => {
+                    crate::audit_rules::numeric_row(i);
+                    assert(q.paid == p.paid + 4 && vm.fuel < 4);
+                    let actual = match op { Operation::Numeric(r) => r, _ => (Ok(()), None) };
+                    assert(op == Operation::Numeric(actual));
+                    if actual.0.is_ok() {
+                        let receipt = choose |receipt: Receipt| #[trigger] crate::procedure::numeric_completion(
+                            i, &m.b.segment, &n.b.segment, vm.stack, n.b.vm.stack, vm.fuel, n.b.vm.fuel, receipt, actual);
+                        assert(n.b.vm.fuel + 4 == vm.fuel);
+                        assert(false);
+                    }
+                },
+                Kind::Op(22) => {
+                    crate::audit_rules::drop_row();
+                    assert(q.paid == p.paid + 2 && vm.fuel < 2);
+                    assert(op is Intrinsic && !op.completed());
+                },
+                Kind::Local(_) => {
+                    assert(q.paid == p.paid + 1 && vm.fuel == 0);
+                    assert(op is Intrinsic && !op.completed());
+                },
+                _ => { assert(false); },
+            }
+            assert(r.is_none() && failure(op) == Answer::Stopped);
+        },
+        Kind::Call(callee) => {
+            assert(q.paid == p.paid + fs[callee as int].args);
+            assert(vm.fuel < fs[callee as int].args);
+            if out.told != Answer::Stopped {
+                let e = choose |e: Option<Result<(), Fault>>|
+                    #[trigger] entering(fs, p.id, callee, m.b, n.b, e) && e == Some(Ok::<(), Fault>(()));
+                assert(callee < fs.len());
+                assert(crate::procedure::valid_function(fs, PRIMITIVES@, callee as int));
+                assert(fs[callee as int].slots <= 64);
+                assert(crate::procedure::entered(fs, p.id, callee, vm, n.b.vm, n.b.slots));
+                assert(n.b.vm.fuel + fs[callee as int].args == vm.fuel);
+                assert(false);
+            }
+        },
+        Kind::If(_) | Kind::Loop => {
+            assert(q.paid == p.paid + 1 && vm.fuel == 0);
+            if out.told != Answer::Stopped {
+                let (mid, receipt) = choose |mid: DataBoundary, receipt: DispatchStatus|
+                    #[trigger] controlled(kind, len, m.b, mid, receipt)
+                    && out.told == answer(receipt, mid.vm);
+                assert(crate::control::replay_control_outcome(vm.stack, vm.frame, len, 0,
+                    crate::procedure::decoded(kind)) == ReplayProgress::Fuel);
+                assert(out.told == Answer::Stopped);
+            }
+        },
+        _ => { assert(false); },
+    }
+}
+
 /// The transfer. Nothing is assumed about the outcome on the runtime heap.
 pub(super) proof fn mode_carry(fs: Seq<Function>, bytes: Seq<u8>, total: int, a: ModeMachine, p: Plain, n: nat)
     requires mode_poised(fs, total, a, p), p.fits(fs, bytes, n), match p.run(fs, bytes, n) {

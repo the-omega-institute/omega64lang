@@ -2934,6 +2934,13 @@ pub(super) proof fn trial_call_fuel(fs: Seq<Function>, bytes: Seq<u8>,
                 &&& before.turn(fs, bytes) == Turn::Go(after)
                 &&& before.paid <= total < after.paid
                 &&& super::replay_link::mode_surely(fs, bytes, total, m, p, k)
+                &&& forall |before_vm: super::replay_link::ModeMachine,
+                    after_vm: super::replay_link::ModeMachine, answer: super::replay_link::ModeAnswer|
+                    #[trigger] super::replay_link::mode_host(fs, bytes, before_vm, after_vm, answer)
+                    && super::replay_link::mode_poised(fs, total, before_vm, before)
+                    && super::replay_link::scalar_fuel_edge(at(fs, before, 0))
+                    ==> answer == (super::replay_link::ModeAnswer {
+                        told: super::replay_link::Answer::Stopped, fault: None })
                 &&& forall |i: nat| i <= k ==> {
                     let step = #[trigger] p.run(fs, bytes, i);
                     &&& step is Go && step->Go_0.paid <= total
@@ -2945,6 +2952,17 @@ pub(super) proof fn trial_call_fuel(fs: Seq<Function>, bytes: Seq<u8>,
     let (cut, q, n) = trial_call_returns(fs, bytes, ops, clock, neg, word, trial, guard,
         inc, reader, board, p, x, a, b, count);
     let unpaid = super::replay_link::mode_funded_call(fs, bytes, total, m, p, n, q);
+    if let Some((_, before, after)) = unpaid {
+        assert forall |before_vm: super::replay_link::ModeMachine,
+            after_vm: super::replay_link::ModeMachine, answer: super::replay_link::ModeAnswer|
+            #[trigger] super::replay_link::mode_host(fs, bytes, before_vm, after_vm, answer)
+            && super::replay_link::mode_poised(fs, total, before_vm, before)
+            && super::replay_link::scalar_fuel_edge(at(fs, before, 0))
+            implies answer == (super::replay_link::ModeAnswer {
+                told: super::replay_link::Answer::Stopped, fault: None }) by {
+            super::replay_link::mode_unfunded_scalar(fs, bytes, total, before_vm, after_vm, before, after, answer);
+        }
+    }
     (cut, q, n, unpaid)
 }
 
