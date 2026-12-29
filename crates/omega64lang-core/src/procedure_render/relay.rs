@@ -179,6 +179,8 @@ pub(super) fn step(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):
         i!=23,site(fs,bytes,files,path.v[at],i),state_linked(final(h),path.v[at+1]),
         i!=24 ==> final(h).files==old(h).files && final(h).budget==old(h).budget,
         i==24 ==> final(h).budget<=old(h).budget && final(h).files.view()!=old(h).files.view(),
+        i == 24 ==>
+            h_projection(final(h)) == save_projection(h_projection(old(h)), path.v[at], path.v[at+1]),
         projects_buffer_op(i) ==>
             h_projection(final(h)) == buffer_projection(h_projection(old(h)), path.v[at+1]),
         i == 25 || i == 26 ==>
@@ -186,6 +188,7 @@ pub(super) fn step(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):
 {
     if i==24 {
         save::edge(h,i,Ghost(fs),Ghost(bytes),Ghost(files),Ghost(path),Ghost(at));
+        proof { save_projection_matches(old(h), h, path.v[at], path.v[at+1]); }
     } else if i==25 || i==26 {
         proof { assert(path.v[at].record_step(fs,bytes,path.v[at+1],&path.seg[at],&path.seg[at+1])); }
         raw::edge(h,i,Ghost(fs),Ghost(bytes),Ghost(files),Ghost(path),Ghost(at));
@@ -378,6 +381,8 @@ fn advance(h:&mut H,fs:&[Function],bytes:&[u8],row:&Fetch,
             Kind::Text { .. } => true,
             _ => false,
         } ==> h_projection(final(h)) == buffer_projection(h_projection(old(h)), path.v[at+1]),
+        path.v[at].active.kind(fs@) == Kind::Op(24) ==>
+            h_projection(final(h)) == save_projection(h_projection(old(h)), path.v[at], path.v[at+1]),
 {
     let ghost q = path.v[at];
     let ghost r = path.v[at+1];
@@ -595,6 +600,61 @@ proof fn buffer_projection_link(p: HStateProjection, q: RowPoint, r: RowPoint)
     let next = buffer_projection(p, r);
     assert forall |i: int| 0 <= i < m.words().len() implies
         #[trigger] next.heap[i] == m.words()[i]@ by {};
+}
+
+spec fn save_projection(p: HStateProjection, q: RowPoint, r: RowPoint) -> HStateProjection {
+    let s = q.active.vm.stack;
+    let key = s[s.len()-2].value as int;
+    HStateProjection {
+        files: r.files, budget: save::available(r.files) as u64,
+        name: procedure::byte_values(q.heaps.last().words()[key]@), pending: Seq::empty(),
+        ..stack_fuel_projection(p, r)
+    }
+}
+
+proof fn save_projection_matches(before: &H, after: &H, q: RowPoint, r: RowPoint)
+    requires state_linked(before, q), state_linked(after, r), before.stored(after),
+        q.active.vm.stack.len() >= 2,
+    ensures h_projection(after) == save_projection(h_projection(before), q, r),
+{
+    let s = q.active.vm.stack;
+    let key = s[s.len()-2].value;
+    assert(before.stack@[before.stack@.len()-2] == key);
+    assert(before.good(key));
+    assert(before.heap@[key as int]@ == q.heaps.last().words()[key as int]@);
+    assert(after.pending@ =~= Seq::<u8>::empty());
+}
+
+#[verifier::spinoff_prover]
+proof fn save_projection_link(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    path: DrivePath, at: int, p: HStateProjection)
+    requires route(fs,bytes,files,path), 0 <= at < path.v.len()-1,
+        path.v[at].active.kind(fs) == Kind::Op(24), projection_linked(&p, path.v[at]),
+    ensures ({
+        let q = path.v[at];
+        let r = path.v[at+1];
+        let next = save_projection(p, q, r);
+        let payload = procedure::byte_values(q.heaps.last().words()[q.active.vm.stack.last().value as int]@);
+        let nodes = next.name == procedure::NODES_NAME@;
+        &&& projection_linked(&next, r)
+        &&& nodes || next.name == procedure::RUST_NAME@
+        &&& p.files.at(nodes).is_none()
+        &&& next.files == save::next_files(p.files, nodes, payload)
+        &&& next.budget + payload.len() == p.budget
+        &&& next.pending.len() == 0
+        &&& next.stack == p.stack.take(p.stack.len()-2)
+        &&& next.fuel + 3 == p.fuel
+        &&& path.seg[at] == path.seg[at+1]
+    }),
+{
+    let q = path.v[at];
+    let r = path.v[at+1];
+    render::project(fs,bytes,files,path);
+    assert(visit(fs,bytes,files,path,at));
+    assert(render::word_action(fs,q,r));
+    assert(q.record_answer(fs,r,&path.seg[at],&path.seg[at+1]));
+    save::add_one(fs,q,r);
+    assert(save::valid_files(r.files, save::available(r.files) as u64));
 }
 
 #[verifier::spinoff_prover]

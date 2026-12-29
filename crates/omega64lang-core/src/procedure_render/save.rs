@@ -350,6 +350,7 @@ pub(super) fn edge(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):
         path.v[at].active.kind(fs)==Kind::Op(i),input(old(h),path.v[at]),
     ensures moved(fs,bytes,files,path,at,i,old(h),final(h)),
         input(final(h),path.v[at+1]),site(fs,bytes,files,path.v[at],i),
+        old(h).stored(final(h)),
         final(h).budget<=old(h).budget,final(h).files.view()!=old(h).files.view(),
 {
     let ghost q=path.v[at];
@@ -463,11 +464,11 @@ pub(super) fn stop_at(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(byte
 }
 }
 verus!{
-spec fn available(v:ReplayFiles)->int {
+pub(super) open spec fn available(v:ReplayFiles)->int {
     50331648int-size_of_msg(v.rust)-size_of_msg(v.nodes)
 }
 #[verifier::spinoff_prover]
-proof fn add_one(fs:Seq<Function>,q:RowPoint,r:RowPoint)
+pub(super) proof fn add_one(fs:Seq<Function>,q:RowPoint,r:RowPoint)
     requires q.active.kind(fs)==Kind::Op(24),render::word_action(fs,q,r),
     ensures ({
         let a=q.active.vm.stack;
