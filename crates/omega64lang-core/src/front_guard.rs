@@ -77601,13 +77601,15 @@ impl ParseLineCalls {
         assert(v[j+1].vm_step(fs, bytes, v[j+2]));
         assert(v[j+2].vm_step(fs, bytes, v[j+3]));
         assert(v[j+3].heaps == v[j+1].heaps && a.files == caller.files);
+        assert(a.active.id == fields);
         if p == lf {
             let lead = self.ordinary_walk_field_limit(fs, bytes, path, line, fields, row, k, s, p);
             assert(token_bytes(&z, src, s));
             // The lead exposes the local heap. Recover the corresponding
             // raw history from the guard's consecutive edges.
             assert(v[k].heaps == v[j+1].heaps) by {
-                FieldGuard::recover_outer(fs, bytes, path, j+3, k-1, a);
+                let guard = FieldGuard::recover_outer(fs, bytes, path, j+3, k-1, a);
+                assert(guard.next.active.id == fields && v[k-2].active.id == fields);
                 RowTrace::launch_vm_step(fs, bytes, v, k-2);
                 assert(v[k-2].heaps == v[j+3].heaps);
             }
