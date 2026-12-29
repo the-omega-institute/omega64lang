@@ -2910,10 +2910,11 @@ pub(super) proof fn trial_call_returns(fs: Seq<Function>, bytes: Seq<u8>,
 #[verifier::spinoff_prover]
 pub(super) proof fn trial_call_fuel(fs: Seq<Function>, bytes: Seq<u8>,
     ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
-    guard: usize, inc: usize, reader: usize, board: usize, p: Plain, x: Words,
+    guard: usize, inc: usize, reader: usize, board: usize, m: super::replay_link::ModeMachine, p: Plain, x: Words,
     a: u64, b: u64, count: u64, total: int) -> (out: (Plain, Plain, nat, Option<(nat, Plain, Plain)>))
     requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
         crate::procedure::valid_program(fs, ops), calls(fs, p, trial), p.paid <= total,
+        super::replay_link::mode_poised(fs, total, m, p),
         p.x == Words::Put(count, Box::new(Words::Put(b, Box::new(Words::Put(a, Box::new(x)))))),
     ensures ({
         let (cut, q, n, unpaid) = out;
@@ -2926,12 +2927,13 @@ pub(super) proof fn trial_call_fuel(fs: Seq<Function>, bytes: Seq<u8>,
         &&& cut.turn(fs, bytes) == Turn::Go(q)
         &&& q.x is Put && q == gave(p, q.x->Put_0, x, q.paid)
         &&& match unpaid {
-            None => q.paid <= total,
+            None => q.paid <= total && super::replay_link::mode_surely(fs, bytes, total, m, p, n),
             Some((k, before, after)) => {
                 &&& total < q.paid && k < n
                 &&& p.run(fs, bytes, k) == Turn::Go(before)
                 &&& before.turn(fs, bytes) == Turn::Go(after)
                 &&& before.paid <= total < after.paid
+                &&& super::replay_link::mode_surely(fs, bytes, total, m, p, k)
                 &&& forall |i: nat| i <= k ==> {
                     let step = #[trigger] p.run(fs, bytes, i);
                     &&& step is Go && step->Go_0.paid <= total
@@ -2942,8 +2944,7 @@ pub(super) proof fn trial_call_fuel(fs: Seq<Function>, bytes: Seq<u8>,
 {
     let (cut, q, n) = trial_call_returns(fs, bytes, ops, clock, neg, word, trial, guard,
         inc, reader, board, p, x, a, b, count);
-    let unpaid = if q.paid <= total { None }
-        else { Some(super::replay_link::first_unaffordable(fs, bytes, p, n, q, total)) };
+    let unpaid = super::replay_link::mode_funded_call(fs, bytes, total, m, p, n, q);
     (cut, q, n, unpaid)
 }
 

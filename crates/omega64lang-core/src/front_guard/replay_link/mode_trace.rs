@@ -613,6 +613,46 @@ pub(super) proof fn segment_fits(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, n:
     }
 }
 
+/// A call that preserves the heap and its charge reaches the last funded
+/// state on the actual mode heap without needing an extra buffer allowance.
+#[verifier::spinoff_prover]
+pub(super) proof fn mode_funded_call(fs: Seq<Function>, bytes: Seq<u8>, total: int,
+    m: ModeMachine, p: Plain, n: nat, q: Plain) -> (out: Option<(nat, Plain, Plain)>)
+    requires mode_poised(fs, total, m, p), p.run(fs, bytes, n) == Turn::Go(q),
+        q.h == p.h && q.used == p.used,
+    ensures match out {
+        None => q.paid <= total && mode_surely(fs, bytes, total, m, p, n),
+        Some((k, before, after)) => {
+            &&& total < q.paid && k < n
+            &&& p.run(fs, bytes, k) == Turn::Go(before) && before.turn(fs, bytes) == Turn::Go(after)
+            &&& before.paid <= total < after.paid
+            &&& mode_surely(fs, bytes, total, m, p, k)
+            &&& forall |i: nat| i <= k ==> {
+                let step = #[trigger] p.run(fs, bytes, i);
+                &&& step is Go && step->Go_0.paid <= total
+            }
+        },
+    },
+{
+    poised_live(fs, total, m, p);
+    let h = rebased(&m.heap);
+    sized(fs, total, m.on(h), p.counted(m.heap.active() as int));
+    if q.paid <= total {
+        segment_fits(fs, bytes, p, n);
+        mode_carry(fs, bytes, total, m, p, n);
+        return None;
+    }
+
+    let (k, before, after) = first_unaffordable(fs, bytes, p, n, q, total);
+    p.chain(fs, bytes, k, before, (n - k) as nat);
+    totals(fs, bytes, p, k);
+    totals(fs, bytes, before, (n - k) as nat);
+    assert(before.used == p.used && before.h.len() == p.h.len());
+    segment_fits(fs, bytes, p, k);
+    mode_carry(fs, bytes, total, m, p, k);
+    Some((k, before, after))
+}
+
 /// carried on the runtime heap. Theorems that lift a phase with carried and
 /// ask for p.used + bound <= 32,000,000 lift the same way with this one and
 /// ask for live size + bound instead.
