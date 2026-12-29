@@ -10,7 +10,7 @@ use super::leaf_clock_100_code::{zero_audited, zero_id};
 use super::leaf_clock_code::{clock_audited, clock_code, last_id, prefix_id};
 use super::leaf_code::{ones_code, tail_shape};
 use super::leaf_clock_slots::{slots_args, slots_power_call, slots_power_receipt,
-    slots_probe_general_call, slots_three_call, slots_three_receipt};
+    slots_late_quick, slots_probe_general_call, slots_three_call, slots_three_receipt};
 use super::leaf_scalars::{at, binary_by, binary_of, both_bits, branch, close, combine, enter,
     goes, goes_on, inner, load, mark, moved, neg_goes, one, ones_call, ones_hits, store,
     used_call as proof_used_call, used_steps, used_ticks as proof_used_ticks, when};
@@ -2108,6 +2108,8 @@ proof fn trial_slots_general_round(fs: Seq<Function>, bytes: Seq<u8>, neg: usize
         let saved = p.l.update(8, mask).update(9, p.l[9].wrapping_add(1));
         &&& n > 0 && p.run(fs, bytes, n) == Turn::Go(q)
         &&& q.l.len() == 14 && q.l[2] == p.l[2]
+        &&& p.l[9] > 1 && slots_late_quick(p.l[8], p.l[0], p.l[1])
+            ==> q.paid - p.paid <= 634
         &&& if mask == 65280 {
             q == (Plain { pc: 174, l: saved, paid: q.paid, ..p })
         } else {

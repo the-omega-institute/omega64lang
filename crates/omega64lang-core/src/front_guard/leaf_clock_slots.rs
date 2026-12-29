@@ -626,6 +626,10 @@ proof fn slots_general_entry(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, p: P
     q
 }
 
+spec fn slots_late_mask(sel: u64, low: u64) -> u64 {
+    if low == 1 { sel | 20224 } else { (sel | 20224) | 4096 }
+}
+
 /// Late position seeds all the easy slots before the remaining scans.
 #[verifier::spinoff_prover]
 proof fn slots_late_gate(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, p: Plain) -> (q: Plain)
@@ -634,7 +638,7 @@ proof fn slots_late_gate(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, p: Plain
     ensures ({
         let late = p.l[3] > 1;
         let even = p.l[4] != 1;
-        let s = if even { (p.l[0] | 20224) | 4096 } else { p.l[0] | 20224 };
+        let s = slots_late_mask(p.l[0], p.l[4]);
         &&& goes(fs, bytes, p, if late { (18 + when(even, 5)) as nat } else { 4nat }, q)
         &&& if late {
             &&& q == (Plain { pc: 322, l: p.l.update(0, s), paid: p.paid + 28 + when(even, 7), ..p })
@@ -2915,6 +2919,27 @@ proof fn slots_probe_from_501(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: 
     }
 }
 
+spec fn slots_direct_prefix(prefix: u64, modulus: u64) -> bool {
+    prefix < modulus && prefix & prefix.wrapping_add(1) == 0 && prefix != 0
+}
+
+spec fn slots_shifted_prefix(prefix: u64, modulus: u64, sel: u64, low: u64) -> bool {
+    let step = first_one(prefix);
+    &&& prefix < modulus && sel & 20224 == 20224
+    &&& prefix & prefix.wrapping_add(step) == 0
+    &&& (low >= step || sel & 4096 != 0)
+}
+
+/// The late gate can return directly from its mask or through either
+/// ordinary prefix scan before the top/band traversal.
+pub(super) closed spec fn slots_late_quick(sel: u64, a: u64, b: u64) -> bool {
+    let low = first_one(b);
+    let mask = slots_late_mask(sel, low);
+    let modulus = slots_modulus(b);
+    &&& (mask & 65280 == 65280 || slots_direct_prefix(a >> 1, modulus)
+        || slots_shifted_prefix(a >> 1, modulus, mask, low))
+}
+
 /// The first ordinary scan tests the same nonempty low-run prefix and
 /// selects its real body or the next guard.
 #[verifier::spinoff_prover]
@@ -2925,7 +2950,7 @@ proof fn slots_probe_run_guard(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg:
         0 <= p.depth, p.depth+p.id < 128,
     ensures ({
         let prefix = p.l[13];
-        let keep = prefix < p.l[5] && prefix & prefix.wrapping_add(1) == 0 && prefix != 0;
+        let keep = slots_direct_prefix(prefix, p.l[5]);
         &&& goes(fs, bytes, p, 24, q)
         &&& q == (Plain { pc: if keep { 347usize } else { 392usize }, paid: p.paid+46, ..p })
     }),
@@ -3149,6 +3174,7 @@ proof fn slots_probe_run_used(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: 
         let value = used_bits(p.l[0], a, b, r, 8);
         &&& p.run(fs, bytes, 8+used_steps(a, b, r)) == Turn::Go(q)
         &&& q == moved(p, 9, Words::Empty, p.l.update(0, value), 11+proof_used_ticks(a, b, r))
+        &&& 11 <= q.paid - p.paid <= 201
     }),
 {
     reveal(slots_ones_code);
@@ -3234,6 +3260,7 @@ proof fn slots_probe_run_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg
         let (q, steps) = out;
         &&& steps > 0 && p.run(fs, bytes, steps) == Turn::Go(q)
         &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+        &&& 0 <= q.paid - p.paid <= 443
     }),
 {
     let first = slots_probe_run_used(fs, bytes, p, neg, used);
@@ -3392,6 +3419,8 @@ proof fn slots_probe_shift_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, n
     ensures ({
         let (q, steps, returned) = out;
         &&& steps > 0 && goes(fs, bytes, p, steps, q)
+        &&& 0 <= q.paid - p.paid <= 164
+        &&& slots_shifted_prefix(p.l[13], p.l[5], p.l[0], p.l[4]) ==> returned
         &&& if returned {
             q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
         } else {
@@ -3453,6 +3482,9 @@ proof fn slots_probe_from_331(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: 
         let (q, steps) = out;
         &&& steps > 0 && p.run(fs, bytes, steps) == Turn::Go(q)
         &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+        &&& (slots_direct_prefix(p.l[13], p.l[5])
+            || slots_shifted_prefix(p.l[13], p.l[5], p.l[0], p.l[4]))
+            ==> q.paid - p.paid <= 489
     }),
 {
     let first = slots_probe_run_guard(fs, bytes, p, neg, used);
@@ -3489,6 +3521,10 @@ proof fn slots_probe_late_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, ne
         let (q, steps) = out;
         &&& steps > 0 && p.run(fs, bytes, steps) == Turn::Go(q)
         &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+        &&& slots_late_mask(p.l[0], p.l[4]) & 65280 == 65280 ==> q.paid - p.paid <= 48
+        &&& (slots_direct_prefix(p.l[13], p.l[5])
+            || slots_shifted_prefix(p.l[13], p.l[5], slots_late_mask(p.l[0], p.l[4]), p.l[4]))
+            ==> q.paid - p.paid <= 536
     }),
 {
     let entry = slots_late_gate(fs, bytes, neg, p);
@@ -3850,11 +3886,14 @@ proof fn slots_probe_body_returns(fs: Seq<Function>, bytes: Seq<u8>, neg: usize,
         let (q, steps) = out;
         &&& steps > 0 && p.run(fs, bytes, steps) == Turn::Go(q)
         &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+        &&& p.l[3] > 1 && slots_late_quick(p.l[0], p.l[1], p.l[2])
+            && p.l[13] == p.l[1] >> 1 ==> q.paid - p.paid <= 569
     }),
 {
     reveal(slots_ones_code);
     reveal(slots_early_code);
     reveal(slots_late_code);
+    reveal(slots_late_quick);
     let b = p.l[2];
     let first = slots_general_entry(fs, bytes, neg, p);
     let count = if b >> 63 != 0 { 17nat } else { 19nat };
@@ -3903,6 +3942,7 @@ pub(super) proof fn slots_probe_general_call(fs: Seq<Function>, bytes: Seq<u8>, 
         &&& steps > 9 && p.run(fs, bytes, steps) == Turn::Go(q)
         &&& q.x is Put && q == gave(p, q.x->Put_0, x, q.paid)
         &&& p.turn(fs, bytes) is Go
+        &&& position > 1 && slots_late_quick(sel, a, b) ==> q.paid - p.paid <= 587
         &&& super::fence::stays(fs, bytes, p.turn(fs, bytes)->Go_0, (steps - 2) as nat, p.depth + 1, id, -1)
         &&& exists |cut: Plain|
             #[trigger] p.run(fs, bytes, (steps - 1) as nat) == Turn::Go(cut)
