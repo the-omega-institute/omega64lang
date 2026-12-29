@@ -1,7 +1,7 @@
 //! The early returns and reduction of clock_hard.
 use super::*;
 use alloc::boxed::Box;
-use super::helper_progress::{bit, calls, gave, leaves};
+use super::helper_progress::{bit, calls, gave, leaves, piled};
 use super::leaf_bound::{graph_ones, graph_tail, hard_at, ones_at, slots_at, used_at};
 use super::leaf_clock::{divide, divide_zero, kept, kept_by, last_body, last_call, packed, prefix_body, prefix_call,
     returned, with_local, Scan};
@@ -9,14 +9,16 @@ use super::leaf_clock_100::{head_below, stepped, zero_body, zero_call};
 use super::leaf_clock_100_code::{zero_audited, zero_id};
 use super::leaf_clock_code::{clock_audited, clock_code, last_id, prefix_id};
 use super::leaf_code::{ones_code, tail_shape};
+use super::leaf_loops::{board_slots, board_steps, board_ticks as per_board_tick, poured, poured_cells,
+    sources, sum_slots, supplied};
 use super::leaf_clock_slots::{slots_args, slots_power_call, slots_power_receipt,
     slots_power_receipt_bound, slots_probe_general_call, slots_three_call, slots_three_receipt,
     slots_three_receipt_bound};
 use super::leaf_scalars::{at, binary_by, binary_of, both_bits, branch, close, combine, enter,
-    goes, goes_on, inner, load, mark, moved, neg_goes, one, ones_call, ones_hits, store,
+    goes, goes_on, inner, load, mark, moved, neg_goes, one, ones_call, ones_hits, result, store,
     used_call as proof_used_call, used_steps, used_ticks as proof_used_ticks, when};
-use super::leaf_walks::{goes_walks, literal, repeat, stores, stores_walks, walks, walks_back, walks_goes,
-    walks_on, walks_run, yields_walks};
+use super::leaf_walks::{drop_word, goes_walks, grown, joins_buffer, literal, read_cell, repeat, stores,
+    stores_walks, sum, walks, walks_back, walks_goes, walks_on, walks_run, write_buffer, yields_walks};
 use super::plain::*;
 use super::Kind::{Break, Call, End, If, Local as L, Loop, Op, Return, Finish};
 use super::Local::{Get, Set, Push};
@@ -3179,6 +3181,182 @@ pub(super) proof fn short_board_trial_funded(fs: Seq<Function>, bytes: Seq<u8>,
     let pfx = super::replay_link::mode_funded_call(fs, bytes, total, m, p, n, q);
     assert(pfx is None);
     (q, n)
+}
+
+/// Fetch the two actual table indices and build the six digit-sum arguments.
+#[verifier::spinoff_prover]
+proof fn short_board_digits_entry(fs: Seq<Function>, bytes: Seq<u8>, reader: usize, board: usize,
+    p: Plain) -> (q: Plain)
+    requires clock_sum_code(fs, p.id, reader, board), p.pc == 97, p.l.len() == 15,
+        p.x == Words::Empty, p.l[11] == 3,
+    ensures ({
+        let args = piled(seq![p.l[2], p.l[4], 2, 1, 0, 8], Words::Empty);
+        &&& p.run(fs, bytes, 14) == Turn::Go(q)
+        &&& q == (Plain { pc: 111, x: args, l: p.l.update(10, 2), paid: p.paid + 23, ..p })
+    }),
+{
+    reveal(clock_sum_code);
+    let e = Words::Empty;
+    let saved = kept_by(fs, bytes, p, 11, 1, 1, 10);
+    let a = load(fs, bytes, saved, 2);
+    let b = load(fs, bytes, a, 4);
+    let c = load(fs, bytes, b, 10);
+    let d = literal(fs, bytes, c, 1);
+    let k = d.x;
+    let lhs = load(fs, bytes, d, 10);
+    let rhs = literal(fs, bytes, lhs, 1);
+    assert(2u64 ^ 1u64 == 3u64 && 3u64 ^ 3u64 == 0u64) by (bit_vector);
+    let first = combine(fs, bytes, rhs, 9, 2, 1, k);
+    let last = load(fs, bytes, first, 11);
+    let v = combine(fs, bytes, last, 9, 3, 3, k);
+    let q = literal(fs, bytes, v, 8);
+    goes_on(fs, bytes, p, 4, saved, 1, a);
+    goes_on(fs, bytes, p, 5, a, 1, b);
+    goes_on(fs, bytes, p, 6, b, 1, c);
+    goes_on(fs, bytes, p, 7, c, 1, d);
+    goes_on(fs, bytes, p, 8, d, 1, lhs);
+    goes_on(fs, bytes, p, 9, lhs, 1, rhs);
+    goes_on(fs, bytes, p, 10, rhs, 1, first);
+    goes_on(fs, bytes, p, 11, first, 1, last);
+    goes_on(fs, bytes, p, 12, last, 1, v);
+    goes_on(fs, bytes, p, 13, v, 1, q);
+    assert(q.x == piled(seq![p.l[2], p.l[4], 2, 1, 0, 8], e)) by {
+        reveal_with_fuel(piled, 7);
+    }
+    goes_walks(fs, bytes, p, 14, q);
+    walks_run(fs, bytes, p, 14, q);
+    q
+}
+
+/// The board emits the first eight digits using the existing sums routine.
+#[verifier::spinoff_prover]
+pub(super) proof fn short_board_digits(fs: Seq<Function>, bytes: Seq<u8>,
+    ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
+    guard: usize, inc: usize, reader: usize, board: usize, p: Plain) -> (q: Plain)
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        crate::procedure::valid_program(fs, ops), p.id == clock, p.pc == 97,
+        p.l.len() == 15, p.x == Words::Empty, 0 <= p.depth, p.depth + p.id < 128, p.l[11] == 3,
+        supplied(p.h, p.l[2], p.l[4], sum_slots(2, 1, 0, 8)),
+    ensures ({
+        let s = sources(p.h, p.l[4], sum_slots(2, 1, 0, 8));
+        &&& p.run(fs, bytes, 171) == Turn::Go(q)
+        &&& q == (Plain { pc: 112, l: p.l.update(10, 2), x: one(0), paid: p.paid + 358,
+            h: poured(p.h, p.l[2], s), used: p.used + poured_cells(p.h, p.l[2], s), ..p })
+    }),
+{
+    reveal(clock_graph);
+    reveal(clock_sum_code);
+    let call = short_board_digits_entry(fs, bytes, reader, board, p);
+    let goal = p.l[2];
+    let sums = p.l[4];
+    let e = Words::Empty;
+    let slots = sum_slots(2, 1, 0, 8);
+    let s = sources(p.h, sums, slots);
+    assert(crate::procedure::valid_function(fs, ops, clock as int));
+    assert(crate::procedure::valid_row(fs, ops, clock as int, 111));
+    assert(reader < clock);
+    let tables = Words::Put(sums, Box::new(Words::Put(goal, Box::new(e))));
+    let terms = Words::Put(0, Box::new(Words::Put(1, Box::new(Words::Put(2, Box::new(tables))))));
+    assert(call.x == Words::Put(8, Box::new(terms))) by {
+        reveal_with_fuel(piled, 7);
+    }
+    super::leaf_bound::graph_sums_call(fs, bytes, clock, neg, word, trial, guard,
+        inc, reader, board, call, e, goal, sums, 2, 1, 0, 8);
+    let q = Plain { h: poured(p.h, goal, s), used: p.used + poured_cells(p.h, goal, s),
+        ..gave(call, 0, e, call.paid + 335) };
+    p.chain(fs, bytes, 14, call, 157);
+    q
+}
+
+/// Append the actual padding buffer and pass the original sound and pair handles.
+#[verifier::spinoff_prover]
+pub(super) proof fn short_board_digits_padding(fs: Seq<Function>, bytes: Seq<u8>, reader: usize, board: usize,
+    p: Plain) -> (q: Plain)
+    requires clock_sum_code(fs, p.id, reader, board), p.pc == 112, p.l.len() == 15,
+        p.x == one(0), 112 < p.h[p.l[4] as int].len(),
+        held(p.h, p.l[4]), joins_buffer(p.h, p.l[2], p.h[p.l[4] as int][112]),
+    ensures ({
+        let args = Words::Put(p.l[5], Box::new(Words::Put(p.l[8],
+            Box::new(Words::Put(p.l[3], Box::new(Words::Empty))))));
+        let padding = p.h[p.h[p.l[4] as int][112] as int];
+        &&& p.run(fs, bytes, 9) == Turn::Go(q)
+        &&& q == moved(grown(p, p.l[2], padding), 9, args, p.l, 15)
+    }),
+{
+    reveal(clock_sum_code);
+    let e = Words::Empty;
+    let start = drop_word(fs, bytes, p, 0, e);
+    let goal = load(fs, bytes, start, 2);
+    let sums = load(fs, bytes, goal, 4);
+    let index = literal(fs, bytes, sums, 112);
+    let padding = read_cell(fs, bytes, index, p.l[4], 112, one(p.l[2]));
+    let copied = write_buffer(fs, bytes, padding, p.l[2], p.h[p.l[4] as int][112], e);
+    let sound = load(fs, bytes, copied, 3);
+    let mask = load(fs, bytes, sound, 8);
+    let q = load(fs, bytes, mask, 5);
+    walks_goes(fs, bytes, p, 1, start, 1, goal);
+    walks_goes(fs, bytes, p, 2, goal, 1, sums);
+    walks_goes(fs, bytes, p, 3, sums, 1, index);
+    walks_on(fs, bytes, p, 4, index, 1, padding);
+    walks_on(fs, bytes, p, 5, padding, 1, copied);
+    walks_goes(fs, bytes, p, 6, copied, 1, sound);
+    walks_goes(fs, bytes, p, 7, sound, 1, mask);
+    walks_goes(fs, bytes, p, 8, mask, 1, q);
+    walks_run(fs, bytes, p, 9, q);
+    q
+}
+
+proof fn short_board_column_budget(sel: u64, count: nat)
+    requires count <= 20,
+    ensures sum(per_board_tick(sel), count) as int
+        <= if count <= 16 { 48 * (count as int) } else { 16 * 48 + 63 * (count - 16) },
+    decreases count,
+{
+    if count > 0 {
+        short_board_column_budget(sel, (count - 1) as nat);
+    }
+}
+
+/// Emit the checked twenty columns and the fixed tail, then return to the saved caller.
+#[verifier::spinoff_prover]
+pub(super) proof fn short_board_finish(fs: Seq<Function>, bytes: Seq<u8>,
+    ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
+    guard: usize, inc: usize, reader: usize, board: usize, p: Plain) -> (out: (Plain, nat))
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        crate::procedure::valid_program(fs, ops), p.id == clock, p.pc == 121,
+        p.l.len() == 15, 0 <= p.depth, p.depth + p.id < 128, p.rest is Above,
+        p.x == Words::Put(p.l[5], Box::new(Words::Put(p.l[8], Box::new(Words::Put(p.l[3],
+            Box::new(Words::Empty)))))),
+        supplied(p.h, p.l[3], p.l[5], board_slots(p.l[8])),
+    ensures ({
+        let (q, n) = out;
+        let s = sources(p.h, p.l[5], board_slots(p.l[8]));
+        &&& p.run(fs, bytes, n) == Turn::Go(q)
+        &&& q == (Plain { h: poured(p.h, p.l[3], s), used: p.used + poured_cells(p.h, p.l[3], s),
+            ..leaves(p, 0, p.paid + 22 + sum(per_board_tick(p.l[8]), 20) as int) })
+        &&& q.paid - p.paid <= 1042
+    }),
+{
+    reveal(clock_graph);
+    reveal(clock_sum_code);
+    let (dst, sel, pairs) = (p.l[3], p.l[8], p.l[5]);
+    let s = sources(p.h, pairs, board_slots(sel));
+    let e = Words::Empty;
+    let n = 14 + sum(board_steps(sel), 20);
+    let paid = p.paid + 22 + sum(per_board_tick(sel), 20) as int;
+    assert(crate::procedure::valid_function(fs, ops, clock as int));
+    assert(crate::procedure::valid_row(fs, ops, clock as int, 121));
+    assert(board < clock);
+    super::leaf_bound::graph_board_call(fs, bytes, clock, neg, word, trial, guard,
+        inc, reader, board, p, e, dst, sel, pairs);
+    let resumed = Plain { h: poured(p.h, dst, s), used: p.used + poured_cells(p.h, dst, s),
+        ..gave(p, 0, e, paid) };
+    let q = result(fs, bytes, resumed, 0);
+    goes_walks(fs, bytes, resumed, 1, q);
+    walks_run(fs, bytes, resumed, 1, q);
+    p.chain(fs, bytes, n, resumed, 1);
+    short_board_column_budget(sel, 20);
+    (q, n + 1)
 }
 
 }
