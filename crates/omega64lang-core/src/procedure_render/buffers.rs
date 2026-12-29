@@ -1246,6 +1246,15 @@ proof fn ordinary_indexed_guard<'a, E, C: FnOnce(&'a [u8]) -> Result<render::Run
     let (v, guard) = binary::indexed_ordinary_guard(fs, bytes, files, first, states.1);
     assert(v[0] == first[0] && v[1] == first[1]);
     assert(v[4].active.id == root.id && v[4].active.vm.fuel == guard[3].fuel);
+    // Push and Eq preserve the original slots, and If only consumes the stack word.
+    let push = v[1];
+    let cmp = v[2];
+    let branch = v[3];
+    push.launch_vm_data(fs, bytes, cmp);
+    cmp.launch_vm_data(fs, bytes, branch);
+    assert(cmp.active.slots == push.active.slots && branch.active.slots == cmp.active.slots);
+    assert(branch.vm_step(fs, bytes, v[4]));
+    assert(v[4].active.slots == branch.active.slots);
     let physical = seq![states.0] + guard;
     assert forall |i: int| 0 <= i < v.len() implies {
         let q = #[trigger] v[i];
