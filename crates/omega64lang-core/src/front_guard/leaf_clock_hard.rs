@@ -1611,6 +1611,135 @@ pub(super) closed spec fn trial_hard_receipt(sel: u64, a: u64, b: u64) -> Scan {
     }
 }
 
+/// Each reduction round shifts the prefix once and preserves the input mask.
+proof fn reduction_within_shifts(l: Seq<u64>, k: nat, cap: u64)
+    requires l.len() == 16, cap <= k <= 62, l[4] >> cap < l[3],
+    ensures reduction(l, k).rounds <= cap, reduction(l, k).slots.len() == 16,
+        reduction(l, k).slots[0] == l[0],
+    decreases k,
+{
+    let p = l[4];
+    if p >= l[3] {
+        assert(cap > 0) by { assert(p >> 0 == p) by (bit_vector); }
+        let next = reduction_slots(l);
+        let remaining = (cap - 1) as u64;
+        let j = (k - 1) as nat;
+        assert((p >> 1) >> remaining == p >> cap) by (bit_vector)
+            requires cap == remaining + 1, cap <= 62;
+        assert(next.len() == 16 && next[0] == l[0] && next[3] == l[3] && next[4] == p >> 1);
+        assert(j < k && remaining <= j);
+        assert(next[4] >> remaining < next[3]);
+        reduction_within_shifts(next, j, remaining);
+        assert(reduction(l, k).rounds == 1 + reduction(next, j).rounds
+            && reduction(l, k).slots == reduction(next, j).slots) by {
+            reveal_with_fuel(reduction, 2);
+        }
+    } else {
+        assert(reduction(l, k).rounds == 0 && reduction(l, k).slots == l) by {
+            reveal_with_fuel(reduction, 1);
+        }
+    }
+}
+
+proof fn middle_101_ones_bound(l: Seq<u64>, pc: usize)
+    requires l.len() == 16,
+    ensures ({
+        let m = middle_ones(l, 0xdf00, pc);
+        &&& (m.value == Some(0xdf00u64) || m.value == Some(0xff00u64))
+        &&& 0 <= m.ticks <= 54
+    }),
+{
+    let (b, kept, changed) = (l[2], l[7], l[8]);
+    let value = accum_bits(0xdf00, b, kept, changed);
+    assert(value == 0xdf00 || value == 0xff00) by (bit_vector)
+        requires value == accum_bits(0xdf00, b, kept, changed);
+}
+
+/// With only 101 missing, ending the band test fills the mask before
+/// the final selector. Every other midsection exit uses clock_ones.
+proof fn hard_middle_101_bound(l: Seq<u64>, pc: usize)
+    requires l.len() == 16, l[0] == 0xdf00, pc == 112 || pc == 119,
+    ensures ({
+        let m = hard_middle_receipt(l, pc);
+        &&& (m.value == Some(0xdf00u64) || m.value == Some(0xff00u64))
+        &&& 0 <= m.ticks <= 134
+    }),
+{
+    if pc == 112 {
+        middle_101_ones_bound(l, 117);
+    } else {
+        let g = middle_gap(l);
+        assert(l[0] & 12288u64 != 12288 && g[0] == 0xdf00);
+        if g[10].wrapping_sub(1) >= g[4] {
+            let seed = if g[5] == 0 { g[0] | 32768 } else { g[0] };
+            assert(seed == 0xdf00);
+            middle_101_ones_bound(g.update(0, seed), 159);
+        } else if g[5] != 0 {
+            assert(g[0] | 4096u64 == 0xdf00);
+            middle_101_ones_bound(g, 170);
+        } else {
+            let marked = g.update(0, g[0] | 8192);
+            assert(marked[0] == 0xff00);
+        }
+    }
+}
+
+/// Bound the actual Call receipt, including the three argument ticks.
+pub(super) proof fn trial_hard_101_receipt_bound(a: u64, b: u64, ha: u64, hb: u64)
+    requires ha < 64, hb < 64, a >> ha == 1, b >> hb == 1,
+    ensures ({
+        let r = trial_hard_receipt(0xdf00, a, b);
+        let shifts = if ha > hb { ha - hb - 1 } else { 0int };
+        &&& (r.value == 0xdf00 || r.value == 0xff00)
+        &&& 0 <= r.ticks <= 251 + 58 * shifts
+    }),
+{
+    let l = hard_slots(0xdf00, a, b);
+    let start = hard_prefix_receipt(l);
+    let receipt = trial_hard_receipt(0xdf00, a, b);
+    let general = hard_general_receipt(l);
+    let normal = hard_normal_receipt(0xdf00, a, b);
+    assert(receipt.value == normal.value.unwrap() && receipt.ticks == normal.ticks);
+    assert(start.slots.len() == 16 && start.slots[0] == 0xdf00);
+    if start.value.is_some() {
+        assert(start.value == Some(0xdf00u64) && 0 <= start.ticks <= 86);
+        assert(general == start && normal == start.after(9, 17));
+        return;
+    }
+
+    let cap = if ha > hb { (ha - hb - 1) as u64 } else { 0u64 };
+    assert(cap <= 62);
+    let prefix = a >> 1;
+    let next = prefix >> cap;
+    let limit = hard_twice(b);
+    if b >> 63 != 0 {
+        assert(next < u64::MAX) by (bit_vector) requires next == (a >> 1) >> cap;
+    } else {
+        assert(hb < 63) by (bit_vector) requires hb < 64, b >> hb == 1, b >> 63 == 0;
+        let total = 1int + cap + hb;
+        assert(ha <= total <= 63);
+        let shift = total as u64;
+        assert(next >> hb == a >> shift) by (bit_vector)
+            requires next == (a >> 1) >> cap, shift == 1 + cap + hb, shift <= 63;
+        assert(a >> shift <= 1) by (bit_vector)
+            requires ha <= shift < 64, a >> ha == 1;
+        assert((b << 1) >> hb >= 2) by (bit_vector)
+            requires hb < 63, b >> hb == 1, b >> 63 == 0;
+        assert(next < b << 1) by (bit_vector)
+            requires hb < 63, next >> hb <= 1, (b << 1) >> hb >= 2;
+    }
+    assert(start.slots[4] == prefix && start.slots[3] == limit && next < limit);
+    reduction_within_shifts(start.slots, 62, cap);
+    let r = reduction(start.slots, 62);
+    let pc = if r.slots[4] < r.slots[9] { 112 } else { 119 };
+    hard_middle_101_bound(r.slots, pc);
+    let middle = hard_middle_receipt(r.slots, pc);
+    assert(0 <= start.ticks <= 85);
+    assert(general.value == middle.value);
+    assert(general.ticks == start.ticks + 58 * r.rounds + 15 + middle.ticks);
+    assert(normal == general.after(9, 17));
+}
+
 /// The current y in local slot 1 is the word tested by not at PC134.
 /// A zero word breaks to PC174 without preparing any call arguments.
 #[verifier::spinoff_prover]
