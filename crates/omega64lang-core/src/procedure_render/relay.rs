@@ -39,6 +39,7 @@ fn text(h:&mut H,bytes:&[u8],start:usize,stop:usize,Ghost(fs):Ghost<Seq<Function
     requires route(fs,bytes@,files,path),0<=at<path.v.len()-1,state_linked(old(h),path.v[at]),
         bytes@.len()<=524288,path.v[at].active.kind(fs)==(Kind::Text{start,end:stop}),
     ensures state_linked(final(h),path.v[at+1]),
+        h_projection(final(h)) == buffer_projection(h_projection(old(h)), path.v[at+1]),
 {
     let ghost q=path.v[at];
     let ghost r=path.v[at+1];
@@ -63,6 +64,7 @@ fn text(h:&mut H,bytes:&[u8],start:usize,stop:usize,Ghost(fs):Ghost<Seq<Function
     proof {
         literal::text_join(old(h),h,&q.heaps.last(),&r.heaps.last(),a.stack,b.stack,
             bytes@,start,stop,a.frame.base,a.fuel,b.fuel,Ok(()));
+        buffer_projection_matches(old(h), h, q, r);
     }
 }
 }
@@ -179,12 +181,15 @@ pub(super) fn step(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):
         i==24 ==> final(h).budget<=old(h).budget && final(h).files.view()!=old(h).files.view(),
         projects_buffer_op(i) ==>
             h_projection(final(h)) == buffer_projection(h_projection(old(h)), path.v[at+1]),
+        i == 25 || i == 26 ==>
+            h_projection(final(h)) == stack_fuel_projection(h_projection(old(h)), path.v[at+1]),
 {
     if i==24 {
         save::edge(h,i,Ghost(fs),Ghost(bytes),Ghost(files),Ghost(path),Ghost(at));
     } else if i==25 || i==26 {
         proof { assert(path.v[at].record_step(fs,bytes,path.v[at+1],&path.seg[at],&path.seg[at+1])); }
         raw::edge(h,i,Ghost(fs),Ghost(bytes),Ghost(files),Ghost(path),Ghost(at));
+        assert(old(h).env(h) && h.heap == old(h).heap);
     } else {
         proof {
             if i==23 {
@@ -364,15 +369,15 @@ fn advance(h:&mut H,fs:&[Function],bytes:&[u8],row:&Fetch,
         path.v[at].record_answer(fs@,path.v[at+1],&path.seg[at],&path.seg[at+1]),
         completed_at(fs@,bytes@,files,path,at,old(h),final(h)),
         match path.v[at].active.kind(fs@) {
-            Kind::Op(i) => i < 12,
+            Kind::Op(i) => i < 12 || i == 25 || i == 26,
             Kind::Text { .. } => false,
             _ => true,
         } ==> h_projection(final(h)) == stack_fuel_projection(h_projection(old(h)), path.v[at+1]),
         match path.v[at].active.kind(fs@) {
-            Kind::Op(i) if projects_buffer_op(i) =>
-                h_projection(final(h)) == buffer_projection(h_projection(old(h)), path.v[at+1]),
-            _ => true,
-        },
+            Kind::Op(i) => projects_buffer_op(i),
+            Kind::Text { .. } => true,
+            _ => false,
+        } ==> h_projection(final(h)) == buffer_projection(h_projection(old(h)), path.v[at+1]),
 {
     let ghost q = path.v[at];
     let ghost r = path.v[at+1];
@@ -590,6 +595,83 @@ proof fn buffer_projection_link(p: HStateProjection, q: RowPoint, r: RowPoint)
     let next = buffer_projection(p, r);
     assert forall |i: int| 0 <= i < m.words().len() implies
         #[trigger] next.heap[i] == m.words()[i]@ by {};
+}
+
+#[verifier::spinoff_prover]
+proof fn text_projection_link(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    path: DrivePath, at: int, start: usize, end: usize, p: HStateProjection)
+    requires route(fs,bytes,files,path), 0 <= at < path.v.len()-1,
+        path.v[at].active.kind(fs) == (Kind::Text { start, end }),
+        projection_linked(&p, path.v[at]),
+    ensures ({
+        let r = path.v[at+1];
+        let next = buffer_projection(p, r);
+        let payload = Seq::new((end - start) as nat, |i: int| bytes[start + i] as u64);
+        &&& start <= end <= bytes.len()
+        &&& projection_linked(&next, r)
+        &&& next.heap == p.heap.push(payload)
+        &&& next.memory + 8 * payload.len() == p.memory
+        &&& next.stack == p.stack.push(p.heap.len() as u64)
+        &&& next.fuel + 1 == p.fuel
+        &&& path.seg[at] == path.seg[at+1]
+    }),
+{
+    let q = path.v[at];
+    let r = path.v[at+1];
+    let next = buffer_projection(p, r);
+    let heap = q.heaps.last();
+    let after = r.heaps.last();
+    let payload = Seq::new((end - start) as nat, |i: int| bytes[start + i] as u64);
+    render::project(fs,bytes,files,path);
+    assert(visit(fs,bytes,files,path,at));
+    assert(statement::buffer_action(fs,bytes,q,r));
+    assert(heap.added(&after,payload));
+    buffer_projection_link(p,q,r);
+    assert(next.heap =~= p.heap.push(payload)) by {
+        assert forall |i: int| 0 <= i < next.heap.len() implies
+            #[trigger] next.heap[i] == p.heap.push(payload)[i] by {
+            if i < p.heap.len() {
+                assert(after.words()[i] == heap.words()[i]);
+                assert(p.heap[i] == heap.words()[i]@);
+            }
+        };
+    };
+}
+
+#[verifier::spinoff_prover]
+proof fn raw_projection_link(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    path: DrivePath, at: int, i: usize, p: HStateProjection) -> (op: Operation)
+    requires route(fs,bytes,files,path), 0 <= at < path.v.len()-1,
+        i == 25 || i == 26, path.v[at].active.kind(fs) == Kind::Op(i),
+        projection_linked(&p, path.v[at]),
+    ensures ({
+        let r = path.v[at+1];
+        let next = stack_fuel_projection(p, r);
+        &&& projection_linked(&next, r)
+        &&& p.stack.len() >= 4 && next.fuel + 6 == p.fuel
+        &&& next.stack == p.stack.take(p.stack.len()-4).push(next.stack.last())
+        &&& raw::accepts(i as u64, p.stack, next.stack.last())
+    }),
+        op is Raw, op.completed(),
+        operation(path.v[at],Kind::Op(i),bytes,&path.seg[at],
+            snapshot(path.v[at+1],path.seg[at+1]),op),
+{
+    let q = path.v[at];
+    let r = path.v[at+1];
+    let a = q.active.vm;
+    let b = r.active.vm;
+    let k = Kind::Op(i);
+    render::project(fs,bytes,files,path);
+    assert(visit(fs,bytes,files,path,at));
+    assert(q.record_step(fs,bytes,r,&path.seg[at],&path.seg[at+1]));
+    assert(q.record_answer(fs,r,&path.seg[at],&path.seg[at+1]));
+    crate::audit_rules::raw_rows();
+    let ready = choose |u: ReplayState| #[trigger] q.data_done(fs,bytes,r,u)
+        && procedure::step_result::<()>(fs,q.active.id as int,u,b,Ok(ReplayProgress::Moved));
+    assert(b.stack == ready.stack && b.fuel == ready.fuel);
+    assert(b.stack == a.stack.take(a.stack.len()-4).push(b.stack.last()));
+    vstd::assert_seqs_equal!(values(b.stack), values(a.stack).take(a.stack.len()-4).push(b.stack.last().value));
+    completed_op(fs,bytes,path,at,i)
 }
 
 proof fn control_projection_link(fs: Seq<Function>, q: RowPoint, r: RowPoint, p: HStateProjection)

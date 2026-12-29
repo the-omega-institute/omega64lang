@@ -157,6 +157,7 @@ pub(super) fn edge(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):
         path.v[at].active.kind(fs)==Kind::Op(i),input(old(h),path.v[at]),
     ensures moved(fs,bytes,files,path,at,i,old(h),final(h)),
         input(final(h),path.v[at+1]),site(fs,bytes,files,path.v[at],i),
+        old(h).changed(final(h),i as u64),
         final(h).files==old(h).files,final(h).budget==old(h).budget,
 {
     let ghost q=path.v[at];
