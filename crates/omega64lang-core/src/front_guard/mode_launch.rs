@@ -1158,6 +1158,105 @@ proof fn keep_first_return(v: Seq<RowPoint>, y: Seq<RowPoint>, m: int, back: int
     if j < back-m { assert(b[j] && !a[j] && a[j] == b[j]); }
 }
 
+// The two completed calls keep their original indices when the guard is appended.
+#[verifier::spinoff_prover]
+proof fn mode_zero_parse_skip_calls(fs: Seq<Function>, old: Seq<RowPoint>, v: Seq<RowPoint>,
+    cut: ParseLineCalls, line: usize, fields: usize)
+    requires old.len() <= v.len(), v.take(old.len() as int) == old,
+        cut == ParseLineCalls::at(old, cut.line),
+        cut.actual(fs, old, line, fields, cut.fields_back),
+    ensures cut == ParseLineCalls::at(v, cut.line),
+        cut.actual(fs, v, line, fields, cut.fields_back),
+{
+    reveal(ParseLineCalls::at);
+    let line_entry = cut.line+1;
+    let fields_entry = cut.fields+1;
+    let k = cut.fields_back;
+    assert(old[line_entry].callers == old[cut.line].callers.push(old[cut.line].active));
+    assert(old[fields_entry].callers == old[cut.fields].callers.push(old[cut.fields].active));
+    observed_first_return(old, line_entry, cut.line_back);
+    observed_first_return(old, fields_entry, k);
+    keep_first_return(old, v, line_entry, cut.line_back);
+    keep_first_return(old, v, fields_entry, k);
+    assert(cut.field_setup(v).states =~= cut.field_setup(old).states);
+}
+
+// Recover the zero-field scan and the next guard from the completed projection.
+#[verifier::spinoff_prover]
+proof fn mode_zero_parse_skip_line(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    scan: ParseLines, render: usize, parse: usize, row: usize, source: Seq<u8>, cut: ParseLineCalls,
+    p: int) -> (out: (RowTrace, ParseLine))
+    requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        RowTrace::ordinary_walk_entry(path.v, path.v.take(121), parse),
+        scan.ordinary_parse_at(path.v.take(121)), scan.render_input(fs, render, parse, source),
+        field_sites(fs, parse, scan.line, scan.fields, row),
+        cut == ParseLineCalls::at(path.v, cut.line),
+        cut.actual(fs, path.v, scan.line, scan.fields, cut.fields_back),
+        126 <= cut.line,
+        path.v.len() == cut.fields_back + (if line_limit(source, p)+1 < source.len() { 21int } else { 22int }),
+        0 <= p < source.len() <= 524288, p == line_limit(source, p) || source[p] == 35, ({
+            let v = path.v;
+            let a = v[cut.line-2];
+            let t = v[120].active.vm.stack.last().value;
+            let l = a.active.slots;
+            &&& v[cut.line].active.id == parse && a.active.id == parse
+            &&& a.callers == v[120].callers && a.active.vm.frame.pc == 17
+            &&& a.active.vm.stack.len() == a.active.vm.frame.base && l.len() == 8
+            &&& l[2].value == t && l[3].value == p
+            &&& a.heaps.len() > 0 && t < a.heaps.last().words().len()
+            &&& token_bytes(&a.heaps.last(), l[0].value, source)
+        }),
+    ensures ({
+        let (trace, line) = out;
+        let v = path.v;
+        let k = cut.fields_back;
+        let lf = line_limit(source, p);
+        let more = lf+1 < source.len();
+        let t = v[120].active.vm.stack.last().value;
+        &&& trace.ordinary_walk_ready(fs, bytes, v, t) && trace.parse_line_scan(fs, scan, line)
+        &&& line.store == k-120 && line.advance == line.store+4
+        &&& line.run.log.len() == 0 && line.run.stop == lf && parse_skips_line(source, p)
+        &&& v[k+4].active.vm.frame.pc == 38 && v[k+4].active.slots[6] == v[k].active.vm.stack.last()
+        &&& v[k+9].active.slots[3].value == lf+1
+        &&& v.last().active.id == parse && v.last().callers == v[k].callers
+        &&& v.last().active.vm.frame.pc == if more { 13usize } else { 43usize }
+        &&& v.last().active.vm.stack.len() == v.last().active.vm.frame.base
+        &&& v.last().active.slots.len() == 8 && v.last().active.slots[2].value == t
+        &&& 0 < t < v.last().heaps.last().words().len()
+        &&& v.last().active.slots == v[k+9].active.slots && v.last().active.vm.stack == v[k+9].active.vm.stack
+        &&& v.last().heaps.last() == v[k].heaps.last()
+        &&& trace.ordinary_walk_guard_events(fs, line.advance+5)
+    }),
+{
+    let v = path.v;
+    assert(RowTrace::ordinary_prefix(fs, bytes, v)) by {
+        reveal(RowTrace::ordinary_operations);
+    }
+    let trace = RowTrace::ordinary_walk_project(fs, bytes, v.take(121), v,
+        scan, render, parse, row, source, (v.len()-121) as nat);
+    assert(trace.points[0] == v[120]) by {
+        reveal(RowTrace::ordinary_walk_ready);
+    }
+    let i = cut.line;
+    let k = cut.fields_back;
+    assert(v[k].callers == v[i-2].callers) by {
+        reveal(field_sites);
+        let code = fs[parse as int].code@;
+        let slots = values(v[i-2].active.slots);
+        assert(dispatch(code, slots, 0, 0, false, scan.line, scan.fields, row));
+        RowTrace::launch_vm_step(fs, bytes, v, i-2);
+        v[i-2].launch_vm_data(fs, bytes, v[i-1]);
+        RowTrace::launch_vm_step(fs, bytes, v, i-1);
+        v[i-1].launch_vm_data(fs, bytes, v[i]);
+    }
+    let t = v[120].active.vm.stack.last().value;
+    let line = trace.ordinary_walk_zero_skip(fs, bytes, t, path, scan, row, source, cut, p);
+    let end = line.advance+5 + (if line_limit(source, p)+1 < source.len() { 11int } else { 12int });
+    assert(end == trace.ready.len() && 120+end == v.len()-1);
+    assert(v.last() == v[v.len()-1]);
+    (trace, line)
+}
+
 // Consume an actual zero-field call on the same mode-zero path. The
 // prefix stops at PC42. The next guard takes eleven turns, plus the
 // break when the updated cursor has reached or passed EOF.
@@ -1222,36 +1321,20 @@ pub(super) proof fn mode_zero_parse_zero_skip(fs: Seq<Function>, bytes: Seq<u8>,
         &&& trace.ordinary_walk_guard_events(fs, line.advance+5)
     }),
 {
-    reveal(field_sites);
-    reveal(parse_loop_code);
-    reveal(RowTrace::ordinary_operations);
-    reveal(ParseLineCalls::at);
     let old = path.v;
-    let line_entry = cut.line+1;
-    let fields_entry = cut.fields+1;
     let k = cut.fields_back;
-    assert(old[line_entry].callers == old[cut.line].callers.push(old[cut.line].active));
-    assert(old[fields_entry].callers == old[cut.fields].callers.push(old[cut.fields].active));
-    observed_first_return(old, line_entry, cut.line_back);
-    observed_first_return(old, fields_entry, k);
-
+    assert(old.last().active.kind(fs) == Kind::End(Some(4))) by {
+        reveal(field_sites);
+        reveal(parse_loop_code);
+    }
     let n = if line_limit(source, p)+1 < source.len() { 12nat } else { 13nat };
     let extended = mode_zero_parse_project_guard(fs, bytes, w, o, path, n);
     let v = extended.v;
-    assert(old.last() == old[k+8] && old.last().active.kind(fs) == Kind::End(Some(4)));
+    mode_zero_parse_skip_calls(fs, old, v, cut, scan.line, scan.fields);
     assert(v.take(121) =~= old.take(121));
-    keep_first_return(old, v, line_entry, cut.line_back);
-    keep_first_return(old, v, fields_entry, k);
-    assert(cut == ParseLineCalls::at(v, cut.line));
-    assert(cut.field_setup(v).states =~= cut.field_setup(old).states);
-    assert(cut.actual(fs, v, scan.line, scan.fields, k));
-    let trace = RowTrace::ordinary_walk_project(fs, bytes, v.take(121), v,
-        scan, render, parse, row, source, (v.len()-121) as nat);
-    let t = v[120].active.vm.stack.last().value;
-    let line = trace.ordinary_walk_zero_skip(fs, bytes, t, extended, scan, row, source, cut, p);
-    let end = line.advance+5 + (if line_limit(source, p)+1 < source.len() { 11int } else { 12int });
-    assert(end == trace.ready.len() && 120+end == v.len()-1);
-    assert(v.last() == v[v.len()-1]);
+    assert(v[120] == old[120] && v[cut.line-2] == old[cut.line-2] && v[cut.line] == old[cut.line]);
+    assert(v[k+8] == old.last() && extended.seg[k+8] == path.seg.last());
+    let (trace, line) = mode_zero_parse_skip_line(fs, bytes, extended, scan, render, parse, row, source, cut, p);
     (extended, trace, line)
 }
 
