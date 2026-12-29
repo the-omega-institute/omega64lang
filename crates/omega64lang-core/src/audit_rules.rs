@@ -47,6 +47,24 @@ pub fn first_difference(expected: &[u8], actual: &[u8]) -> Option<usize> {
     }
 }
 
+/// Compare the next range and advance only when all its bytes match.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires start <= end <= actual.len(),
+    ensures
+        result.is_ok() ==> result.unwrap() == end
+            && actual@.subrange(start as int, end as int) == expected@,
+        result.is_err() ==> result.unwrap_err() <= expected.len()
+            && result.unwrap_err() <= end - start,
+))]
+pub fn compare_next(
+    actual: &[u8], start: usize, end: usize, expected: &[u8],
+) -> Result<usize, usize> {
+    if let Some(first) = first_difference(expected, &actual[start..end]) {
+        return Err(first);
+    }
+    Ok(end)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     ensures result <==> depth == expected,
 ))]
