@@ -10,6 +10,7 @@ fn number(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq
         i<12,path.v[at].active.kind(fs)==Kind::Op(i),
     ensures state_linked(final(h),path.v[at+1]),
         render::binary_site(fs,bytes,files,path.v[at],i),
+        h_projection(final(h)) == stack_fuel_projection(h_projection(old(h)), path.v[at+1]),
 {
     let ghost q=path.v[at];
     let ghost r=path.v[at+1];
@@ -27,6 +28,7 @@ fn number(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq
     proof {
         render::binary_unique(i,values(a.stack),a.fuel as u64,
             h.stack@,h.fuel,h.fault,values(b.stack),b.fuel as u64,0);
+        assert(old(h).env(h) && h.heap@ == old(h).heap@);
     }
 }
 
@@ -106,6 +108,7 @@ pub(super) fn step(h:&mut H,fs:&[Function],id:usize,pc:usize,local:u64,
         operand(path.v[at].active.kind(fs@),values(path.v[at].active.slots),local),
         !(path.v[at].active.kind(fs@) is Op),!(path.v[at].active.kind(fs@) is Text),
     ensures state_linked(final(h),path.v[at+1]),
+        h_projection(final(h)) == stack_fuel_projection(h_projection(old(h)), path.v[at+1]),
 {
     let ghost q=path.v[at];
     let ghost r=path.v[at+1];
@@ -154,6 +157,7 @@ pub(super) fn step(h:&mut H,fs:&[Function],id:usize,pc:usize,local:u64,
     }
     assert(q.heaps==r.heaps && q.files==r.files);
     assert(h.fuel==b.vm.fuel && h.stack@==values(b.vm.stack));
+    assert(old(h).env(h) && h.heap == old(h).heap);
 }
 }
 }
@@ -173,6 +177,8 @@ pub(super) fn step(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):
         i!=23,site(fs,bytes,files,path.v[at],i),state_linked(final(h),path.v[at+1]),
         i!=24 ==> final(h).files==old(h).files && final(h).budget==old(h).budget,
         i==24 ==> final(h).budget<=old(h).budget && final(h).files.view()!=old(h).files.view(),
+        projects_buffer_op(i) ==>
+            h_projection(final(h)) == buffer_projection(h_projection(old(h)), path.v[at+1]),
 {
     if i==24 {
         save::edge(h,i,Ghost(fs),Ghost(bytes),Ghost(files),Ghost(path),Ghost(at));
@@ -190,6 +196,7 @@ pub(super) fn step(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):
             }
         }
         edge(h,i,Ghost(fs),Ghost(bytes),Ghost(files),Ghost(path),Ghost(at));
+        proof { buffer_projection_matches(old(h), h, path.v[at], path.v[at+1]); }
     }
 }
 }
@@ -356,6 +363,16 @@ fn advance(h:&mut H,fs:&[Function],bytes:&[u8],row:&Fetch,
         visit(fs@,bytes@,files,path,at),
         path.v[at].record_answer(fs@,path.v[at+1],&path.seg[at],&path.seg[at+1]),
         completed_at(fs@,bytes@,files,path,at,old(h),final(h)),
+        match path.v[at].active.kind(fs@) {
+            Kind::Op(i) => i < 12,
+            Kind::Text { .. } => false,
+            _ => true,
+        } ==> h_projection(final(h)) == stack_fuel_projection(h_projection(old(h)), path.v[at+1]),
+        match path.v[at].active.kind(fs@) {
+            Kind::Op(i) if projects_buffer_op(i) =>
+                h_projection(final(h)) == buffer_projection(h_projection(old(h)), path.v[at+1]),
+            _ => true,
+        },
 {
     let ghost q = path.v[at];
     let ghost r = path.v[at+1];
@@ -468,6 +485,207 @@ fn reached_endpoint(fs:&[Function],c:&cursor::Cursor,h:&H,before:Option<usize>,
     }
 }
 
+// Erasable field views for the boot and state_linked checks.
+struct HStateProjection {
+    mode: u64,
+    table: u64,
+    fault: u8,
+    heap: Seq<Seq<u64>>,
+    stack: Seq<u64>,
+    fuel: u64,
+    memory: u64,
+    files: procedure::ReplayFiles,
+    budget: u64,
+    bytes: (Seq<u8>, Seq<u8>),
+    pending: Seq<u8>,
+    name: Seq<u8>,
+}
+
+spec fn root_projection(root: &ReplayStart, source: Seq<u8>) -> HStateProjection {
+    HStateProjection {
+        mode: 3, table: 0, fault: 0,
+        heap: Seq::new(root.heap.words().len(), |i: int| root.heap.words()[i]@),
+        stack: values(root.stack@), fuel: root.fuel as u64,
+        memory: (256000000 - 8 * source.len()) as u64,
+        files: root.files.view(), budget: 50331648,
+        bytes: (Seq::empty(), Seq::empty()), pending: Seq::empty(), name: Seq::empty(),
+    }
+}
+
+spec fn h_projection(h: &H) -> HStateProjection {
+    HStateProjection {
+        mode: h.mode, table: h.table, fault: h.fault,
+        heap: Seq::new(h.heap@.len(), |i: int| h.heap@[i]@),
+        stack: h.stack@, fuel: h.fuel, memory: h.memory,
+        files: h.files.view(), budget: h.budget,
+        bytes: (h.bytes@[0]@, h.bytes@[1]@), pending: h.pending@, name: h.name@,
+    }
+}
+
+spec fn boot_projection_loaded(p: &HStateProjection, source: Seq<u8>) -> bool {
+    &&& p.mode == 3 && p.table == 0 && p.fault == 0
+    &&& p.stack.len() == 0 && p.files == (procedure::ReplayFiles { rust: None, nodes: None })
+    &&& p.bytes.0.len() == 0 && p.bytes.1.len() == 0
+    &&& p.pending.len() == 0 && p.name.len() == 0
+    &&& p.budget == 50331648 && p.fuel == 499999997
+    &&& source.len() <= 524288 && p.memory as int + 8 * source.len() == 256000000
+    &&& p.heap.len() == 4 && p.heap[0].len() == 0
+    &&& p.heap[1] == Seq::new(source.len(), |i: int| source[i] as u64)
+    &&& p.heap[2].len() == 0 && p.heap[3].len() == 0
+}
+
+spec fn projection_linked(p: &HStateProjection, q: RowPoint) -> bool {
+    let m = q.heaps.last();
+    &&& p.mode == 3 && p.table == 0 && p.fault == 0
+    &&& m.valid() && p.heap.len() == m.words().len()
+    &&& forall |i: int| 0 <= i < m.words().len() ==> #[trigger] p.heap[i] == m.words()[i]@
+    &&& p.memory as int + 8 * m.used() == 256000000
+    &&& values(q.active.vm.stack) == p.stack && p.fuel == q.active.vm.fuel
+    &&& p.files == q.files && save::valid_files(q.files, p.budget)
+}
+
+// Row points carry the new stack and fuel. The other H fields come from
+// the incoming projection, including the buffers the replay does not record.
+spec fn stack_fuel_projection(p: HStateProjection, next: RowPoint) -> HStateProjection {
+    HStateProjection { stack: values(next.active.vm.stack), fuel: next.active.vm.fuel as u64, ..p }
+}
+
+spec fn projects_buffer_op(i: usize) -> bool {
+    12 <= i <= 22 || i == 27
+}
+
+// Buffer operations may replace a heap version and its charged-cell count.
+// Both come from the same successor that supplies the stack and fuel.
+spec fn buffer_projection(p: HStateProjection, r: RowPoint) -> HStateProjection {
+    let m = r.heaps.last();
+    HStateProjection {
+        heap: Seq::new(m.words().len(), |i: int| m.words()[i]@),
+        memory: (256000000 - 8 * m.used()) as u64,
+        ..stack_fuel_projection(p, r)
+    }
+}
+
+proof fn buffer_projection_matches(before: &H, after: &H, q: RowPoint, r: RowPoint)
+    requires input(before, q), input(after, r),
+        before.files == after.files, before.budget == after.budget,
+        before.bytes == after.bytes, before.pending == after.pending, before.name == after.name,
+    ensures h_projection(after) == buffer_projection(h_projection(before), r),
+{
+    let actual = h_projection(after);
+    let expected = buffer_projection(h_projection(before), r);
+    assert(actual.heap =~= expected.heap) by {
+        assert forall |i: int| 0 <= i < actual.heap.len() implies
+            #[trigger] actual.heap[i] == expected.heap[i] by {
+            assert(after.heap@[i]@ == r.heaps.last().words()[i]@);
+        };
+    };
+}
+
+proof fn buffer_projection_link(p: HStateProjection, q: RowPoint, r: RowPoint)
+    requires projection_linked(&p, q), r.heaps.last().valid(), r.files == q.files,
+    ensures projection_linked(&buffer_projection(p, r), r),
+{
+    crate::buffer_rules::replay_limits();
+    let m = r.heaps.last();
+    let next = buffer_projection(p, r);
+    assert forall |i: int| 0 <= i < m.words().len() implies
+        #[trigger] next.heap[i] == m.words()[i]@ by {};
+}
+
+proof fn control_projection_link(fs: Seq<Function>, q: RowPoint, r: RowPoint, p: HStateProjection)
+    requires projection_linked(&p, q),
+        !(q.active.kind(fs) is Op), !(q.active.kind(fs) is Text),
+        q.heaps == r.heaps, q.files == r.files,
+        render::local_effect(fs, q, r), render::flow::action(fs, q, r),
+    ensures projection_linked(&stack_fuel_projection(p, r), r), ({
+        let next = stack_fuel_projection(p, r);
+        match q.active.kind(fs) {
+            Kind::Local(op) => next.fuel + 1 == p.fuel
+                && crate::control::physical_local(op, p.stack, values(q.active.slots), q.active.vm.fuel)
+                    == (next.stack, values(r.active.slots), Ok(())),
+            Kind::Loop => next.stack == p.stack && next.fuel + 1 == p.fuel,
+            Kind::End(_) | Kind::Break(_) | Kind::Else(_) => next == p,
+            _ => true,
+        }
+    }),
+{}
+
+// The word update comes from the emitted instruction. Its provenance and
+// seal/edge receipt come from the same recorded segment transition.
+#[verifier::spinoff_prover]
+proof fn numeric_projection_link(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    path: DrivePath, at: int, i: usize, p: HStateProjection) -> (op: Operation)
+    requires route(fs,bytes,files,path), 0 <= at < path.v.len()-1,
+        i < 12, path.v[at].active.kind(fs) == Kind::Op(i), projection_linked(&p, path.v[at]),
+    ensures ({
+        let next = stack_fuel_projection(p, path.v[at+1]);
+        let n = p.stack.len();
+        &&& projection_linked(&next, path.v[at+1])
+        &&& render::physical_binary(i, p.stack, p.fuel, next.stack, next.fuel, 0)
+        &&& next.fuel + 4 == p.fuel
+        &&& i == 0 ==> next.stack.last() as int
+            == (p.stack[n-2] as int + p.stack[n-1] as int) % 0x10000000000000000
+    }),
+        op is Numeric, op.completed(),
+        operation(path.v[at],Kind::Op(i),bytes,&path.seg[at],
+            snapshot(path.v[at+1],path.seg[at+1]),op),
+{
+    let q = path.v[at];
+    let r = path.v[at+1];
+    render::project(fs,bytes,files,path);
+    assert(visit(fs,bytes,files,path,at));
+    assert(render::binary_move(fs,bytes,files,q,r));
+    assert(q.heaps == r.heaps && q.files == r.files);
+    completed_op(fs,bytes,path,at,i)
+}
+
+proof fn replay_boot_projection(fs: Seq<Function>, root: &ReplayStart, source: Seq<u8>)
+    requires source.len() <= 524288, root.initial(fs, source, 500000000),
+    ensures boot_projection_loaded(&root_projection(root, source), source),
+{}
+
+#[verifier::spinoff_prover]
+proof fn initial_h_projection(fs: Seq<Function>, source: Seq<u8>, path: DrivePath)
+    -> (p: HStateProjection)
+    requires source.len() <= 524288, path.budget == 500000000,
+        path.start.initial(fs, source, path.budget), path.start.starts(fs, path.v, path.seg),
+    ensures p == root_projection(&path.start, source),
+        projection_linked(&p, path.v[0]), boot_projection_loaded(&p, source),
+        path.v[0] == path.start.first_point(fs),
+        p.heap[1] == Seq::new(source.len(), |i: int| source[i] as u64),
+        p.fuel == path.start.fuel, p.fuel + 3 == path.budget,
+{
+    let root = &path.start;
+    let q = path.v[0];
+    let p = root_projection(root, source);
+    replay_boot_projection(fs, root, source);
+    assert(q == root.first_point(fs));
+    assert(q.heaps.last() == root.heap);
+    assert forall |i: int| 0 <= i < p.heap.len() implies
+        #[trigger] p.heap[i] == root.heap.words()[i]@ by {};
+    p
+}
+
+proof fn start_self_projection(fs: Seq<Function>, root: &ReplayStart, source: Seq<u8>, h: &H)
+    requires source.len() <= 524288, root.initial(fs, source, 500000000),
+        h.boot_loaded(source), h.ready(), same(h, &root.heap, root.stack@, root.fuel),
+        h.files.view() == root.files.view(), h.budget == 50331648,
+    ensures h_projection(h) == root_projection(root, source),
+{
+    let actual = h_projection(h);
+    let expected = root_projection(root, source);
+    assert(actual.heap =~= expected.heap) by {
+        assert forall |i: int| 0 <= i < actual.heap.len() implies
+            #[trigger] actual.heap[i] == expected.heap[i] by {
+            assert(h.heap@[i]@ == root.heap.words()[i]@);
+        };
+    };
+    assert(actual.bytes.0 =~= expected.bytes.0);
+    assert(actual.bytes.1 =~= expected.bytes.1);
+    assert(actual.pending =~= expected.pending);
+    assert(actual.name =~= expected.name);
+}
+
 // The runtime takes the failing attempt from the audit result. Witness
 // indices exist only in this proof, including on zero-price returns.
 #[verifier::spinoff_prover]
@@ -486,6 +704,9 @@ fn prefix(fs:&[Function],bytes:&[u8],before_fault:Option<usize>,Ghost(files):Gho
     let ghost mut i=0int;
     let ghost mut states=seq![machine];
     proof {
+        let boot = initial_h_projection(fs@,bytes@,path);
+        start_self_projection(fs@,&path.start,bytes@,&machine);
+        assert(h_projection(&machine) == boot);
         assert(path.v[0]==path.start.first_point(fs@));
         assert(path.v[0].heaps.last()==path.start.heap);
         assert(state_linked(&machine,path.v[0]));
