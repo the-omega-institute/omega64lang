@@ -1872,6 +1872,28 @@ fn a_nested_return_occupies_exactly_one_caller_slot() {
 }
 
 #[test]
+fn machine_local_instruction_uses_the_selected_slots_and_decimal_bytes() {
+    use omega64lang_core::audit_rules::append_machine_local;
+    use omega64lang_core::control::Local;
+
+    let mut bytes = b"prefix\n".to_vec();
+    assert_eq!(append_machine_local(&mut bytes, Local::Push(u64::MAX), 0, 128), Some(1));
+    assert_eq!(append_machine_local(&mut bytes, Local::Get(12), 1, 128), Some(2));
+    assert_eq!(append_machine_local(&mut bytes, Local::Set(34), 2, 128), Some(1));
+    assert_eq!(&bytes, b"prefix\nlet s0=18446744073709551615u64;\nlet s1=r12;\nr34=s1;\n");
+    let before = bytes.clone();
+    for (local, depth, limit) in [
+        (Local::Get(0), 128, 128),
+        (Local::Push(0), usize::MAX, usize::MAX),
+        (Local::Set(0), 0, 128),
+        (Local::Set(0), 129, 128),
+    ] {
+        assert_eq!(append_machine_local(&mut bytes, local, depth, limit), None);
+        assert_eq!(bytes, before);
+    }
+}
+
+#[test]
 fn machine_validation_checks_operand_order_and_row_wrapper() {
     let predicates = include_bytes!("../predicates.o64");
     let machine = include_str!("../machine.o64");
@@ -1881,6 +1903,15 @@ fn machine_validation_checks_operand_order_and_row_wrapper() {
         super::machine::validate(predicates, machine.as_bytes(), native.as_bytes(), target.as_bytes())
     };
     check(machine, native, &target).unwrap();
+
+    for (old, new) in [("let s0=r1;", "let s0=r2;"), ("let s0=0u64;", "let s0=1u64;")] {
+        let changed = target.replacen(old, new, 1);
+        assert_ne!(target, changed);
+        let reference = target.as_bytes().iter().zip(changed.as_bytes())
+            .position(|(expected, actual)| expected != actual).unwrap();
+        let error = check(machine, native, &changed).unwrap_err();
+        assert!(error.contains(&format!("byte {reference}:")), "{error}");
+    }
 
     let rewired = machine.replace("x 1 minus y div return", "y 1 minus x div return");
     assert_ne!(rewired, machine);

@@ -455,6 +455,77 @@ pub const LET_A: &[u8; 7] = b"let a=s";
 pub const LET_B: &[u8; 8] = b";let b=s";
 pub const LET_RESULT: &[u8; 6] = b";let s";
 
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn machine_local_is_set(op: crate::control::Local) -> bool {
+    match op {
+        crate::control::Local::Set(_) => true,
+        _ => false,
+    }
+}
+
+pub open spec fn machine_local_bytes(op: crate::control::Local, depth: usize, next: usize) -> Seq<u8> {
+    use crate::business_render::decimal;
+    match op {
+        crate::control::Local::Push(word) =>
+            b"let s"@ + decimal(depth as u64) + b"="@ + decimal(word) + b"u64;\n"@,
+        crate::control::Local::Get(slot) =>
+            b"let s"@ + decimal(depth as u64) + b"=r"@
+                + decimal(slot as u64) + b";\n"@,
+        crate::control::Local::Set(slot) =>
+            b"r"@ + decimal(slot as u64) + b"=s"@ + decimal(next as u64) + b";\n"@,
+    }
+}
+}
+
+/// Render one scalar instruction with the parser's operand stack convention.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures
+        result.is_some() <==> depth <= limit
+            && (if machine_local_is_set(op) { depth > 0 } else { depth < limit }),
+        result.is_some() ==> result.unwrap() as int ==
+            if machine_local_is_set(op) { depth as int - 1 } else { depth as int + 1 },
+        ext_equal(final(out)@, match result {
+            Some(next) => old(out)@ + machine_local_bytes(op, depth, next),
+            None => old(out)@,
+        }),
+))]
+pub fn append_machine_local(
+    out: &mut alloc::vec::Vec<u8>, op: crate::control::Local, depth: usize, limit: usize,
+) -> Option<usize> {
+    use crate::business_render::{append, write_decimal};
+    use crate::control::{local_effect, Local};
+    if depth > limit {
+        return None;
+    }
+    let (take, give) = local_effect(op);
+    let next = stack_after(depth, take, give, limit)?;
+    match op {
+        Local::Push(value) => {
+            append(out, b"let s");
+            write_decimal(out, depth as u64);
+            append(out, b"=");
+            write_decimal(out, value);
+            append(out, b"u64;\n");
+        }
+        Local::Get(slot) => {
+            append(out, b"let s");
+            write_decimal(out, depth as u64);
+            append(out, b"=r");
+            write_decimal(out, slot as u64);
+            append(out, b";\n");
+        }
+        Local::Set(slot) => {
+            append(out, b"r");
+            write_decimal(out, slot as u64);
+            append(out, b"=s");
+            write_decimal(out, next as u64);
+            append(out, b";\n");
+        }
+    }
+    Some(next)
+}
+
 /// Append one binary instruction to the exact byte stream later compared with
 /// the generated prefix. Both reading a and writing the result use left.
 #[cfg_attr(verus_keep_ghost, verus_spec(

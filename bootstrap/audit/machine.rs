@@ -1,9 +1,10 @@
 //! Translation validation for the scalar machine prefix, using the independent
 //! source parser and concrete target byte comparison.
 
-use super::source::{self, Kind, PRIMITIVES, REQUIRE_ROW, SHOW_ROW};
-use omega64lang_core::audit_rules::{append_word_instruction, word_lowering, WORD_RULES};
-use omega64lang_core::control::Local;
+use super::source::{self, Kind, PRIMITIVES, REQUIRE_ROW, SHOW_ROW, VALUE_LIMIT};
+use omega64lang_core::audit_rules::{
+    append_machine_local, append_word_instruction, word_lowering, WORD_RULES,
+};
 use std::io::Write as _;
 
 const PREDICATES: &[u8] = include_bytes!("../predicates.o64");
@@ -21,7 +22,7 @@ pub(super) fn bind_machine(target: &[u8]) -> Result<(), String> {
 
 /// Reconstruct each target instruction from source identity and stack slots.
 /// This uses the audit parser's resolved calls and checked control structure.
-// verus-boundary 223f8c900c5b7b58e9a450d19cde3aa80a44c97f59d3170054505b714760cf1d 独立解析机器和包装，调用已证的二元原语槽映射与字节写入，串接其余目标语句，再比较实际前缀。
+// verus-boundary badbe8777ffc1b19cd3f944eafbcdfba52721d177edbf32e6ca862f76e3edebc 独立解析机器和包装，调用已证的局部及二元指令写入，串接其余目标语句，再比较实际前缀。
 pub(super) fn validate(
     predicates: &[u8],
     machine: &[u8],
@@ -45,8 +46,8 @@ pub(super) fn validate(
         .iter()
         .map(|function| source::function_name(&source, function))
         .collect::<Result<Vec<_>, _>>()?;
-    // Binary instructions use the same expressions as word_binary and the
-    // verified instruction writer. Other instructions follow the parsed graph.
+    // Local and binary instructions use the checked operand stack and
+    // instruction writers. Other instructions follow the parsed graph.
     let mut expected = HEADER.as_bytes().to_vec();
     for (function, name) in functions.iter().zip(&names) {
         write!(expected, "fn {name}(").unwrap();
@@ -63,17 +64,12 @@ pub(super) fn validate(
         let mut depth = 0;
         for instruction in &function.code {
             match instruction.kind {
-                Kind::Local(Local::Push(value)) => {
-                    writeln!(expected, "let s{depth}={value}u64;").unwrap();
-                    depth += 1;
-                }
-                Kind::Local(Local::Get(slot)) => {
-                    writeln!(expected, "let s{depth}=r{slot};").unwrap();
-                    depth += 1;
-                }
-                Kind::Local(Local::Set(slot)) => {
-                    depth -= 1;
-                    writeln!(expected, "r{slot}=s{depth};").unwrap();
+                Kind::Local(local) => {
+                    depth = append_machine_local(&mut expected, local, depth, VALUE_LIMIT)
+                        .ok_or_else(|| format!(
+                            "machine source byte {}: local stack depth differs",
+                            instruction.pos
+                        ))?;
                 }
                 Kind::Call(callee) => {
                     let argc = functions[callee].args;
