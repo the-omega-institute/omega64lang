@@ -2,14 +2,15 @@
 use super::*;
 use alloc::boxed::Box;
 use super::helper_progress::{bit, calls, gave, leaves};
-use super::leaf_bound::{graph_ones, hard_at, ones_at, slots_at};
+use super::leaf_bound::{graph_ones, graph_tail, hard_at, ones_at, slots_at, used_at};
 use super::leaf_clock::{divide, divide_zero, kept, kept_by, last_body, last_call, packed, prefix_body, prefix_call,
     returned, with_local, Scan};
 use super::leaf_clock_100::{head_below, stepped, zero_body, zero_call};
 use super::leaf_clock_100_code::{zero_audited, zero_id};
 use super::leaf_clock_code::{clock_audited, clock_code, last_id, prefix_id};
-use super::leaf_code::ones_code;
-use super::leaf_clock_slots::{slots_args, slots_power_call, slots_power_receipt, slots_three_call, slots_three_receipt};
+use super::leaf_code::{ones_code, tail_shape};
+use super::leaf_clock_slots::{slots_args, slots_power_call, slots_power_receipt,
+    slots_probe_general_call, slots_three_call, slots_three_receipt};
 use super::leaf_scalars::{at, binary_by, binary_of, branch, close, combine, enter, goes, goes_on, inner,
     load, mark, moved, neg_goes, one, ones_call, ones_hits, store, when};
 use super::leaf_walks::{goes_walks, literal, repeat, stores, stores_walks, walks, walks_back, walks_goes,
@@ -1925,7 +1926,8 @@ proof fn trial_finish_after(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, stop: P
     ensures ({
         &&& p.run(fs, bytes, (r.steps - 1) as nat) == Turn::Go(out.0)
         &&& p.run(fs, bytes, r.steps) == Turn::Go(out.1)
-        &&& at(fs, out.0, 0) == Finish && out.0.turn(fs, bytes) == Turn::Go(out.1)
+        &&& out.0.id == p.id && out.0.pc == 177 && at(fs, out.0, 0) == Finish
+        &&& out.0.turn(fs, bytes) == Turn::Go(out.1)
         &&& out.1 == leaves(p, r.value, p.paid + r.ticks)
     }),
 {
@@ -2086,6 +2088,51 @@ proof fn trial_short_round(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, slots:
     q
 }
 
+/// A general divisor's slot call resumes the same trial, writes the mask,
+/// and takes the true finish or the real remainder edge.
+#[verifier::spinoff_prover]
+proof fn trial_slots_general_round(fs: Seq<Function>, bytes: Seq<u8>, neg: usize,
+    slots: usize, used: usize, hard: usize, p: Plain) -> (out: (Plain, nat))
+    requires proper_scan_code(fs, p.id, neg), trial_dispatch_code(fs, p.id, slots, hard),
+        slots_ones_code(fs, slots, neg, used), tail_shape(fs, tail_id(fs, slots), neg),
+        ones_code(fs, accum_id(fs, slots)), neg_code(fs, neg), neg < slots,
+        used_code(fs, used), used < slots, p.pc == 132, p.l.len() == 14, p.x == Words::Empty,
+        0 <= p.depth, p.depth+p.id < 128, p.l[2] < 4,
+        p.l[1] != 0 && p.l[1] != 3 && p.l[1] != first_one(p.l[1]),
+    ensures ({
+        let (q, n) = out;
+        let mask = q.l[8];
+        let saved = p.l.update(8, mask).update(9, p.l[9].wrapping_add(1));
+        &&& n > 0 && p.run(fs, bytes, n) == Turn::Go(q)
+        &&& q.l.len() == 14 && q.l[2] == p.l[2]
+        &&& if mask == 65280 {
+            q == (Plain { pc: 174, l: saved, paid: q.paid, ..p })
+        } else {
+            &&& q == (Plain { l: trial_remainder_slots(saved), paid: q.paid, ..p })
+            &&& q.l[1] < p.l[1] && q.l[0] == p.l[1] && q.l[1] == p.l[0] % p.l[1]
+        }
+    }),
+{
+    let guard = trial_y_guard(fs, bytes, neg, p);
+    let call = trial_prepare(fs, bytes, slots, hard, guard);
+    goes_on(fs, bytes, p, 8, guard, 8, call);
+    goes_walks(fs, bytes, p, 16, call);
+    walks_run(fs, bytes, p, 16, call);
+    let (sel, a, b, position) = (p.l[8], p.l[0], p.l[1], p.l[9]);
+    assert(call.x == slots_args(sel, a, b, position, Words::Empty));
+    let (resumed, steps) =
+        slots_probe_general_call(fs, bytes, slots, neg, used, call, Words::Empty, sel, a, b, position);
+    let r = Scan { value: resumed.x->Put_0, steps, ticks: resumed.paid-call.paid };
+    let saved = trial_slots_after_call(fs, bytes, slots, hard, call, r);
+    p.chain(fs, bytes, 16, call, steps+6);
+    let q = trial_after_dispatch(fs, bytes, saved, neg);
+    let after = if r.value == 65280 { 5nat } else { 13nat };
+    goes_walks(fs, bytes, saved, after, q);
+    walks_run(fs, bytes, saved, after, q);
+    p.chain(fs, bytes, 22+steps, saved, after);
+    (q, 22+steps+after)
+}
+
 /// The receipt for the short loop on an existing chain of threes and powers of two.
 pub(super) closed spec fn trial_short_loop(sel: u64, x: u64, y: u64) -> Scan
     decreases y,
@@ -2166,4 +2213,92 @@ pub(super) proof fn trial_short_loop_returns(fs: Seq<Function>, bytes: Seq<u8>,
     reveal(slots_late_code);
     trial_short_loop_run(fs, bytes, neg, slots_at(fs, trial), hard_at(fs, trial), p)
 }
+
+/// Every small-count trial either finishes or revisits PC132 with a
+/// strictly smaller divisor. Each variant uses the actual call and return.
+#[verifier::spinoff_prover]
+proof fn trial_slots_loop_returns(fs: Seq<Function>, bytes: Seq<u8>, neg: usize,
+    slots: usize, used: usize, hard: usize, p: Plain) -> (out: (Plain, Plain, nat))
+    requires proper_scan_code(fs, p.id, neg), trial_dispatch_code(fs, p.id, slots, hard),
+        slots_run_code(fs, slots, neg), slots_power_code(fs, slots, neg),
+        slots_ones_code(fs, slots, neg, used), tail_shape(fs, tail_id(fs, slots), neg),
+        ones_code(fs, accum_id(fs, slots)), neg_code(fs, neg), neg < slots,
+        used_code(fs, used), used < slots, p.pc == 132, p.l.len() == 14, p.x == Words::Empty,
+        p.rest is Above, p.l[2] < 4, 0 <= p.depth, p.depth+p.id < 128,
+    ensures ({
+        let (cut, q, steps) = out;
+        &&& steps > 0 && p.run(fs, bytes, (steps-1) as nat) == Turn::Go(cut)
+        &&& p.run(fs, bytes, steps) == Turn::Go(q)
+        &&& cut.id == p.id && cut.pc == 177 && at(fs, cut, 0) == Finish
+        &&& cut.turn(fs, bytes) == Turn::Go(q)
+        &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+    }),
+    decreases p.l[1],
+{
+    let divisor = p.l[1];
+    let (next, before) = if divisor == 0 {
+        let stop = trial_y_guard(fs, bytes, neg, p);
+        goes_walks(fs, bytes, p, 9, stop);
+        walks_run(fs, bytes, p, 9, stop);
+        (stop, 9nat)
+    } else if divisor == 3 || divisor == first_one(divisor) {
+        let next = trial_short_round(fs, bytes, neg, slots, hard, p);
+        let r = trial_short_receipt(p.l[8], p.l[0], divisor);
+        let steps = if r.value == 65280 {27+r.steps} else {35+r.steps};
+        (next, steps)
+    } else {
+        trial_slots_general_round(fs, bytes, neg, slots, used, hard, p)
+    };
+    if next.pc == 174 {
+        let r = Scan { value: next.l[8] & 65280, steps: before+4, ticks: next.paid-p.paid+6 };
+        let (cut, q) = trial_finish_after(fs, bytes, p, next, neg, before, r);
+        return (cut, q, r.steps);
+    }
+    let (cut, q, after) = trial_slots_loop_returns(fs, bytes, neg, slots, used, hard, next);
+    p.chain(fs, bytes, before, next, (after-1) as nat);
+    p.chain(fs, bytes, before, next, after);
+    (cut, q, before+after)
+}
+
+/// Run the remainder phase using the call targets selected by the audited source.
+#[verifier::spinoff_prover]
+pub(super) proof fn trial_slots_graph_returns(fs: Seq<Function>, bytes: Seq<u8>,
+    ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
+    guard: usize, inc: usize, reader: usize, board: usize, p: Plain) -> (out: (Plain, Plain, nat))
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        crate::procedure::valid_program(fs, ops),
+        p.id == trial, p.pc == 132, p.l.len() == 14, p.x == Words::Empty,
+        p.rest is Above, p.l[2] < 4, 0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let (cut, q, steps) = out;
+        &&& steps > 0 && p.run(fs, bytes, (steps - 1) as nat) == Turn::Go(cut)
+        &&& p.run(fs, bytes, steps) == Turn::Go(q)
+        &&& cut.id == trial && cut.pc == 177 && at(fs, cut, 0) == Finish
+        &&& cut.turn(fs, bytes) == Turn::Go(q)
+        &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+    }),
+{
+    graph_tail(fs, clock, neg, word, trial, guard, inc, reader, board);
+    graph_ones(fs, clock, neg, word, trial, guard, inc, reader, board);
+    reveal(clock_graph);
+    reveal(trial_graph);
+    reveal(trial_dispatch_code);
+    reveal(slots_ones_code);
+    reveal(slots_early_code);
+    reveal(slots_late_code);
+    reveal(slots_power_code);
+    reveal(slots_three_code);
+
+    let slots = slots_at(fs, trial);
+    let used = used_at(fs, trial);
+    let hard = hard_at(fs, trial);
+    assert(tail_id(fs, slots) == super::leaf_bound::tail_at(fs, trial));
+    assert(accum_id(fs, slots) == ones_at(fs, trial));
+    assert(fs[slots as int].code@[317].kind == Kind::Call(used));
+    assert(crate::procedure::valid_function(fs, ops, slots as int));
+    assert(crate::procedure::valid_row(fs, ops, slots as int, 317));
+    assert(used < slots);
+    trial_slots_loop_returns(fs, bytes, neg, slots, used, hard, p)
+}
+
 }

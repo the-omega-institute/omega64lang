@@ -4,10 +4,12 @@ use alloc::boxed::Box;
 use super::helper_progress::{bit, calls, gave, leaves};
 use super::leaf_clock::{divide, kept, kept_by, packed, returned, Scan};
 use super::leaf_clock_100::{head_below, stepped};
+use super::leaf_code::{ones_code, tail_shape};
 use super::leaf_clock_mixed::{mix_args, mix_body, mix_call, mix_enters, mix_slots};
 use super::leaf_clock_mixed_code::mix_audited;
-use super::leaf_scalars::{at, binary_by, binary_of, branch, close, combine, both_bits, enter, goes, goes_on, inner,
-    load, mark, missing, moved, neg_goes, one, store, when};
+use super::leaf_scalars::{at, binary_by, binary_of, branch, close, combine, both_bits, enter, goes, goes_on, inner, missing,
+    load, mark, moved, neg_goes, one, ones_call, ones_hits, store, tail_call, tail_steps, tail_ticks,
+    used_call, used_steps, used_ticks as proof_used_ticks, when};
 use super::leaf_walks::{goes_walks, literal, repeat, stores, walks_back, walks_goes, walks_run};
 use super::plain::*;
 
@@ -551,6 +553,374 @@ pub(super) proof fn slots_power_call(fs: Seq<Function>, bytes: Seq<u8>, id: usiz
     q
 }
 
+pub(super) open spec fn slots_modulus(b: u64) -> u64 {
+    if b >> 63 != 0 { u64::MAX } else { b << 1 }
+}
+
+#[verifier::spinoff_prover]
+proof fn slots_general_entry(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, p: Plain) -> (q: Plain)
+    requires slots_late_code(fs, p.id, neg), p.pc == 103, p.l.len() == 19, p.x == Words::Empty,
+        p.l[2] != 0, p.l[2] != first_one(p.l[2]),
+    ensures ({
+        let b = p.l[2];
+        let low = first_one(b);
+        let high = b >> 63 != 0;
+        &&& goes(fs, bytes, p, if high { 17nat } else { 19nat }, q)
+        &&& q == (Plain { pc: 197, l: p.l.update(4, low).update(5, slots_modulus(b)),
+            paid: p.paid + if high { 28int } else { 33int }, ..p })
+        &&& 0 < q.l[4] && 0 < q.l[5]
+    }),
+{
+    reveal(slots_late_code);
+    reveal(slots_power_code);
+    let b = p.l[2];
+    let low = first_one(b);
+    let a = moved(p, 6, Words::Empty, p.l.update(4, low), 12);
+    assert(goes(fs, bytes, p, 6, a)) by { reveal_with_fuel(goes, 7); }
+    let cmp = binary_of(fs, bytes, a, 2, 4, 10);
+    let start = branch(fs, bytes, cmp, 185, 0, Words::Empty);
+    goes_on(fs, bytes, p, 6, a, 3, cmp);
+    goes_on(fs, bytes, p, 9, cmp, 1, start);
+    let v = binary_by(fs, bytes, start, 2, 63, 6);
+    let high = b >> 63;
+    let next = branch(fs, bytes, v, 192, high, Words::Empty);
+    goes_on(fs, bytes, p, 10, start, 3, v);
+    goes_on(fs, bytes, p, 13, v, 1, next);
+    let q = if high != 0 {
+        let lit = literal(fs, bytes, next, u64::MAX);
+        let put = store(fs, bytes, lit, 5, u64::MAX, Words::Empty);
+        let out = stepped(fs, bytes, put);
+        goes_on(fs, bytes, p, 14, next, 1, lit);
+        goes_on(fs, bytes, p, 15, lit, 1, put);
+        goes_on(fs, bytes, p, 16, put, 1, out);
+        out
+    } else {
+        let put = kept_by(fs, bytes, next, 2, 1, 5, 5);
+        let out = close(fs, bytes, put);
+        goes_on(fs, bytes, p, 14, next, 4, put);
+        goes_on(fs, bytes, p, 18, put, 1, out);
+        out
+    };
+    assert(low != 0 && slots_modulus(b) != 0) by (bit_vector)
+        requires b != 0, low == first_one(b);
+    q
+}
+
+/// Late position seeds all the easy slots before the remaining scans.
+#[verifier::spinoff_prover]
+proof fn slots_late_gate(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, p: Plain) -> (q: Plain)
+    requires slots_late_code(fs, p.id, neg), p.pc == 197, p.l.len() == 19, p.x == Words::Empty,
+        neg < p.id, neg_code(fs, neg), 0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let late = p.l[3] > 1;
+        let even = p.l[4] != 1;
+        let s = if even { (p.l[0] | 20224) | 4096 } else { p.l[0] | 20224 };
+        &&& goes(fs, bytes, p, if late { (18 + when(even, 5)) as nat } else { 4nat }, q)
+        &&& if late {
+            &&& q == (Plain { pc: 322, l: p.l.update(0, s), paid: p.paid + 28 + when(even, 7), ..p })
+            &&& q.l[0] & 20224 == 20224
+        } else {
+            q == moved(p, 19, Words::Empty, p.l, 7)
+        }
+    }),
+{
+    reveal(slots_late_code);
+    let late = p.l[3] > 1;
+    let a = moved(p, 3, one(bit(late)), p.l, 6);
+    assert(goes(fs, bytes, p, 3, a)) by { reveal_with_fuel(goes, 4); }
+    let b = branch(fs, bytes, a, 216, bit(late), Words::Empty);
+    goes_on(fs, bytes, p, 3, a, 1, b);
+    if !late { return b; }
+    let seeded = kept_by(fs, bytes, b, 0, 20224, 8, 0);
+    let c = binary_by(fs, bytes, seeded, 4, 1, 10);
+    let e = p.l[4] != 1;
+    neg_goes(fs, bytes, neg, c, Words::Empty, bit(!e));
+    assert(bit(bit(!e) == 0) == bit(e));
+    let d = gave(c, bit(e), Words::Empty, c.paid + 7);
+    let marked = mark(fs, bytes, d, 0, 4096, bit(e), Words::Empty);
+    let q = stepped(fs, bytes, marked);
+    goes_on(fs, bytes, p, 4, b, 4, seeded);
+    goes_on(fs, bytes, p, 8, seeded, 3, c);
+    goes_on(fs, bytes, p, 11, c, 5, d);
+    goes_on(fs, bytes, p, 16, d, (1 + when(e, 5)) as nat, marked);
+    goes_on(fs, bytes, p, (17 + when(e, 5)) as nat, marked, 1, q);
+    let v = p.l[0];
+    assert(q.l =~= p.l.update(0, q.l[0]));
+    assert(((v | 20224) | 4096) & 20224 == 20224 && (v | 20224) & 20224 == 20224)
+        by (bit_vector);
+    q
+}
+
+/// This split is valid without trusting an observer. The missing-one test
+/// either returns or exposes the real general scans with the original frame.
+#[verifier::spinoff_prover]
+proof fn slots_mask_gate(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, p: Plain) -> (q: Plain)
+    requires slots_late_code(fs, p.id, neg), p.pc == 322, p.l.len() == 19, p.x == Words::Empty,
+    ensures ({
+        let full = p.l[0] & 65280 == 65280;
+        &&& goes(fs, bytes, p, if full { 7nat } else { 6nat }, q)
+        &&& if full {
+            &&& q == (Plain { pc: 329, x: one(p.l[0]), paid: p.paid + 13, ..p })
+            &&& at(fs, q, 0) == Kind::Return
+        } else { q == moved(p, 9, Words::Empty, p.l, 12) }
+    }),
+{
+    reveal(slots_late_code);
+    let full = p.l[0] & 65280 == 65280;
+    let a = binary_by(fs, bytes, p, 0, 65280, 7);
+    let b = moved(a, 2, one(bit(full)), a.l, 5);
+    assert(goes(fs, bytes, a, 2, b)) by { reveal_with_fuel(goes, 3); }
+    let next = branch(fs, bytes, b, 331, bit(full), Words::Empty);
+    goes_on(fs, bytes, p, 3, a, 2, b);
+    goes_on(fs, bytes, p, 5, b, 1, next);
+    if !full { return next; }
+    let q = load(fs, bytes, next, 0);
+    goes_on(fs, bytes, p, 6, next, 1, q);
+    q
+}
+
+spec fn slots_accum_round_state(l: Seq<u64>) -> Seq<u64> {
+    let n = l[13] % l[5];
+    let d = n.wrapping_sub(l[2]);
+    let keep = n & d;
+    l.update(6,n).update(7,d).update(11,keep).update(8,l[8] | keep)
+        .update(9,l[9] | (n ^ keep)).update(13,l[13] >> 1)
+}
+
+spec fn slots_accum_walk(l: Seq<u64>, cap: nat) -> (Seq<u64>,nat)
+    decreases cap,
+{
+    if cap == 0 || l[13] < l[17] { (l,0) }
+    else {
+        let (z, n) = slots_accum_walk(slots_accum_round_state(l),(cap - 1) as nat);
+        (z, n + 1)
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn slots_accum_round(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize) -> (q: Plain)
+    requires accum_code(fs,p.id,neg), p.pc == 940, p.l.len() == 19,
+        p.x == Words::Empty, p.l[5] != 0,
+    ensures goes(fs,bytes,p,27,q),
+        q == (Plain { pc: 933, l: slots_accum_round_state(p.l), paid: p.paid + 47, ..p }),
+{
+    let empty = Words::Empty;
+    let a = load(fs,bytes,p,13);
+    let b = load(fs,bytes,a,5);
+    let c = divide(fs,bytes,b,4,p.l[13],p.l[5],empty);
+    let n = p.l[13] % p.l[5];
+    let saved = store(fs,bytes,c,6,n,empty);
+    let d = kept(fs,bytes,saved,6,2,1,7);
+    let keep = kept(fs,bytes,d,6,7,7,11);
+    let e = kept(fs,bytes,keep,8,11,8,8);
+    let delta = n ^ keep.l[11];
+    let f = load(fs,bytes,e,9);
+    let g = binary_of(fs,bytes,f,6,11,9);
+    let h = combine(fs,bytes,g,8,p.l[9],delta,empty);
+    let i = store(fs,bytes,h,9,p.l[9] | delta,empty);
+    let shift = kept_by(fs,bytes,i,13,1,6,13);
+    let q = repeat(fs,bytes,shift,933);
+    goes_on(fs,bytes,p,1,a,1,b);
+    goes_on(fs,bytes,p,2,b,1,c);
+    goes_on(fs,bytes,p,3,c,1,saved);
+    goes_on(fs,bytes,p,4,saved,4,d);
+    goes_on(fs,bytes,p,8,d,4,keep);
+    goes_on(fs,bytes,p,12,keep,4,e);
+    goes_on(fs,bytes,p,16,e,1,f);
+    goes_on(fs,bytes,p,17,f,3,g);
+    goes_on(fs,bytes,p,20,g,1,h);
+    goes_on(fs,bytes,p,21,h,1,i);
+    goes_on(fs,bytes,p,22,i,4,shift);
+    goes_on(fs,bytes,p,26,shift,1,q);
+    q
+}
+
+#[verifier::spinoff_prover]
+proof fn slots_accum_goes(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, cap: nat) -> (q: Plain)
+    requires accum_code(fs,p.id,neg), p.pc == 933, p.l.len() == 19, p.x == Words::Empty,
+        p.l[5] != 0, cap <= 63, p.l[13] >> (cap as u64) < p.l[17],
+    ensures ({
+        let (l,n) = slots_accum_walk(p.l,cap);
+        &&& goes(fs,bytes,p,32*n+6,q)
+        &&& q == (Plain { pc: 967, l, paid: p.paid + 55*n + 8, ..p })
+        &&& q.l.len() == 19 && q.l[13] < p.l[17] && n <= cap
+    }),
+    decreases cap,
+{
+    let stop = p.l[17];
+    let v = p.l[13];
+    let head = stepped(fs,bytes,p);
+    let cmp = binary_of(fs,bytes,head,13,17,11);
+    let a = branch(fs,bytes,cmp,940,bit(v < stop),Words::Empty);
+    goes_on(fs,bytes,p,1,head,3,cmp);
+    goes_on(fs,bytes,p,4,cmp,1,a);
+    if v < stop {
+        let q = stepped(fs,bytes,a);
+        goes_on(fs,bytes,p,5,a,1,q);
+        return q;
+    }
+    assert(cap > 0) by { assert(v >> 0 == v) by (bit_vector); }
+    let b = slots_accum_round(fs,bytes,a,neg);
+    let k = (cap - 1) as nat;
+    let (h,j) = (k as u64, cap as u64);
+    assert((v >> 1) >> h == v >> j) by (bit_vector) requires j == h + 1, j <= 63;
+    let q = slots_accum_goes(fs,bytes,b,neg,k);
+    let (_,n) = slots_accum_walk(b.l,k);
+    goes_on(fs,bytes,p,5,a,27,b);
+    goes_on(fs,bytes,p,32,b,32*n+6,q);
+    q
+}
+
+/// The independently executed accumulation loop delivers the actual
+/// clock_ones call site PC971 with the existing four arguments.
+#[verifier::spinoff_prover]
+proof fn slots_accum_to_ones(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize) -> (q: Plain)
+    requires accum_code(fs,p.id,neg), p.pc == 933, p.l.len() == 19, p.x == Words::Empty,
+        p.l[5] != 0, p.l[17] != 0, p.l[13] < 9223372036854775808,
+    ensures ({
+        let (l,n) = slots_accum_walk(p.l,63);
+        &&& goes(fs,bytes,p,32*n+10,q)
+        &&& q == (Plain { pc: 971, l,
+            x: slots_args(l[0],l[2],l[8],l[9],Words::Empty), paid:p.paid+55*n+12, ..p })
+        &&& q.l.len() == 19
+        &&& n <= 63 && q.l[13] < p.l[17]
+    }),
+{
+    let v = p.l[13];
+    assert(v >> 63 == 0) by (bit_vector) requires v < 9223372036854775808;
+    let stop = slots_accum_goes(fs,bytes,p,neg,63);
+    let (_,n) = slots_accum_walk(p.l,63);
+    let a = load(fs,bytes,stop,0);
+    let b = load(fs,bytes,a,2);
+    let c = load(fs,bytes,b,8);
+    let q = load(fs,bytes,c,9);
+    goes_on(fs,bytes,p,32*n+6,stop,1,a);
+    goes_on(fs,bytes,p,32*n+7,a,1,b);
+    goes_on(fs,bytes,p,32*n+8,b,1,c);
+    goes_on(fs,bytes,p,32*n+9,c,1,q);
+    q
+}
+
+spec fn slots_end_receipt(l: Seq<u64>) -> Scan {
+    let (sel,a,top,prefix) = (l[0],l[1],l[14],l[13]);
+    if top == 0 { Scan { value: sel, steps: 4, ticks: 3 } }
+    else { Scan { value: tail_word(sel,a,top,prefix), steps: 7 + tail_steps(a,top,prefix),
+        ticks: 6 + tail_ticks(a,top,prefix) } }
+}
+
+#[verifier::spinoff_prover]
+proof fn slots_end(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (out: (Plain,Plain))
+    requires slots_ones_code(fs,p.id,neg,used), tail_shape(fs,tail_id(fs,p.id),neg),
+        p.pc == 974, p.l.len() == 19, p.x == Words::Empty, p.rest is Above,
+        0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let r = slots_end_receipt(p.l);
+        &&& p.run(fs,bytes,(r.steps-1) as nat) == Turn::Go(out.0)
+        &&& p.run(fs,bytes,r.steps) == Turn::Go(out.1)
+        &&& out.0.id == p.id && (out.0.pc == 981 && at(fs,out.0,0) == Kind::Return
+            || out.0.pc == 984 && at(fs,out.0,0) == Kind::Finish)
+        &&& out.0.turn(fs,bytes) == Turn::Go(out.1)
+        &&& out.1 == leaves(p,r.value,p.paid+r.ticks)
+    }),
+{
+    reveal(slots_ones_code);
+    reveal(slots_top_code);
+    reveal(slots_single_code);
+    reveal(accum_code);
+    let z = Words::Empty;
+    let (sel,a,top,prefix) = (p.l[0],p.l[1],p.l[14],p.l[13]);
+    let arg = load(fs,bytes,p,14);
+    let branch = branch(fs,bytes,arg,983,top,z);
+    goes_on(fs,bytes,p,1,arg,1,branch);
+    if top == 0 {
+        let cut = load(fs,bytes,branch,0);
+        let q = leaves(p,sel,p.paid+3);
+        assert(goes(fs,bytes,cut,1,q)) by { reveal_with_fuel(goes,2); }
+        goes_on(fs,bytes,p,2,branch,1,cut);
+        goes_walks(fs,bytes,p,3,cut);
+        walks_run(fs,bytes,p,3,cut);
+        walks_goes(fs,bytes,p,3,cut,1,q);
+        walks_run(fs,bytes,p,4,q);
+        (cut,q)
+    } else {
+        let s = load(fs,bytes,branch,0);
+        let b = load(fs,bytes,s,1);
+        let c = load(fs,bytes,b,14);
+        let call = load(fs,bytes,c,13);
+        goes_on(fs,bytes,p,2,branch,1,s);
+        goes_on(fs,bytes,p,3,s,1,b);
+        goes_on(fs,bytes,p,4,b,1,c);
+        goes_on(fs,bytes,p,5,c,1,call);
+        goes_walks(fs,bytes,p,6,call);
+        walks_run(fs,bytes,p,6,call);
+        tail_call(fs,bytes,tail_id(fs,p.id),neg,call,z,sel,a,top,prefix);
+        let r = slots_end_receipt(p.l);
+        let cut = gave(call,r.value,z,call.paid+tail_ticks(a,top,prefix));
+        p.chain(fs,bytes,6,call,tail_steps(a,top,prefix));
+        let q = returned(fs,bytes,cut,r.value);
+        assert(cut.run(fs,bytes,1) == Turn::Go(q)) by {
+            reveal_with_fuel(goes,2);
+            reveal_with_fuel(Plain::run,2);
+        }
+        p.chain(fs,bytes,(r.steps-1) as nat,cut,1);
+        (cut,q)
+    }
+}
+
+spec fn slots_accum_receipt(l: Seq<u64>) -> Scan {
+    let (z,n) = slots_accum_walk(l,63);
+    let v = accum_bits(z[0],z[2],z[8],z[9]);
+    let h = ones_hits(z[2],z[8],z[9]);
+    slots_end_receipt(z.update(0,v)).after(32*n+31+(5*h) as nat,55*n+46+7*h)
+}
+
+/// The multi-slot accumulation arm independently reaches 84's actual
+/// final Return/Finish, using the checked clock_ones and clock_tail leaves.
+#[verifier::spinoff_prover]
+proof fn slots_accum_returns(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (out: (Plain,Plain))
+    requires slots_ones_code(fs,p.id,neg,used), tail_shape(fs,tail_id(fs,p.id),neg),
+        ones_code(fs,accum_id(fs,p.id)), p.pc == 933, p.l.len() == 19, p.x == Words::Empty,
+        p.l[5] != 0, p.l[17] != 0, p.l[13] < 9223372036854775808,
+        p.rest is Above, 0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let r = slots_accum_receipt(p.l);
+        &&& p.run(fs,bytes,(r.steps-1) as nat) == Turn::Go(out.0)
+        &&& p.run(fs,bytes,r.steps) == Turn::Go(out.1)
+        &&& out.0.id == p.id && (out.0.pc == 981 && at(fs,out.0,0) == Kind::Return
+            || out.0.pc == 984 && at(fs,out.0,0) == Kind::Finish)
+        &&& out.0.turn(fs,bytes) == Turn::Go(out.1)
+        &&& out.1 == leaves(p,r.value,p.paid+r.ticks)
+    }),
+{
+    reveal(slots_ones_code);
+    let call = slots_accum_to_ones(fs,bytes,p,neg);
+    let (l,n) = slots_accum_walk(p.l,63);
+    let e = Words::Empty;
+    goes_walks(fs,bytes,p,32*n+10,call);
+    walks_run(fs,bytes,p,32*n+10,call);
+    ones_call(fs,bytes,accum_id(fs,p.id),call,e,l[0],l[2],l[8],l[9]);
+    let v = accum_bits(l[0],l[2],l[8],l[9]);
+    let h = ones_hits(l[2],l[8],l[9]);
+    let m = (19 + 5*h) as nat;
+    let resumed = gave(call,v,e,call.paid+33+7*h);
+    let a = store(fs,bytes,resumed,0,v,e);
+    let next = close(fs,bytes,a);
+    goes_on(fs,bytes,resumed,1,a,1,next);
+    goes_walks(fs,bytes,resumed,2,next);
+    walks_run(fs,bytes,resumed,2,next);
+    p.chain(fs,bytes,32*n+10,call,m);
+    p.chain(fs,bytes,32*n+10+m,resumed,2);
+    let out = slots_end(fs,bytes,next,neg,used);
+    let after = slots_end_receipt(next.l);
+    p.chain(fs,bytes,32*n+12+m,next,(after.steps-1) as nat);
+    p.chain(fs,bytes,32*n+12+m,next,after.steps);
+    out
+}
+
+/// Probing retains a nonzero threshold for each class of missing bits.
+/// PC785 picks the minimum nonzero threshold, then writes it to stop.
 /// From PC644 the actual frame either skips the probe, inspects the
 /// remaining columns directly, or computes more flags before PC719.
 #[verifier::spinoff_prover]
@@ -826,7 +1196,7 @@ proof fn slots_probe_choose(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: us
 
 /// The original easy-mask guard chooses accumulation or the mixed scan.
 #[verifier::spinoff_prover]
-proof fn slots_probe_accum_gate(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize) -> (q: Plain)
+proof fn slots_accum_gate(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize) -> (q: Plain)
     requires accum_code(fs,p.id,neg), neg_code(fs,neg), neg < p.id,
         p.pc == 909, p.l.len() == 19, p.x == Words::Empty,
         0 <= p.depth, p.depth + p.id < 128,
@@ -851,7 +1221,7 @@ proof fn slots_probe_accum_gate(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg
 /// Position 0 or 1 takes the real mixed child rather than the fail edge.
 /// The supplied stop and twice are the values from the current caller frame.
 #[verifier::spinoff_prover]
-proof fn slots_probe_mix_entry(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize) -> (q: Plain)
+proof fn slots_mix_entry(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize) -> (q: Plain)
     requires mixed_code(fs,p.id,neg), p.pc == 916, p.l.len() == 19, p.x == Words::Empty,
         p.l[3] <= 1, 0 <= p.depth, p.depth + p.id < 128,
     ensures ({
@@ -899,7 +1269,7 @@ proof fn slots_probe_mixed_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, n
     let l = mix_slots(sel, a, b, prefix, stop, twice, top);
     let s = mix_body(l);
     let e = Words::Empty;
-    let call = slots_probe_mix_entry(fs, bytes, p, neg);
+    let call = slots_mix_entry(fs, bytes, p, neg);
     mix_call(fs, bytes, p.id, neg, call, e, sel, a, b, prefix, stop, twice, top);
     goes_walks(fs, bytes, p, 11, call);
     walks_run(fs, bytes, p, 11, call);
@@ -1711,6 +2081,144 @@ proof fn slots_probe_single_from_812(fs: Seq<Function>, bytes: Seq<u8>, p: Plain
     (q, before+len+2, false)
 }
 
+/// Finish the single-column path in the original caller, either by a
+/// witness in the loop or through the common tail reached at PC974.
+#[verifier::spinoff_prover]
+proof fn slots_probe_single_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (out: (Plain, nat, Plain))
+    requires slots_ones_code(fs, p.id, neg, used), tail_shape(fs, tail_id(fs, p.id), neg),
+        neg_code(fs, neg), neg < p.id, p.pc == 812, p.l.len() == 19, p.x == Words::Empty,
+        p.rest is Above, p.l[5] != 0, p.l[17] != 0, p.l[13] < 9223372036854775808u64,
+        0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let (q, steps, cut) = out;
+        &&& steps > 0
+        &&& p.run(fs, bytes, (steps-1) as nat) == Turn::Go(cut)
+        &&& p.run(fs, bytes, steps) == Turn::Go(q)
+        &&& cut.id == p.id
+        &&& (cut.pc == 866 || cut.pc == 900 || cut.pc == 981 || cut.pc == 984)
+        &&& (at(fs, cut, 0) == Kind::Return || at(fs, cut, 0) == Kind::Finish)
+        &&& cut.turn(fs, bytes) == Turn::Go(q)
+        &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+    }),
+{
+    reveal(slots_ones_code);
+    let (r, before, hit) = slots_probe_single_from_812(fs, bytes, p, neg);
+    goes_walks(fs, bytes, p, before, r);
+    walks_run(fs, bytes, p, before, r);
+    if hit {
+        let cut = choose |cut: Plain| #[trigger] goes(fs, bytes, p, (before-1) as nat, cut)
+            && cut.id == p.id && cut.pc == (if p.l[10] & 36864u64 != 0 { 866usize } else { 900usize })
+            && at(fs, cut, 0) == Kind::Return && cut.turn(fs, bytes) == Turn::Go(r);
+        goes_walks(fs, bytes, p, (before-1) as nat, cut);
+        walks_run(fs, bytes, p, (before-1) as nat, cut);
+        (r, before, cut)
+    } else {
+        let (cut, q) = slots_end(fs, bytes, r, neg, used);
+        let s = slots_end_receipt(r.l);
+        assert(s.steps > 0);
+        p.chain(fs, bytes, before, r, (s.steps-1) as nat);
+        p.chain(fs, bytes, before, r, s.steps);
+        (q, before+s.steps, cut)
+    }
+}
+
+/// Join the actual PC805 dispatch and its single, mixed, or accumulating child.
+#[verifier::spinoff_prover]
+proof fn slots_probe_finish(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (out: (Plain, nat, Plain))
+    requires slots_ones_code(fs, p.id, neg, used), tail_shape(fs, tail_id(fs, p.id), neg),
+        ones_code(fs, accum_id(fs, p.id)), neg_code(fs, neg), neg < p.id, p.pc == 805,
+        p.l.len() == 19, p.x == Words::Empty, p.rest is Above,
+        p.l[5] != 0, p.l[17] != 0, p.l[13] < 9223372036854775808u64,
+        p.l[3] > 1 ==> p.l[0] & 20224u64 == 20224u64,
+        0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let (q, steps, cut) = out;
+        &&& steps > 0
+        &&& p.run(fs, bytes, (steps-1) as nat) == Turn::Go(cut)
+        &&& p.run(fs, bytes, steps) == Turn::Go(q)
+        &&& cut.id == p.id && (cut.pc == 866 || cut.pc == 900 || cut.pc == 931 || cut.pc == 981 || cut.pc == 984)
+        &&& (at(fs, cut, 0) == Kind::Return || at(fs, cut, 0) == Kind::Finish)
+        &&& cut.turn(fs, bytes) == Turn::Go(q)
+        &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+    }),
+{
+    reveal(slots_ones_code);
+    let first = slots_probe_dispatch(fs, bytes, p, neg);
+    goes_walks(fs, bytes, p, 11, first);
+    walks_run(fs, bytes, p, 11, first);
+    if first.pc == 812 {
+        let (q, steps, cut) = slots_probe_single_return(fs, bytes, first, neg, used);
+        p.chain(fs, bytes, 11, first, (steps-1) as nat);
+        p.chain(fs, bytes, 11, first, steps);
+        (q, 11+steps, cut)
+    } else {
+        let ready = slots_accum_gate(fs, bytes, first, neg);
+        goes_walks(fs, bytes, first, 11, ready);
+        walks_run(fs, bytes, first, 11, ready);
+        p.chain(fs, bytes, 11, first, 11);
+        if ready.pc == 933 {
+            let (cut, q) = slots_accum_returns(fs, bytes, ready, neg, used);
+            let s = slots_accum_receipt(ready.l);
+            assert(s.steps > 0);
+            p.chain(fs, bytes, 22, ready, (s.steps-1) as nat);
+            p.chain(fs, bytes, 22, ready, s.steps);
+            (q, 22+s.steps, cut)
+        } else {
+            let (cut, q) = slots_probe_mixed_return(fs, bytes, ready, neg, used);
+            let l = mix_slots(ready.l[0], ready.l[1], ready.l[2], ready.l[13],
+                ready.l[17], ready.l[5], ready.l[14]);
+            let s = mix_body(l).after(13, 21);
+            p.chain(fs, bytes, 22, ready, (s.steps-1) as nat);
+            p.chain(fs, bytes, 22, ready, s.steps);
+            (q, 22+s.steps, cut)
+        }
+    }
+}
+
+/// Follow the checked probe and finish any continuing path at the real parent.
+#[verifier::spinoff_prover]
+proof fn slots_probe_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (out: (Plain, nat))
+    requires slots_ones_code(fs, p.id, neg, used), tail_shape(fs, tail_id(fs, p.id), neg),
+        ones_code(fs, accum_id(fs, p.id)), neg_code(fs, neg), neg < p.id, p.pc == 644,
+        p.l.len() == 19, p.x == Words::Empty, p.rest is Above,
+        p.l[5] != 0, p.l[16] == 0, p.l[17] != 0, p.l[13] < 9223372036854775808u64,
+        p.l[3] > 1 ==> p.l[0] & 20224u64 == 20224u64,
+        0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let (q, steps) = out;
+        &&& steps > 0 && p.run(fs, bytes, steps) == Turn::Go(q)
+        &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+    }),
+{
+    reveal(slots_ones_code);
+    let (ready, before, returned) = slots_probe_from_644(fs, bytes, p, neg);
+    goes_walks(fs, bytes, p, before, ready);
+    walks_run(fs, bytes, p, before, ready);
+    if returned {
+        return (ready, before);
+    }
+    if p.l[3] > 1 && ready.l[0] != p.l[0] {
+        reveal(probe_bits);
+        let n = p.l[13] % p.l[5];
+        let b = p.l[2];
+        let d = n.wrapping_sub(b);
+        let mask = (n | b) ^ b;
+        let first = if mask & d != 0 { p.l[0] | 4096u64 } else { p.l[0] };
+        let second = if (mask | d) ^ d != 0 { first | 8192u64 } else { first };
+        slots_keep_easy(p.l[0], 4096);
+        assert(first & 20224u64 == 20224u64);
+        slots_keep_easy(first, 8192);
+        assert(second & 20224u64 == 20224u64);
+        slots_keep_easy(second, 32768);
+    }
+    let (q, steps, _) = slots_probe_finish(fs, bytes, ready, neg, used);
+    p.chain(fs, bytes, before, ready, steps);
+    (q, before+steps)
+}
+
 /// The initial low bit is a positive stop. The same guard identifies
 /// the case where a second threshold can replace it.
 #[verifier::spinoff_prover]
@@ -1848,6 +2356,1461 @@ proof fn slots_probe_prepare_stop(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, n
     goes_on(fs, bytes, p, 30, first, after, q);
     assert(q.l =~= p.l.update(17, q.l[17]).update(14, q.l[14]));
     (q, 30 + after)
+}
+
+/// Return through the real top-bit tail call, preserving its original parent.
+#[verifier::spinoff_prover]
+proof fn slots_probe_top_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize)
+    -> (out: (Plain, Plain))
+    requires slots_top_code(fs, p.id, neg), tail_shape(fs, tail_id(fs, p.id), neg),
+        p.pc == 529, p.l.len() == 19, p.x == Words::Empty, p.rest is Above,
+        0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let (cut, q) = out;
+        let (sel, a, top, prefix) = (p.l[0], p.l[1], p.l[14], p.l[13]);
+        let steps = tail_steps(a, top, prefix);
+        let ticks = tail_ticks(a, top, prefix);
+        &&& p.run(fs, bytes, 4+steps) == Turn::Go(cut)
+        &&& p.run(fs, bytes, 5+steps) == Turn::Go(q)
+        &&& cut.id == p.id && cut.pc == 534 && at(fs, cut, 0) == Kind::Return
+        &&& cut.turn(fs, bytes) == Turn::Go(q)
+        &&& q == leaves(p, tail_word(sel, a, top, prefix), p.paid+4+ticks)
+    }),
+{
+    reveal(slots_top_code);
+    reveal(top_op);
+    let (sel, a, top, prefix) = (p.l[0], p.l[1], p.l[14], p.l[13]);
+    let e = Words::Empty;
+    let call = moved(p, 4, slots_args(sel, a, top, prefix, e), p.l, 4);
+    assert(goes(fs, bytes, p, 4, call)) by { reveal_with_fuel(goes, 5); }
+    goes_walks(fs, bytes, p, 4, call);
+    walks_run(fs, bytes, p, 4, call);
+    let child = tail_id(fs, p.id);
+    tail_call(fs, bytes, child, neg, call, e, sel, a, top, prefix);
+    let value = tail_word(sel, a, top, prefix);
+    let steps = tail_steps(a, top, prefix);
+    let cut = gave(call, value, e, call.paid+tail_ticks(a, top, prefix));
+    p.chain(fs, bytes, 4, call, steps);
+    let q = returned(fs, bytes, cut, value);
+    assert(cut.turn(fs, bytes) == Turn::Go(q)) by { reveal_with_fuel(goes, 2); }
+    assert(cut.run(fs, bytes, 1) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 2); }
+    p.chain(fs, bytes, 4+steps, cut, 1);
+    (cut, q)
+}
+
+/// The real band head chooses the scan or skips directly to the probe.
+#[verifier::spinoff_prover]
+proof fn slots_probe_band_entry(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize)
+    -> (q: Plain)
+    requires slots_band_code(fs, p.id, neg), neg_code(fs, neg), neg < p.id,
+        p.pc == 540, p.l.len() == 19, p.x == Words::Empty,
+        0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let v = p.l[2] & p.l[2].wrapping_add(p.l[4]);
+        &&& goes(fs, bytes, p, 11, q)
+        &&& q == (Plain { pc: if v == 0 { 547usize } else { 644usize },
+            paid: p.paid+19, ..p })
+    }),
+{
+    reveal(slots_band_code);
+    reveal(band_op);
+    let e = Words::Empty;
+    let b = p.l[2];
+    let l = p.l[4];
+    let m = b & b.wrapping_add(l);
+    let a = load(fs, bytes, p, 2);
+    let add = binary_of(fs, bytes, a, 2, 4, 0);
+    let test = combine(fs, bytes, add, 7, b, b.wrapping_add(l), e);
+    neg_goes(fs, bytes, neg, test, e, m);
+    let branch_arg = gave(test, bit(m == 0), e, test.paid+7);
+    let q = branch(fs, bytes, branch_arg, 644, bit(m == 0), e);
+    goes_on(fs, bytes, p, 1, a, 3, add);
+    goes_on(fs, bytes, p, 4, add, 1, test);
+    goes_on(fs, bytes, p, 5, test, 5, branch_arg);
+    goes_on(fs, bytes, p, 10, branch_arg, 1, q);
+    q
+}
+
+/// The first band guard uses the same prefix and divisor in the active frame.
+#[verifier::spinoff_prover]
+proof fn slots_probe_band_guard(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize)
+    -> (q: Plain)
+    requires slots_band_code(fs, p.id, neg), p.pc == 547, p.l.len() == 19, p.x == Words::Empty,
+    ensures goes(fs, bytes, p, 4, q),
+        q == (Plain { pc: if p.l[13] < p.l[2] { 551usize } else { 603usize },
+            paid: p.paid+7, ..p }),
+{
+    reveal(slots_band_code);
+    reveal(band_op);
+    let a = binary_of(fs, bytes, p, 13, 2, 11);
+    let q = branch(fs, bytes, a, 603, bit(p.l[13] < p.l[2]), Words::Empty);
+    goes_on(fs, bytes, p, 3, a, 1, q);
+    q
+}
+
+/// When the prefix is below the divisor, the band arm sets two flags and
+/// records the actual quotient before checking the rest.
+#[verifier::spinoff_prover]
+proof fn slots_probe_band_quotient(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize)
+    -> (q: Plain)
+    requires slots_band_code(fs, p.id, neg), p.pc == 551,
+        p.l.len() == 19, p.x == Words::Empty, p.l[4] != 0,
+    ensures ({
+        let n = p.l[13] / p.l[4];
+        let select = p.l[0] | 3072u64;
+        &&& goes(fs, bytes, p, 8, q)
+        &&& q == moved(p, 8, Words::Empty, p.l.update(0, select).update(6, n), 14)
+    }),
+{
+    reveal(slots_band_code);
+    reveal(band_op);
+    let e = Words::Empty;
+    let prefix = p.l[13];
+    let low = p.l[4];
+    let sel = kept_by(fs, bytes, p, 0, 3072, 8, 0);
+    let a = load(fs, bytes, sel, 13);
+    let b = load(fs, bytes, a, 4);
+    let division = divide(fs, bytes, b, 3, prefix, low, e);
+    let q = store(fs, bytes, division, 6, prefix / low, e);
+    goes_on(fs, bytes, p, 4, sel, 1, a);
+    goes_on(fs, bytes, p, 5, a, 1, b);
+    goes_on(fs, bytes, p, 6, b, 1, division);
+    goes_on(fs, bytes, p, 7, division, 1, q);
+    q
+}
+
+/// The three successive band flags depend on the stored quotient and
+/// the original divisor and low bit.
+#[verifier::spinoff_prover]
+proof fn slots_probe_band_flags(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize)
+    -> (out: (Plain, nat))
+    requires slots_band_code(fs, p.id, neg), p.pc == 559, p.l.len() == 19, p.x == Words::Empty,
+    ensures ({
+        let (q, steps) = out;
+        let (n, b, low) = (p.l[6], p.l[2], p.l[4]);
+        let first = n != 0;
+        let second = n & n.wrapping_add(1) != 0;
+        let third = b.wrapping_add(low) != 0;
+        let start = if first { p.l[0] | 16384u64 } else { p.l[0] };
+        let prior = if second { start | 32768u64 } else { start };
+        let select = if third { prior | 512u64 } else { prior };
+        let hits = when(first, 1) + when(second, 1) + when(third, 1);
+        &&& steps == (12+5*hits) as nat
+        &&& goes(fs, bytes, p, steps, q)
+        &&& q == moved(p, 27, Words::Empty, p.l.update(0, select), 21+7*hits)
+    }),
+{
+    reveal(slots_band_code);
+    reveal(band_op);
+    let e = Words::Empty;
+    let (n, b, low) = (p.l[6], p.l[2], p.l[4]);
+    let first = load(fs, bytes, p, 6);
+    let after_first = mark(fs, bytes, first, 0, 16384, n, e);
+    let test = super::leaf_scalars::beside(fs, bytes, after_first, 6, 0);
+    let power = n & n.wrapping_add(1);
+    let after_second = mark(fs, bytes, test, 0, 32768, power, e);
+    let add = binary_of(fs, bytes, after_second, 2, 4, 0);
+    let sum = b.wrapping_add(low);
+    let q = mark(fs, bytes, add, 0, 512, sum, e);
+    let x = when(n != 0, 5);
+    let y = when(power != 0, 5);
+    let z = when(sum != 0, 5);
+    goes_on(fs, bytes, p, 1, first, (1+x) as nat, after_first);
+    goes_on(fs, bytes, p, (2+x) as nat, after_first, 5, test);
+    goes_on(fs, bytes, p, (7+x) as nat, test, (1+y) as nat, after_second);
+    goes_on(fs, bytes, p, (8+x+y) as nat, after_second, 3, add);
+    goes_on(fs, bytes, p, (11+x+y) as nat, add, (1+z) as nat, q);
+    assert(q.l =~= p.l.update(0, q.l[0]));
+    (q, (12+x+y+z) as nat)
+}
+
+/// The last below-divisor branch condition controls one flag, then the
+/// active frame returns at PC601.
+#[verifier::spinoff_prover]
+proof fn slots_probe_band_below_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize)
+    -> (out: (Plain, nat, Plain))
+    requires slots_band_code(fs, p.id, neg), neg_code(fs, neg), neg < p.id,
+        p.pc == 586, p.l.len() == 19, p.x == Words::Empty, p.rest is Above,
+        0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let (q, steps, cut) = out;
+        let mark_bit = p.l[4] == 2 && p.l[1] != u64::MAX;
+        let select = if mark_bit { p.l[0] | 256u64 } else { p.l[0] };
+        let ticks = 25 + when(mark_bit, 7);
+        &&& steps == (15 + when(mark_bit, 5)) as nat
+        &&& goes(fs, bytes, p, (steps-1) as nat, cut)
+        &&& goes(fs, bytes, p, steps, q)
+        &&& cut.pc == 601 && cut.id == p.id && cut.x == one(select)
+        &&& at(fs, cut, 0) == Kind::Return && cut.turn(fs, bytes) == Turn::Go(q)
+        &&& q == leaves(p, select, p.paid+ticks)
+    }),
+{
+    reveal(slots_band_code);
+    reveal(band_op);
+    let e = Words::Empty;
+    let first = p.l[4] == 2;
+    let second = p.l[1] != u64::MAX;
+    let x = bit(first);
+    let y = bit(second);
+    let test = bit(first && second);
+    assert(x & y == test) by (bit_vector)
+        requires x == bit(first), y == bit(second), test == bit(first && second);
+    let low = binary_by(fs, bytes, p, 4, 2, 10);
+    let arg = binary_by(fs, bytes, low, 1, u64::MAX, 10);
+    neg_goes(fs, bytes, neg, arg, one(x), bit(!second));
+    let differs = gave(arg, y, one(x), arg.paid+7);
+    let both = combine(fs, bytes, differs, 7, x, y, e);
+    let marked = mark(fs, bytes, both, 0, 256, test, e);
+    let cut = load(fs, bytes, marked, 0);
+    let q = returned(fs, bytes, cut, marked.l[0]);
+    let extra = when(first && second, 5);
+    goes_on(fs, bytes, p, 3, low, 3, arg);
+    goes_on(fs, bytes, p, 6, arg, 5, differs);
+    goes_on(fs, bytes, p, 11, differs, 1, both);
+    goes_on(fs, bytes, p, 12, both, (1+extra) as nat, marked);
+    goes_on(fs, bytes, p, (13+extra) as nat, marked, 1, cut);
+    goes_on(fs, bytes, p, (14+extra) as nat, cut, 1, q);
+    assert(cut.turn(fs, bytes) == Turn::Go(q)) by { reveal_with_fuel(goes, 2); }
+    (q, (15+extra) as nat, cut)
+}
+
+/// Either band mask can be tested in six real steps without changing the frame.
+#[verifier::spinoff_prover]
+proof fn slots_probe_band_mask(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize,
+    mask: u64, otherwise: usize) -> (q: Plain)
+    requires slots_band_code(fs, p.id, neg), p.l.len() == 19, p.x == Words::Empty,
+        p.pc == 603 && mask == 61184 && otherwise == 612
+            || p.pc == 612 && mask == 20224 && otherwise == 643,
+    ensures goes(fs, bytes, p, 6, q),
+        q == (Plain { pc: if p.l[0] & mask == mask { (p.pc+6) as usize } else { otherwise },
+            paid: p.paid+12, ..p }),
+{
+    reveal(slots_band_code);
+    reveal(band_op);
+    let e = Words::Empty;
+    let selected = p.l[0] & mask;
+    let a = binary_by(fs, bytes, p, 0, mask, 7);
+    let b = literal(fs, bytes, a, mask);
+    let test = combine(fs, bytes, b, 10, selected, mask, e);
+    let q = branch(fs, bytes, test, otherwise, bit(selected == mask), e);
+    goes_on(fs, bytes, p, 3, a, 1, b);
+    goes_on(fs, bytes, p, 4, b, 1, test);
+    goes_on(fs, bytes, p, 5, test, 1, q);
+    q
+}
+
+/// The enabled band test records the prefix and its lowest set bit.
+#[verifier::spinoff_prover]
+proof fn slots_probe_band_prefix(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize)
+    -> (q: Plain)
+    requires slots_band_code(fs, p.id, neg), p.pc == 618, p.l.len() == 19, p.x == Words::Empty,
+    ensures ({
+        let n = p.l[13];
+        &&& goes(fs, bytes, p, 8, q)
+        &&& q == moved(p, 8, Words::Empty, p.l.update(6, n).update(7, first_one(n)), 14)
+    }),
+{
+    reveal(slots_band_code);
+    reveal(band_op);
+    let e = Words::Empty;
+    let n = p.l[13];
+    let a = load(fs, bytes, p, 13);
+    let b = store(fs, bytes, a, 6, n, e);
+    let c = load(fs, bytes, b, 6);
+    let z = literal(fs, bytes, c, 0);
+    let d = load(fs, bytes, z, 6);
+    let minus = combine(fs, bytes, d, 1, 0, n, one(n));
+    let shared = combine(fs, bytes, minus, 7, n, 0u64.wrapping_sub(n), e);
+    let q = store(fs, bytes, shared, 7, first_one(n), e);
+    goes_on(fs, bytes, p, 1, a, 1, b);
+    goes_on(fs, bytes, p, 2, b, 1, c);
+    goes_on(fs, bytes, p, 3, c, 1, z);
+    goes_on(fs, bytes, p, 4, z, 1, d);
+    goes_on(fs, bytes, p, 5, d, 1, minus);
+    goes_on(fs, bytes, p, 6, minus, 1, shared);
+    goes_on(fs, bytes, p, 7, shared, 1, q);
+    q
+}
+
+/// The actual band guards either point to the lone Return or expose an
+/// End chain where the state continues into the probe unchanged.
+#[verifier::spinoff_prover]
+proof fn slots_probe_band_decide(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize)
+    -> (out: (Plain, nat))
+    requires slots_band_code(fs, p.id, neg), neg_code(fs, neg), neg < p.id,
+        p.pc == 626, p.l.len() == 19, p.x == Words::Empty,
+        0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let (q, steps) = out;
+        let (low, c, n) = (p.l[4], p.l[7], p.l[6]);
+        let enough = low >= c;
+        let below = n & n.wrapping_add(c) == 0;
+        let pc = if !enough { 642usize } else if below { 638usize } else { 641usize };
+        &&& steps == if enough { 20nat } else { 9nat }
+        &&& goes(fs, bytes, p, steps, q)
+        &&& q == (Plain { pc, paid: p.paid + if enough { 33int } else { 14int }, ..p })
+    }),
+{
+    reveal(slots_band_code);
+    reveal(band_op);
+    let e = Words::Empty;
+    let (low, c, n) = (p.l[4], p.l[7], p.l[6]);
+    let cmp = binary_of(fs, bytes, p, 4, 7, 11);
+    neg_goes(fs, bytes, neg, cmp, e, bit(low < c));
+    let test = gave(cmp, bit(low >= c), e, cmp.paid+7);
+    let a = branch(fs, bytes, test, 642, bit(low >= c), e);
+    goes_on(fs, bytes, p, 3, cmp, 5, test);
+    goes_on(fs, bytes, p, 8, test, 1, a);
+    if low < c {
+        return (a, 9);
+    }
+    let first = load(fs, bytes, a, 6);
+    let sum = binary_of(fs, bytes, first, 6, 7, 0);
+    let overlap = n & n.wrapping_add(c);
+    let b = combine(fs, bytes, sum, 7, n, n.wrapping_add(c), e);
+    neg_goes(fs, bytes, neg, b, e, overlap);
+    let mark = gave(b, bit(overlap == 0), e, b.paid+7);
+    let q = branch(fs, bytes, mark, 641, bit(overlap == 0), e);
+    goes_on(fs, bytes, p, 9, a, 1, first);
+    goes_on(fs, bytes, p, 10, first, 3, sum);
+    goes_on(fs, bytes, p, 13, sum, 1, b);
+    goes_on(fs, bytes, p, 14, b, 5, mark);
+    goes_on(fs, bytes, p, 19, mark, 1, q);
+    (q, 20)
+}
+
+/// A successful band test returns the unchanged selected word.
+#[verifier::spinoff_prover]
+proof fn slots_probe_band_early_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize)
+    -> (q: Plain)
+    requires slots_band_code(fs, p.id, neg), p.pc == 609 || p.pc == 638,
+        p.l.len() == 19, p.x == Words::Empty, p.rest is Above,
+    ensures goes(fs, bytes, p, 2, q), q == leaves(p, p.l[0], p.paid+1),
+{
+    reveal(slots_band_code);
+    reveal(band_op);
+    let cut = load(fs, bytes, p, 0);
+    let q = returned(fs, bytes, cut, p.l[0]);
+    goes_on(fs, bytes, p, 1, cut, 1, q);
+    q
+}
+
+/// Join the high-prefix band arm without assuming whether it returns.
+#[verifier::spinoff_prover]
+proof fn slots_probe_band_late(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize)
+    -> (out: (Plain, nat, bool))
+    requires slots_band_code(fs, p.id, neg), neg_code(fs, neg), neg < p.id,
+        p.pc == 603, p.l.len() == 19, p.x == Words::Empty, p.rest is Above,
+        0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let (q, steps, returned) = out;
+        &&& 8 <= steps <= 43
+        &&& 13 <= q.paid-p.paid <= 72
+        &&& goes(fs, bytes, p, steps, q)
+        &&& if returned {
+            q == leaves(p, p.l[0], q.paid)
+        } else {
+            q == (Plain { pc: 644, l: p.l.update(6, q.l[6]).update(7, q.l[7]), paid: q.paid, ..p })
+        }
+    }),
+{
+    reveal(slots_band_code);
+    reveal(band_op);
+    let first = slots_probe_band_mask(fs, bytes, p, neg, 61184, 612);
+    if first.pc == 609 {
+        let q = slots_probe_band_early_return(fs, bytes, first, neg);
+        goes_on(fs, bytes, p, 6, first, 2, q);
+        return (q, 8, true);
+    }
+    let second = slots_probe_band_mask(fs, bytes, first, neg, 20224, 643);
+    goes_on(fs, bytes, p, 6, first, 6, second);
+    if second.pc == 643 {
+        let q = close(fs, bytes, second);
+        goes_on(fs, bytes, p, 12, second, 1, q);
+        assert(q.l =~= p.l.update(6, q.l[6]).update(7, q.l[7]));
+        return (q, 13, false);
+    }
+    let tested = slots_probe_band_prefix(fs, bytes, second, neg);
+    let (next, count) = slots_probe_band_decide(fs, bytes, tested, neg);
+    goes_on(fs, bytes, p, 12, second, 8, tested);
+    goes_on(fs, bytes, p, 20, tested, count, next);
+    let before = 20 + count;
+    if next.pc == 638 {
+        let q = slots_probe_band_early_return(fs, bytes, next, neg);
+        goes_on(fs, bytes, p, before, next, 2, q);
+        return (q, before+2, true);
+    }
+    let (joined, extra) = if next.pc == 641 {
+        (close(fs, bytes, next), 1nat)
+    } else { (next, 0nat) };
+    if extra != 0 {
+        goes_on(fs, bytes, p, before, next, extra, joined);
+    }
+    let a = close(fs, bytes, joined);
+    let q = close(fs, bytes, a);
+    goes_on(fs, bytes, p, before+extra, joined, 1, a);
+    goes_on(fs, bytes, p, before+extra+1, a, 1, q);
+    (q, before+extra+2, false)
+}
+
+/// Finish the band scan or pass the original stop into the actual probe.
+#[verifier::spinoff_prover]
+proof fn slots_probe_band_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (out: (Plain, nat))
+    requires slots_ones_code(fs, p.id, neg, used), tail_shape(fs, tail_id(fs, p.id), neg),
+        ones_code(fs, accum_id(fs, p.id)), neg_code(fs, neg), neg < p.id,
+        p.pc == 540, p.l.len() == 19, p.x == Words::Empty, p.rest is Above,
+        p.l[4] != 0, p.l[5] != 0, p.l[16] == 0, p.l[17] != 0, p.l[13] < 9223372036854775808u64,
+        p.l[3] > 1 ==> p.l[0] & 20224u64 == 20224u64,
+        0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let (q, steps) = out;
+        &&& steps > 0 && p.run(fs, bytes, steps) == Turn::Go(q)
+        &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+    }),
+{
+    reveal(slots_ones_code);
+    let entry = slots_probe_band_entry(fs, bytes, p, neg);
+    if entry.pc == 644 {
+        let (q, steps) = slots_probe_return(fs, bytes, entry, neg, used);
+        goes_walks(fs, bytes, p, 11, entry);
+        walks_run(fs, bytes, p, 11, entry);
+        p.chain(fs, bytes, 11, entry, steps);
+        return (q, 11+steps);
+    }
+    let body = slots_probe_band_guard(fs, bytes, entry, neg);
+    goes_on(fs, bytes, p, 11, entry, 4, body);
+    if body.pc == 551 {
+        let scan = slots_probe_band_quotient(fs, bytes, body, neg);
+        let (flags, middle) = slots_probe_band_flags(fs, bytes, scan, neg);
+        let (q, after, _) = slots_probe_band_below_return(fs, bytes, flags, neg);
+        goes_on(fs, bytes, p, 15, body, 8, scan);
+        goes_on(fs, bytes, p, 23, scan, middle, flags);
+        goes_on(fs, bytes, p, 23+middle, flags, after, q);
+        let steps = 23+middle+after;
+        goes_walks(fs, bytes, p, steps, q);
+        walks_run(fs, bytes, p, steps, q);
+        return (q, steps);
+    }
+    let (ready, before, returned) = slots_probe_band_late(fs, bytes, body, neg);
+    goes_on(fs, bytes, p, 15, body, before, ready);
+    goes_walks(fs, bytes, p, 15+before, ready);
+    walks_run(fs, bytes, p, 15+before, ready);
+    if returned {
+        return (ready, 15+before);
+    }
+    let (q, steps) = slots_probe_return(fs, bytes, ready, neg, used);
+    p.chain(fs, bytes, 15+before, ready, steps);
+    (q, 15+before+steps)
+}
+
+/// At PC501 the same snapshot either returns through clock_tail or
+/// reaches the band and probe with the initialized positive stop.
+#[verifier::spinoff_prover]
+proof fn slots_probe_from_501(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (out: (Plain, nat))
+    requires slots_ones_code(fs, p.id, neg, used), tail_shape(fs, tail_id(fs, p.id), neg),
+        ones_code(fs, accum_id(fs, p.id)), neg_code(fs, neg), neg < p.id,
+        p.pc == 501, p.l.len() == 19, p.x == Words::Empty, p.rest is Above,
+        p.l[4] != 0, p.l[5] != 0, p.l[16] == 0, p.l[13] < 9223372036854775808u64,
+        p.l[3] > 1 ==> p.l[0] & 20224u64 == 20224u64,
+        0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let (q, steps) = out;
+        &&& steps > 0 && p.run(fs, bytes, steps) == Turn::Go(q)
+        &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+    }),
+{
+    reveal(slots_ones_code);
+    let (ready, before) = slots_probe_prepare_stop(fs, bytes, p, neg);
+    goes_walks(fs, bytes, p, before, ready);
+    walks_run(fs, bytes, p, before, ready);
+    if ready.pc == 529 {
+        let (_, q) = slots_probe_top_return(fs, bytes, ready, neg);
+        let steps = 5+tail_steps(ready.l[1], ready.l[14], ready.l[13]);
+        p.chain(fs, bytes, before, ready, steps);
+        (q, before+steps)
+    } else {
+        let (q, steps) = slots_probe_band_return(fs, bytes, ready, neg, used);
+        p.chain(fs, bytes, before, ready, steps);
+        (q, before+steps)
+    }
+}
+
+/// The first ordinary scan tests the same nonempty low-run prefix and
+/// selects its real body or the next guard.
+#[verifier::spinoff_prover]
+proof fn slots_probe_run_guard(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (q: Plain)
+    requires slots_ones_code(fs, p.id, neg, used), neg_code(fs, neg), neg < p.id,
+        p.pc == 331, p.l.len() == 19, p.x == Words::Empty,
+        0 <= p.depth, p.depth+p.id < 128,
+    ensures ({
+        let prefix = p.l[13];
+        let keep = prefix < p.l[5] && prefix & prefix.wrapping_add(1) == 0 && prefix != 0;
+        &&& goes(fs, bytes, p, 24, q)
+        &&& q == (Plain { pc: if keep { 347usize } else { 392usize }, paid: p.paid+46, ..p })
+    }),
+{
+    reveal(slots_ones_code);
+    reveal(ones_op);
+    let e = Words::Empty;
+    let prefix = p.l[13];
+    let within = prefix < p.l[5];
+    let overlap = prefix & prefix.wrapping_add(1);
+    let contiguous = overlap == 0;
+    let present = prefix != 0;
+    let first = bit(within && contiguous);
+    let keep = bit(within && contiguous && present);
+    assert(bit(within) & bit(contiguous) == first) by (bit_vector)
+        requires first == bit(within && contiguous);
+    assert(first & bit(present) == keep) by (bit_vector)
+        requires first == bit(within && contiguous), keep == bit(within && contiguous && present);
+    let bound = binary_of(fs, bytes, p, 13, 5, 11);
+    let a = super::leaf_scalars::beside(fs, bytes, bound, 13, 0);
+    neg_goes(fs, bytes, neg, a, one(bit(within)), overlap);
+    let b = gave(a, bit(contiguous), one(bit(within)), a.paid+7);
+    let both = combine(fs, bytes, b, 7, bit(within), bit(contiguous), e);
+    let zero = binary_by(fs, bytes, both, 13, 0, 10);
+    neg_goes(fs, bytes, neg, zero, one(first), bit(!present));
+    let nonempty = gave(zero, bit(present), one(first), zero.paid+7);
+    let test = combine(fs, bytes, nonempty, 7, first, bit(present), e);
+    let q = branch(fs, bytes, test, 392, keep, e);
+    goes_on(fs, bytes, p, 3, bound, 5, a);
+    goes_on(fs, bytes, p, 8, a, 5, b);
+    goes_on(fs, bytes, p, 13, b, 1, both);
+    goes_on(fs, bytes, p, 14, both, 3, zero);
+    goes_on(fs, bytes, p, 17, zero, 5, nonempty);
+    goes_on(fs, bytes, p, 22, nonempty, 1, test);
+    goes_on(fs, bytes, p, 23, test, 1, q);
+    q
+}
+
+/// The next scan consumes the original easy-bit mask and bounds the prefix.
+#[verifier::spinoff_prover]
+proof fn slots_probe_shift_guard(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (q: Plain)
+    requires slots_ones_code(fs, p.id, neg, used), p.pc == 392, p.l.len() == 19, p.x == Words::Empty,
+    ensures ({
+        let keep = p.l[13] < p.l[5] && p.l[0] & 20224u64 == 20224u64;
+        &&& goes(fs, bytes, p, 10, q)
+        &&& q == (Plain { pc: if keep { 402usize } else { 501usize }, paid: p.paid+22, ..p })
+    }),
+{
+    reveal(slots_ones_code);
+    reveal(shifted_op);
+    let e = Words::Empty;
+    let within = p.l[13] < p.l[5];
+    let selected = p.l[0] & 20224u64;
+    let complete = selected == 20224u64;
+    let keep = bit(within && complete);
+    assert(bit(within) & bit(complete) == keep) by (bit_vector)
+        requires keep == bit(within && complete);
+    let a = binary_of(fs, bytes, p, 13, 5, 11);
+    let mask = binary_by(fs, bytes, a, 0, 20224, 7);
+    let literal = literal(fs, bytes, mask, 20224);
+    let equal = combine(fs, bytes, literal, 10, selected, 20224, one(bit(within)));
+    let test = combine(fs, bytes, equal, 7, bit(within), bit(complete), e);
+    let q = branch(fs, bytes, test, 501, keep, e);
+    goes_on(fs, bytes, p, 3, a, 3, mask);
+    goes_on(fs, bytes, p, 6, mask, 1, literal);
+    goes_on(fs, bytes, p, 7, literal, 1, equal);
+    goes_on(fs, bytes, p, 8, equal, 1, test);
+    goes_on(fs, bytes, p, 9, test, 1, q);
+    q
+}
+
+/// Record the actual shifting threshold and test whether the prefix is
+/// a single run relative to that threshold.
+#[verifier::spinoff_prover]
+proof fn slots_probe_shift_first(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (q: Plain)
+    requires slots_ones_code(fs, p.id, neg, used), neg_code(fs, neg), neg < p.id,
+        p.pc == 402, p.l.len() == 19, p.x == Words::Empty,
+        0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let prefix = p.l[13];
+        let c = first_one(prefix);
+        let bitrun = prefix & prefix.wrapping_add(c) == 0;
+        &&& goes(fs, bytes, p, 17, q)
+        &&& q == (Plain { pc: if bitrun { 415usize } else { 500usize },
+            l: p.l.update(7, c), paid: p.paid+31, ..p })
+    }),
+{
+    reveal(slots_ones_code);
+    reveal(shifted_op);
+    let e = Words::Empty;
+    let prefix = p.l[13];
+    let low = first_one(prefix);
+    let a = load(fs, bytes, p, 13);
+    let z = literal(fs, bytes, a, 0);
+    let b = load(fs, bytes, z, 13);
+    let minus = combine(fs, bytes, b, 1, 0, prefix, one(prefix));
+    let low_word = combine(fs, bytes, minus, 7, prefix, 0u64.wrapping_sub(prefix), e);
+    let stored = store(fs, bytes, low_word, 7, low, e);
+    let c = load(fs, bytes, stored, 13);
+    let sum = binary_of(fs, bytes, c, 13, 7, 0);
+    let m = prefix & prefix.wrapping_add(low);
+    let test = combine(fs, bytes, sum, 7, prefix, prefix.wrapping_add(low), e);
+    neg_goes(fs, bytes, neg, test, e, m);
+    let ok = gave(test, bit(m == 0), e, test.paid+7);
+    let q = branch(fs, bytes, ok, 500, bit(m == 0), e);
+    goes_on(fs, bytes, p, 1, a, 1, z);
+    goes_on(fs, bytes, p, 2, z, 1, b);
+    goes_on(fs, bytes, p, 3, b, 1, minus);
+    goes_on(fs, bytes, p, 4, minus, 1, low_word);
+    goes_on(fs, bytes, p, 5, low_word, 1, stored);
+    goes_on(fs, bytes, p, 6, stored, 1, c);
+    goes_on(fs, bytes, p, 7, c, 3, sum);
+    goes_on(fs, bytes, p, 10, sum, 1, test);
+    goes_on(fs, bytes, p, 11, test, 5, ok);
+    goes_on(fs, bytes, p, 16, ok, 1, q);
+    q
+}
+
+/// A shifted prefix can use the gap branch only if the low bit is large enough.
+#[verifier::spinoff_prover]
+proof fn slots_probe_shift_gap_gate(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (q: Plain)
+    requires slots_ones_code(fs, p.id, neg, used), neg_code(fs, neg), neg < p.id,
+        p.pc == 415, p.l.len() == 19, p.x == Words::Empty,
+        0 <= p.depth, p.depth + p.id < 128,
+    ensures goes(fs, bytes, p, 9, q),
+        q == (Plain { pc: if p.l[4] >= p.l[7] {420usize} else {446usize},
+            paid: p.paid+14, ..p }),
+{
+    reveal(slots_ones_code);
+    reveal(shifted_op);
+    let e = Words::Empty;
+    let below = p.l[4] < p.l[7];
+    let a = binary_of(fs, bytes, p, 4, 7, 11);
+    neg_goes(fs, bytes, neg, a, e, bit(below));
+    let yes = gave(a, bit(!below), e, a.paid+7);
+    let q = branch(fs, bytes, yes, 446, bit(!below), e);
+    goes_on(fs, bytes, p, 3, a, 5, yes);
+    goes_on(fs, bytes, p, 8, yes, 1, q);
+    q
+}
+
+/// The shifted short branch computes the gap and tests it before
+/// returning at PC444.
+#[verifier::spinoff_prover]
+proof fn slots_probe_shift_gap_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (out: (Plain, nat))
+    requires slots_ones_code(fs, p.id, neg, used), neg_code(fs, neg), neg < p.id,
+        p.pc == 420, p.l.len() == 19, p.x == Words::Empty, p.rest is Above,
+        0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let (q, steps) = out;
+        let gap = first_one(p.l[2].wrapping_add(p.l[4]));
+        let mark_bit = gap != 0 && p.l[13] >= gap;
+        let s = if mark_bit { p.l[0] | 4096u64 } else { p.l[0] };
+        let count = if gap == 0 { 14nat } else { (24 + when(mark_bit,5)) as nat };
+        let ticks = if gap == 0 { 22int } else { 36 + when(mark_bit,7) };
+        &&& steps == count && goes(fs, bytes, p, steps, q)
+        &&& q == leaves(p, s, p.paid+ticks)
+    }),
+{
+    reveal(slots_ones_code);
+    reveal(shifted_op);
+    let e = Words::Empty;
+    let word = p.l[2].wrapping_add(p.l[4]);
+    let gap = first_one(word);
+    let sum = kept(fs, bytes, p, 2, 4, 0, 15);
+    let x = load(fs, bytes, sum, 15);
+    let z = literal(fs, bytes, x, 0);
+    let y = load(fs, bytes, z, 15);
+    let minus = combine(fs, bytes, y, 1, 0, word, one(word));
+    let low = combine(fs, bytes, minus, 7, word, 0u64.wrapping_sub(word), e);
+    let slot = store(fs, bytes, low, 15, gap, e);
+    let a = load(fs, bytes, slot, 15);
+    let first = branch(fs, bytes, a, 443, gap, e);
+    goes_on(fs, bytes, p, 4, sum, 1, x);
+    goes_on(fs, bytes, p, 5, x, 1, z);
+    goes_on(fs, bytes, p, 6, z, 1, y);
+    goes_on(fs, bytes, p, 7, y, 1, minus);
+    goes_on(fs, bytes, p, 8, minus, 1, low);
+    goes_on(fs, bytes, p, 9, low, 1, slot);
+    goes_on(fs, bytes, p, 10, slot, 1, a);
+    goes_on(fs, bytes, p, 11, a, 1, first);
+    let (ready, before) = if gap == 0 {
+        (first, 12nat)
+    } else {
+        let enough = p.l[13] >= gap;
+        let less = binary_of(fs, bytes, first, 13, 15, 11);
+        neg_goes(fs, bytes, neg, less, e, bit(!enough));
+        let test = gave(less, bit(enough), e, less.paid+7);
+        let marked = mark(fs, bytes, test, 0, 4096, bit(enough), e);
+        let extra = when(enough, 5);
+        let ready = close(fs, bytes, marked);
+        goes_on(fs, bytes, p, 12, first, 3, less);
+        goes_on(fs, bytes, p, 15, less, 5, test);
+        goes_on(fs, bytes, p, 20, test, (1+extra) as nat, marked);
+        goes_on(fs, bytes, p, (21+extra) as nat, marked, 1, ready);
+        (ready, (22+extra) as nat)
+    };
+    let cut = load(fs, bytes, ready, 0);
+    let q = returned(fs, bytes, cut, ready.l[0]);
+    goes_on(fs, bytes, p, before, ready, 1, cut);
+    goes_on(fs, bytes, p, before+1, cut, 1, q);
+    (q, before+2)
+}
+
+/// Each direct scan passes its own actual five arguments to div_used and
+/// stores the result in the active frame.
+#[verifier::spinoff_prover]
+proof fn slots_probe_run_used(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (q: Plain)
+    requires slots_ones_code(fs, p.id, neg, used), used_code(fs, used), used < p.id,
+        p.pc == 310 || p.pc == 347 || p.pc == 356, p.l.len() == 19, p.x == Words::Empty,
+        0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let a = if p.pc == 347 { p.l[13] } else { 1 };
+        let b = p.l[2];
+        let r = a.wrapping_sub(b);
+        let value = used_bits(p.l[0], a, b, r, 8);
+        &&& p.run(fs, bytes, 8+used_steps(a, b, r)) == Turn::Go(q)
+        &&& q == moved(p, 9, Words::Empty, p.l.update(0, value), 11+proof_used_ticks(a, b, r))
+    }),
+{
+    reveal(slots_ones_code);
+    reveal(ones_op);
+    reveal(slots_early_code);
+    reveal(early_op);
+    let e = Words::Empty;
+    let sel = p.l[0];
+    let a = if p.pc == 347 { p.l[13] } else { 1 };
+    let b = p.l[2];
+    let r = a.wrapping_sub(b);
+    let stack = Words::Put(8, Box::new(slots_args(sel, a, b, r, e)));
+    let call = moved(p, 7, stack, p.l, 10);
+    assert(goes(fs, bytes, p, 7, call)) by { reveal_with_fuel(goes, 8); }
+    goes_walks(fs, bytes, p, 7, call);
+    walks_run(fs, bytes, p, 7, call);
+    used_call(fs, bytes, used, call, e, sel, a, b, r, 8);
+    let n = used_steps(a, b, r);
+    let value = used_bits(sel, a, b, r, 8);
+    let result = gave(call, value, e, call.paid+proof_used_ticks(a, b, r));
+    p.chain(fs, bytes, 7, call, n);
+    let q = store(fs, bytes, result, 0, value, e);
+    goes_walks(fs, bytes, result, 1, q);
+    walks_run(fs, bytes, result, 1, q);
+    p.chain(fs, bytes, 7+n, result, 1);
+    q
+}
+
+/// The direct scan completes the two remaining bit tests and returns at PC390.
+#[verifier::spinoff_prover]
+proof fn slots_probe_run_flags(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (out: (Plain, nat, Plain))
+    requires slots_ones_code(fs, p.id, neg, used), p.pc == 365,
+        p.l.len() == 19, p.x == Words::Empty, p.rest is Above,
+    ensures ({
+        let (q, steps, cut) = out;
+        let mask = p.l[13] << 1;
+        let b = p.l[2];
+        let first = mask & b != 0;
+        let second = (mask | b) ^ b != 0;
+        let a = if first { p.l[0] | 1024u64 } else { p.l[0] };
+        let value = if second { a | 256u64 } else { a };
+        let hits = when(first, 1) + when(second, 1);
+        &&& steps == (16+5*hits) as nat
+        &&& goes(fs, bytes, p, (steps-1) as nat, cut) && goes(fs, bytes, p, steps, q)
+        &&& cut.id == p.id && cut.pc == 390 && at(fs, cut, 0) == Kind::Return
+        &&& cut.turn(fs, bytes) == Turn::Go(q)
+        &&& q == leaves(p, value, p.paid + 27 + 7*hits)
+    }),
+{
+    reveal(slots_ones_code);
+    reveal(ones_op);
+    let e = Words::Empty;
+    let b = p.l[2];
+    let m = p.l[13] << 1;
+    let saved = kept_by(fs, bytes, p, 13, 1, 5, 11);
+    let common = binary_of(fs, bytes, saved, 11, 2, 7);
+    let first = mark(fs, bytes, common, 0, 1024, m & b, e);
+    let remaining = missing(fs, bytes, first, 11, 2);
+    let second = mark(fs, bytes, remaining, 0, 256, (m | b) ^ b, e);
+    let cut = load(fs, bytes, second, 0);
+    let q = returned(fs, bytes, cut, second.l[0]);
+    let x = when(m & b != 0, 5);
+    let y = when((m | b) ^ b != 0, 5);
+    goes_on(fs, bytes, p, 4, saved, 3, common);
+    goes_on(fs, bytes, p, 7, common, (1+x) as nat, first);
+    goes_on(fs, bytes, p, (8+x) as nat, first, 5, remaining);
+    goes_on(fs, bytes, p, (13+x) as nat, remaining, (1+y) as nat, second);
+    goes_on(fs, bytes, p, (14+x+y) as nat, second, 1, cut);
+    goes_on(fs, bytes, p, (15+x+y) as nat, cut, 1, q);
+    assert(cut.turn(fs, bytes) == Turn::Go(q)) by { reveal_with_fuel(goes, 2); }
+    (q, (16+x+y) as nat, cut)
+}
+
+/// The true PC346 branch returns through the two audited div_used calls.
+#[verifier::spinoff_prover]
+proof fn slots_probe_run_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (out: (Plain, nat))
+    requires slots_ones_code(fs, p.id, neg, used), used_code(fs, used), used < p.id,
+        p.pc == 347, p.l.len() == 19, p.x == Words::Empty, p.rest is Above,
+        0 <= p.depth, p.depth+p.id < 128,
+    ensures ({
+        let (q, steps) = out;
+        &&& steps > 0 && p.run(fs, bytes, steps) == Turn::Go(q)
+        &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+    }),
+{
+    let first = slots_probe_run_used(fs, bytes, p, neg, used);
+    let second = slots_probe_run_used(fs, bytes, first, neg, used);
+    let (q, finish, _) = slots_probe_run_flags(fs, bytes, second, neg, used);
+    let a = p.l[13];
+    let b = p.l[2];
+    let n = 8+used_steps(a, b, a.wrapping_sub(b));
+    let m = 8+used_steps(1, b, 1u64.wrapping_sub(b));
+    goes_walks(fs, bytes, second, finish, q);
+    walks_run(fs, bytes, second, finish, q);
+    p.chain(fs, bytes, n, first, m);
+    p.chain(fs, bytes, n+m, second, finish);
+    (q, n+m+finish)
+}
+
+/// The wide shifted branch reads the marked column before its calculation.
+#[verifier::spinoff_prover]
+proof fn slots_probe_shift_wide_gate(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (q: Plain)
+    requires slots_ones_code(fs, p.id, neg, used), p.pc == 446, p.l.len() == 19, p.x == Words::Empty,
+    ensures goes(fs, bytes, p, 4, q),
+        q == (Plain { pc: if p.l[0] & 4096 == 0 {499usize} else {450usize},
+            paid: p.paid+7, ..p }),
+{
+    reveal(slots_ones_code);
+    reveal(shifted_op);
+    let m = p.l[0] & 4096;
+    let test = binary_by(fs, bytes, p, 0, 4096, 7);
+    let q = branch(fs, bytes, test, 499, m, Words::Empty);
+    goes_on(fs, bytes, p, 3, test, 1, q);
+    q
+}
+
+/// The shifted wide arm binds the real subtraction and XOR mask.
+#[verifier::spinoff_prover]
+proof fn slots_probe_shift_wide_mask(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (q: Plain)
+    requires slots_ones_code(fs, p.id, neg, used), p.pc == 450, p.l.len() == 19, p.x == Words::Empty,
+    ensures ({
+        let (prefix, b) = (p.l[13], p.l[2]);
+        let n = prefix.wrapping_sub(b);
+        let mask = ((prefix ^ b) ^ n) & prefix;
+        &&& goes(fs, bytes, p, 12, q)
+        &&& q == moved(p, 12, Words::Empty, p.l.update(6, n).update(11, mask), 24)
+    }),
+{
+    reveal(slots_ones_code);
+    reveal(shifted_op);
+    let e = Words::Empty;
+    let (prefix, b) = (p.l[13], p.l[2]);
+    let n = prefix.wrapping_sub(b);
+    let diff = kept(fs, bytes, p, 13, 2, 1, 6);
+    let first = binary_of(fs, bytes, diff, 13, 2, 9);
+    let get_n = load(fs, bytes, first, 6);
+    let second = combine(fs, bytes, get_n, 9, prefix ^ b, n, e);
+    let get_prefix = load(fs, bytes, second, 13);
+    let bits = (prefix ^ b) ^ n;
+    let mask = combine(fs, bytes, get_prefix, 7, bits, prefix, e);
+    let q = store(fs, bytes, mask, 11, bits & prefix, e);
+    goes_on(fs, bytes, p, 4, diff, 3, first);
+    goes_on(fs, bytes, p, 7, first, 1, get_n);
+    goes_on(fs, bytes, p, 8, get_n, 1, second);
+    goes_on(fs, bytes, p, 9, second, 1, get_prefix);
+    goes_on(fs, bytes, p, 10, get_prefix, 1, mask);
+    goes_on(fs, bytes, p, 11, mask, 1, q);
+    q
+}
+
+/// The two shift-and-decrement words contribute the interval to the mask.
+#[verifier::spinoff_prover]
+proof fn slots_probe_shift_wide_extend(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (q: Plain)
+    requires slots_ones_code(fs, p.id, neg, used), p.pc == 462, p.l.len() == 19, p.x == Words::Empty,
+    ensures ({
+        let first = (p.l[7] << 1).wrapping_sub(1);
+        let second = (p.l[4] << 1).wrapping_sub(1);
+        let mask = (first ^ second) | p.l[11];
+        &&& goes(fs, bytes, p, 14, q)
+        &&& q == moved(p, 14, Words::Empty, p.l.update(11, mask), 32)
+    }),
+{
+    reveal(slots_ones_code);
+    reveal(shifted_op);
+    let e = Words::Empty;
+    let first = (p.l[7] << 1).wrapping_sub(1);
+    let second = (p.l[4] << 1).wrapping_sub(1);
+    let a = binary_by(fs, bytes, p, 7, 1, 5);
+    let b = literal(fs, bytes, a, 1);
+    let lo = combine(fs, bytes, b, 1, p.l[7] << 1, 1, e);
+    let c = binary_by(fs, bytes, lo, 4, 1, 5);
+    let d = literal(fs, bytes, c, 1);
+    let hi = combine(fs, bytes, d, 1, p.l[4] << 1, 1, one(first));
+    let added = combine(fs, bytes, hi, 9, first, second, e);
+    let prior = load(fs, bytes, added, 11);
+    let mask = combine(fs, bytes, prior, 8, first ^ second, p.l[11], e);
+    let q = store(fs, bytes, mask, 11, (first ^ second) | p.l[11], e);
+    goes_on(fs, bytes, p, 3, a, 1, b);
+    goes_on(fs, bytes, p, 4, b, 1, lo);
+    goes_on(fs, bytes, p, 5, lo, 3, c);
+    goes_on(fs, bytes, p, 8, c, 1, d);
+    goes_on(fs, bytes, p, 9, d, 1, hi);
+    goes_on(fs, bytes, p, 10, hi, 1, added);
+    goes_on(fs, bytes, p, 11, added, 1, prior);
+    goes_on(fs, bytes, p, 12, prior, 1, mask);
+    goes_on(fs, bytes, p, 13, mask, 1, q);
+    q
+}
+
+/// The wide arm records its two flags then returns through PC497.
+#[verifier::spinoff_prover]
+proof fn slots_probe_shift_wide_flags(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (out: (Plain, nat))
+    requires slots_ones_code(fs, p.id, neg, used), p.pc == 476,
+        p.l.len() == 19, p.x == Words::Empty, p.rest is Above,
+    ensures ({
+        let (q, steps) = out;
+        let (sel, mask, b) = (p.l[0], p.l[11], p.l[2]);
+        let first = mask & b != 0;
+        let second = (mask | b) ^ b != 0;
+        let a = if first { sel | 32768u64 } else { sel };
+        let value = if second { a | 8192u64 } else { a };
+        let hits = when(first, 1) + when(second, 1);
+        &&& steps == (12+5*hits) as nat
+        &&& goes(fs, bytes, p, steps, q)
+        &&& q == leaves(p, value, p.paid+20+7*hits)
+    }),
+{
+    reveal(slots_ones_code);
+    reveal(shifted_op);
+    let e = Words::Empty;
+    let (mask, b) = (p.l[11], p.l[2]);
+    let test = binary_of(fs, bytes, p, 11, 2, 7);
+    let a = mark(fs, bytes, test, 0, 32768, mask & b, e);
+    let apart = missing(fs, bytes, a, 11, 2);
+    let b1 = mark(fs, bytes, apart, 0, 8192, (mask | b) ^ b, e);
+    let cut = load(fs, bytes, b1, 0);
+    let q = returned(fs, bytes, cut, b1.l[0]);
+    let x = when(mask & b != 0, 5);
+    let y = when((mask | b) ^ b != 0, 5);
+    goes_on(fs, bytes, p, 3, test, (1+x) as nat, a);
+    goes_on(fs, bytes, p, (4+x) as nat, a, 5, apart);
+    goes_on(fs, bytes, p, (9+x) as nat, apart, (1+y) as nat, b1);
+    goes_on(fs, bytes, p, (10+x+y) as nat, b1, 1, cut);
+    goes_on(fs, bytes, p, (11+x+y) as nat, cut, 1, q);
+    (q, (12+x+y) as nat)
+}
+
+/// Compose both shifted returns and the branch that reaches PC501.
+#[verifier::spinoff_prover]
+proof fn slots_probe_shift_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (out: (Plain, nat, bool))
+    requires slots_ones_code(fs, p.id, neg, used), neg_code(fs, neg), neg < p.id,
+        p.pc == 392, p.l.len() == 19, p.x == Words::Empty, p.rest is Above,
+        0 <= p.depth, p.depth+p.id < 128,
+    ensures ({
+        let (q, steps, returned) = out;
+        &&& steps > 0 && goes(fs, bytes, p, steps, q)
+        &&& if returned {
+            q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+        } else {
+            q == (Plain { pc: 501, l: p.l.update(7, q.l[7]), paid: q.paid, ..p })
+        }
+    }),
+{
+    reveal(slots_ones_code);
+    reveal(shifted_op);
+    let entry = slots_probe_shift_guard(fs, bytes, p, neg, used);
+    if entry.pc == 501 {
+        assert(entry.l =~= p.l.update(7, entry.l[7]));
+        return (entry, 10, false);
+    }
+    let first = slots_probe_shift_first(fs, bytes, entry, neg, used);
+    goes_on(fs, bytes, p, 10, entry, 17, first);
+    if first.pc == 500 {
+        let q = close(fs, bytes, first);
+        goes_on(fs, bytes, p, 27, first, 1, q);
+        return (q, 28, false);
+    }
+    let gate = slots_probe_shift_gap_gate(fs, bytes, first, neg, used);
+    goes_on(fs, bytes, p, 27, first, 9, gate);
+    if gate.pc == 420 {
+        let (q, steps) = slots_probe_shift_gap_return(fs, bytes, gate, neg, used);
+        goes_on(fs, bytes, p, 36, gate, steps, q);
+        return (q, 36+steps, true);
+    }
+    let w = slots_probe_shift_wide_gate(fs, bytes, gate, neg, used);
+    goes_on(fs, bytes, p, 36, gate, 4, w);
+    if w.pc == 499 {
+        let a = close(fs, bytes, w);
+        let q = close(fs, bytes, a);
+        goes_on(fs, bytes, p, 40, w, 1, a);
+        goes_on(fs, bytes, p, 41, a, 1, q);
+        return (q, 42, false);
+    }
+    let a = slots_probe_shift_wide_mask(fs, bytes, w, neg, used);
+    let b = slots_probe_shift_wide_extend(fs, bytes, a, neg, used);
+    let (q, steps) = slots_probe_shift_wide_flags(fs, bytes, b, neg, used);
+    goes_on(fs, bytes, p, 40, w, 12, a);
+    goes_on(fs, bytes, p, 52, a, 14, b);
+    goes_on(fs, bytes, p, 66, b, steps, q);
+    (q, 66+steps, true)
+}
+
+/// From PC331 the ordinary clock body either returns via the direct or
+/// shifted scan, or continues through the top, band and probe.
+#[verifier::spinoff_prover]
+proof fn slots_probe_from_331(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (out: (Plain, nat))
+    requires slots_ones_code(fs, p.id, neg, used), tail_shape(fs, tail_id(fs, p.id), neg),
+        ones_code(fs, accum_id(fs, p.id)), neg_code(fs, neg), neg < p.id, used_code(fs, used), used < p.id,
+        p.pc == 331, p.l.len() == 19, p.x == Words::Empty, p.rest is Above,
+        p.l[4] != 0, p.l[5] != 0, p.l[16] == 0, p.l[13] < 9223372036854775808u64,
+        p.l[3] > 1 ==> p.l[0] & 20224u64 == 20224u64,
+        0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let (q, steps) = out;
+        &&& steps > 0 && p.run(fs, bytes, steps) == Turn::Go(q)
+        &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+    }),
+{
+    let first = slots_probe_run_guard(fs, bytes, p, neg, used);
+    goes_walks(fs, bytes, p, 24, first);
+    walks_run(fs, bytes, p, 24, first);
+    if first.pc == 347 {
+        let (q, steps) = slots_probe_run_return(fs, bytes, first, neg, used);
+        p.chain(fs, bytes, 24, first, steps);
+        return (q, 24+steps);
+    }
+    let (ready, before, returned) = slots_probe_shift_return(fs, bytes, first, neg, used);
+    goes_on(fs, bytes, p, 24, first, before, ready);
+    goes_walks(fs, bytes, p, 24+before, ready);
+    walks_run(fs, bytes, p, 24+before, ready);
+    if returned {
+        return (ready, 24+before);
+    }
+    let (q, steps) = slots_probe_from_501(fs, bytes, ready, neg, used);
+    p.chain(fs, bytes, 24+before, ready, steps);
+    (q, 24+before+steps)
+}
+
+/// The mask at PC322 either returns immediately or admits the remaining scans.
+#[verifier::spinoff_prover]
+proof fn slots_probe_late_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (out: (Plain, nat))
+    requires slots_late_code(fs, p.id, neg), slots_ones_code(fs, p.id, neg, used),
+        tail_shape(fs, tail_id(fs, p.id), neg), ones_code(fs, accum_id(fs, p.id)),
+        neg_code(fs, neg), neg < p.id, used_code(fs, used), used < p.id,
+        p.pc == 197, p.l.len() == 19, p.x == Words::Empty, p.rest is Above,
+        p.l[3] > 1, p.l[4] != 0, p.l[5] != 0, p.l[16] == 0, p.l[13] < 9223372036854775808u64,
+        0 <= p.depth, p.depth+p.id < 128,
+    ensures ({
+        let (q, steps) = out;
+        &&& steps > 0 && p.run(fs, bytes, steps) == Turn::Go(q)
+        &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+    }),
+{
+    let entry = slots_late_gate(fs, bytes, neg, p);
+    let start = slots_mask_gate(fs, bytes, neg, entry);
+    let before = (18 + when(p.l[4] != 1, 5)) as nat;
+    if start.pc == 329 {
+        let q = returned(fs, bytes, start, entry.l[0]);
+        goes_on(fs, bytes, p, before, entry, 7, start);
+        goes_on(fs, bytes, p, before+7, start, 1, q);
+        goes_walks(fs, bytes, p, before+8, q);
+        walks_run(fs, bytes, p, before+8, q);
+        return (q, before+8);
+    }
+    let (q, steps) = slots_probe_from_331(fs, bytes, start, neg, used);
+    goes_on(fs, bytes, p, before, entry, 6, start);
+    goes_walks(fs, bytes, p, before+6, start);
+    walks_run(fs, bytes, p, before+6, start);
+    p.chain(fs, bytes, before+6, start, steps);
+    (q, before+6+steps)
+}
+
+/// The first early-position marks depend on the low bit, numerator and prefix.
+#[verifier::spinoff_prover]
+proof fn slots_probe_early_seed(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (out: (Plain, nat))
+    requires slots_early_code(fs, p.id, neg, used), neg_code(fs, neg), neg < p.id,
+        p.pc == 216, p.l.len() == 19, p.x == Words::Empty,
+        0 <= p.depth, p.depth+p.id < 128,
+    ensures ({
+        let (q, steps) = out;
+        let b = p.l[4] != 1;
+        let a = p.l[1] != 0;
+        let c = p.l[13] != 9223372036854775807u64;
+        let x = if a { p.l[0] | 4096u64 } else { p.l[0] };
+        let y = if c { x | 256u64 } else { x };
+        let extra = when(a, 1) + when(c, 1);
+        &&& steps == if b { (21+5*extra) as nat } else { 9nat }
+        &&& goes(fs, bytes, p, steps, q)
+        &&& q == moved(p, 23, Words::Empty, if b { p.l.update(0, y) } else { p.l },
+            if b { 30+7*extra } else { 14int })
+    }),
+{
+    reveal(slots_early_code);
+    reveal(early_op);
+    let e = Words::Empty;
+    let odd = p.l[4] == 1;
+    let a = binary_by(fs, bytes, p, 4, 1, 10);
+    neg_goes(fs, bytes, neg, a, e, bit(odd));
+    let test = gave(a, bit(!odd), e, a.paid+7);
+    let start = branch(fs, bytes, test, 239, bit(!odd), e);
+    goes_on(fs, bytes, p, 3, a, 5, test);
+    goes_on(fs, bytes, p, 8, test, 1, start);
+    if odd {
+        return (start, 9);
+    }
+    let get = load(fs, bytes, start, 1);
+    let first = mark(fs, bytes, get, 0, 4096, p.l[1], e);
+    let top = 9223372036854775807u64;
+    let prefix_at_top = p.l[13] == top;
+    let check = binary_by(fs, bytes, first, 13, top, 10);
+    neg_goes(fs, bytes, neg, check, e, bit(prefix_at_top));
+    let pick = gave(check, bit(!prefix_at_top), e, check.paid+7);
+    let second = mark(fs, bytes, pick, 0, 256, bit(!prefix_at_top), e);
+    let q = close(fs, bytes, second);
+    let x = when(p.l[1] != 0, 5);
+    let y = when(!prefix_at_top, 5);
+    goes_on(fs, bytes, p, 9, start, 1, get);
+    goes_on(fs, bytes, p, 10, get, (1+x) as nat, first);
+    goes_on(fs, bytes, p, (11+x) as nat, first, 3, check);
+    goes_on(fs, bytes, p, (14+x) as nat, check, 5, pick);
+    goes_on(fs, bytes, p, (19+x) as nat, pick, (1+y) as nat, second);
+    goes_on(fs, bytes, p, (20+x+y) as nat, second, 1, q);
+    assert(q.l =~= p.l.update(0, q.l[0]));
+    (q, (21+x+y) as nat)
+}
+
+/// Preserve the early comparison's selected bit and reach the mode branch.
+#[verifier::spinoff_prover]
+proof fn slots_probe_early_prefix(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (out: (Plain, nat))
+    requires slots_early_code(fs, p.id, neg, used), neg_code(fs, neg), neg < p.id,
+        p.pc == 239, p.l.len() == 19, p.x == Words::Empty,
+        0 <= p.depth, p.depth+p.id < 128,
+    ensures ({
+        let (q, steps) = out;
+        let mark_prefix = p.l[13] >= p.l[4];
+        let word = if mark_prefix { p.l[0] | 16384u64 } else { p.l[0] };
+        &&& steps == (9+when(mark_prefix,5)) as nat && goes(fs, bytes, p, steps, q)
+        &&& q == moved(p, 10, Words::Empty, p.l.update(0, word), 14+when(mark_prefix,7))
+    }),
+{
+    reveal(slots_early_code);
+    reveal(early_op);
+    let e = Words::Empty;
+    let mark_prefix = p.l[13] >= p.l[4];
+    let a = binary_of(fs, bytes, p, 13, 4, 11);
+    neg_goes(fs, bytes, neg, a, e, bit(!mark_prefix));
+    let test = gave(a, bit(mark_prefix), e, a.paid+7);
+    let q = mark(fs, bytes, test, 0, 16384, bit(mark_prefix), e);
+    let n = when(mark_prefix, 5);
+    goes_on(fs, bytes, p, 3, a, 5, test);
+    goes_on(fs, bytes, p, 8, test, (1+n) as nat, q);
+    (q, (9+n) as nat)
+}
+
+/// Choose the ordinary early flag path or one last div_used call.
+#[verifier::spinoff_prover]
+proof fn slots_probe_early_route(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (q: Plain)
+    requires slots_early_code(fs, p.id, neg, used), neg_code(fs, neg), neg < p.id,
+        p.pc == 249, p.l.len() == 19, p.x == Words::Empty,
+        0 <= p.depth, p.depth+p.id < 128,
+    ensures ({
+        let flags = p.l[1] >> 63 == 0 || p.l[4] != 1;
+        &&& goes(fs, bytes, p, 18, q)
+        &&& q == (Plain { pc: if flags {259usize} else {303usize}, paid: p.paid+31, ..p })
+    }),
+{
+    reveal(slots_early_code);
+    reveal(early_op);
+    let e = Words::Empty;
+    let high = p.l[1] >> 63;
+    let flat = high == 0;
+    let even = p.l[4] != 1;
+    let flags = bit(flat || even);
+    assert(bit(flat) | bit(even) == flags) by (bit_vector) requires flags == bit(flat || even);
+    let a = binary_by(fs, bytes, p, 1, 63, 6);
+    neg_goes(fs, bytes, neg, a, e, high);
+    let b = gave(a, bit(flat), e, a.paid+7);
+    let c = binary_by(fs, bytes, b, 4, 1, 10);
+    neg_goes(fs, bytes, neg, c, one(bit(flat)), bit(!even));
+    let d = gave(c, bit(even), one(bit(flat)), c.paid+7);
+    let test = combine(fs, bytes, d, 8, bit(flat), bit(even), e);
+    let q = branch(fs, bytes, test, 303, flags, e);
+    goes_on(fs, bytes, p, 3, a, 5, b);
+    goes_on(fs, bytes, p, 8, b, 3, c);
+    goes_on(fs, bytes, p, 11, c, 5, d);
+    goes_on(fs, bytes, p, 16, d, 1, test);
+    goes_on(fs, bytes, p, 17, test, 1, q);
+    q
+}
+
+/// Write the two unconditional flags and the real divisor edge flag.
+#[verifier::spinoff_prover]
+proof fn slots_probe_early_fixed_flags(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (out: (Plain, nat))
+    requires slots_early_code(fs, p.id, neg, used), neg_code(fs, neg), neg < p.id,
+        p.pc == 259, p.l.len() == 19, p.x == Words::Empty,
+        0 <= p.depth, p.depth+p.id < 128,
+    ensures ({
+        let (q, steps) = out;
+        let b = p.l[2];
+        let bit512 = b | b.wrapping_sub(1) != u64::MAX;
+        let sel = (p.l[0] | 1024u64) | 2048u64;
+        let value = if bit512 { sel | 512u64 } else { sel };
+        &&& steps == (21+when(bit512,5)) as nat && goes(fs, bytes, p, steps, q)
+        &&& q == moved(p, 22, Words::Empty, p.l.update(0, value), 38+when(bit512,7))
+    }),
+{
+    reveal(slots_early_code);
+    reveal(early_op);
+    let e = Words::Empty;
+    let v = p.l[2];
+    let first = kept_by(fs, bytes, p, 0, 1024, 8, 0);
+    let second = kept_by(fs, bytes, first, 0, 2048, 8, 0);
+    let a = load(fs, bytes, second, 2);
+    let b = binary_by(fs, bytes, a, 2, 1, 1);
+    let sum = v | v.wrapping_sub(1);
+    let c = combine(fs, bytes, b, 8, v, v.wrapping_sub(1), e);
+    let d = literal(fs, bytes, c, u64::MAX);
+    let equal = combine(fs, bytes, d, 10, sum, u64::MAX, e);
+    neg_goes(fs, bytes, neg, equal, e, bit(sum == u64::MAX));
+    let test = gave(equal, bit(sum != u64::MAX), e, equal.paid+7);
+    let q = mark(fs, bytes, test, 0, 512, bit(sum != u64::MAX), e);
+    let extra = when(sum != u64::MAX, 5);
+    goes_on(fs, bytes, p, 4, first, 4, second);
+    goes_on(fs, bytes, p, 8, second, 1, a);
+    goes_on(fs, bytes, p, 9, a, 3, b);
+    goes_on(fs, bytes, p, 12, b, 1, c);
+    goes_on(fs, bytes, p, 13, c, 1, d);
+    goes_on(fs, bytes, p, 14, d, 1, equal);
+    goes_on(fs, bytes, p, 15, equal, 5, test);
+    goes_on(fs, bytes, p, 20, test, (1+extra) as nat, q);
+    assert(q.l =~= p.l.update(0, q.l[0]));
+    (q, (21+extra) as nat)
+}
+
+/// This last early flag arm crosses the original Else and End at PC321.
+#[verifier::spinoff_prover]
+proof fn slots_probe_early_low_flags(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (out: (Plain, nat))
+    requires slots_early_code(fs, p.id, neg, used), neg_code(fs, neg), neg < p.id,
+        p.pc == 281, p.l.len() == 19, p.x == Words::Empty,
+        0 <= p.depth, p.depth+p.id < 128,
+    ensures ({
+        let (q, steps) = out;
+        let enabled = p.l[4] >= 2;
+        let marked = p.l[4] != 2 || p.l[1] >> 63 == 0;
+        let sel = if enabled && marked { p.l[0] | 256u64 } else { p.l[0] };
+        &&& steps == if enabled { (30+when(marked,5)) as nat } else { 11nat }
+        &&& goes(fs, bytes, p, steps, q)
+        &&& q == (Plain { pc: 322, l: p.l.update(0, sel),
+            paid: p.paid + if enabled {45+when(marked,7)} else {14int}, ..p })
+    }),
+{
+    reveal(slots_early_code);
+    reveal(early_op);
+    let e = Words::Empty;
+    let low = p.l[4];
+    let a = binary_by(fs, bytes, p, 4, 2, 11);
+    neg_goes(fs, bytes, neg, a, e, bit(low < 2));
+    let test = gave(a, bit(low >= 2), e, a.paid+7);
+    let b = branch(fs, bytes, test, 302, bit(low >= 2), e);
+    goes_on(fs, bytes, p, 3, a, 5, test);
+    goes_on(fs, bytes, p, 8, test, 1, b);
+    let (before_else, before) = if low < 2 { (b, 9nat) }
+    else {
+        let high = p.l[1] >> 63;
+        let lhs = low != 2;
+        let rhs = high == 0;
+        let marked = bit(lhs || rhs);
+        assert(bit(lhs) | bit(rhs) == marked) by (bit_vector) requires marked == bit(lhs || rhs);
+        let a = binary_by(fs, bytes, b, 4, 2, 10);
+        neg_goes(fs, bytes, neg, a, e, bit(!lhs));
+        let c = gave(a, bit(lhs), e, a.paid+7);
+        let d = binary_by(fs, bytes, c, 1, 63, 6);
+        neg_goes(fs, bytes, neg, d, one(bit(lhs)), high);
+        let rhs_state = gave(d, bit(rhs), one(bit(lhs)), d.paid+7);
+        let test = combine(fs, bytes, rhs_state, 8, bit(lhs), bit(rhs), e);
+        let marked_state = mark(fs, bytes, test, 0, 256, marked, e);
+        let done = close(fs, bytes, marked_state);
+        let extra = when(lhs || rhs, 5);
+        goes_on(fs, bytes, p, 9, b, 3, a);
+        goes_on(fs, bytes, p, 12, a, 5, c);
+        goes_on(fs, bytes, p, 17, c, 3, d);
+        goes_on(fs, bytes, p, 20, d, 5, rhs_state);
+        goes_on(fs, bytes, p, 25, rhs_state, 1, test);
+        goes_on(fs, bytes, p, 26, test, (1+extra) as nat, marked_state);
+        goes_on(fs, bytes, p, (27+extra) as nat, marked_state, 1, done);
+        (done, (28+extra) as nat)
+    };
+    let finish = stepped(fs, bytes, before_else);
+    let q = close(fs, bytes, finish);
+    goes_on(fs, bytes, p, before, before_else, 1, finish);
+    goes_on(fs, bytes, p, before+1, finish, 1, q);
+    assert(q.l =~= p.l.update(0, q.l[0]));
+    (q, before+2)
+}
+
+/// The alternate early arm preserves the selected mask or calls div_used.
+#[verifier::spinoff_prover]
+proof fn slots_probe_early_alt(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (out: (Plain, nat))
+    requires slots_ones_code(fs, p.id, neg, used), used_code(fs, used), used < p.id,
+        neg_code(fs, neg), neg < p.id, p.pc == 303, p.l.len() == 19, p.x == Words::Empty,
+        0 <= p.depth, p.depth+p.id < 128,
+    ensures ({
+        let (q, steps) = out;
+        let keep = p.l[0] & 20224u64 == 20224u64;
+        let b = p.l[2];
+        let r = 1u64.wrapping_sub(b);
+        let s = if keep { p.l[0] } else { used_bits(p.l[0], 1, b, r, 8) };
+        &&& steps == if keep { 13nat } else { 22+used_steps(1,b,r) }
+        &&& p.run(fs, bytes, steps) == Turn::Go(q)
+        &&& q == (Plain { pc: 322, l: p.l.update(0, s),
+            paid: p.paid + if keep {19int} else {30+proof_used_ticks(1,b,r)}, ..p })
+    }),
+{
+    reveal(slots_ones_code);
+    reveal(slots_early_code);
+    reveal(early_op);
+    let e = Words::Empty;
+    let selected = p.l[0] & 20224u64;
+    let keep = selected == 20224u64;
+    let a = binary_by(fs, bytes, p, 0, 20224, 7);
+    let lit = literal(fs, bytes, a, 20224);
+    let eq = combine(fs, bytes, lit, 10, selected, 20224, e);
+    neg_goes(fs, bytes, neg, eq, e, bit(keep));
+    let test = gave(eq, bit(!keep), e, eq.paid+7);
+    let ready = branch(fs, bytes, test, 320, bit(!keep), e);
+    goes_on(fs, bytes, p, 3, a, 1, lit);
+    goes_on(fs, bytes, p, 4, lit, 1, eq);
+    goes_on(fs, bytes, p, 5, eq, 5, test);
+    goes_on(fs, bytes, p, 10, test, 1, ready);
+    goes_walks(fs, bytes, p, 11, ready);
+    walks_run(fs, bytes, p, 11, ready);
+    let (last, before) = if keep { (ready, 11nat) } else {
+        let called = slots_probe_run_used(fs, bytes, ready, neg, used);
+        let b = p.l[2];
+        let n = 8+used_steps(1,b,1u64.wrapping_sub(b));
+        p.chain(fs, bytes, 11, ready, n);
+        let closed = close(fs, bytes, called);
+        goes_walks(fs, bytes, called, 1, closed);
+        walks_run(fs, bytes, called, 1, closed);
+        p.chain(fs, bytes, 11+n, called, 1);
+        (closed, 12+n)
+    };
+    let a = close(fs, bytes, last);
+    let q = close(fs, bytes, a);
+    goes_on(fs, bytes, last, 1, a, 1, q);
+    goes_walks(fs, bytes, last, 2, q);
+    walks_run(fs, bytes, last, 2, q);
+    p.chain(fs, bytes, before, last, 2);
+    assert(q.l =~= p.l.update(0, q.l[0]));
+    (q, before+2)
+}
+
+/// Combine the original early-position preprocessing before the mask test.
+#[verifier::spinoff_prover]
+proof fn slots_probe_early_frame(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (out: (Plain, nat))
+    requires slots_ones_code(fs, p.id, neg, used), neg_code(fs, neg), neg < p.id,
+        used_code(fs, used), used < p.id, p.pc == 216, p.l.len() == 19, p.x == Words::Empty,
+        0 <= p.depth, p.depth+p.id < 128,
+    ensures ({
+        let (q, steps) = out;
+        &&& 0 < steps && p.run(fs, bytes, steps) == Turn::Go(q)
+        &&& q == (Plain { pc: 322, l: p.l.update(0, q.l[0]), paid: q.paid, ..p })
+    }),
+{
+    reveal(slots_ones_code);
+    let (first, n) = slots_probe_early_seed(fs, bytes, p, neg, used);
+    let (second, m) = slots_probe_early_prefix(fs, bytes, first, neg, used);
+    let start = slots_probe_early_route(fs, bytes, second, neg, used);
+    goes_on(fs, bytes, p, n, first, m, second);
+    goes_on(fs, bytes, p, n+m, second, 18, start);
+    let before = n+m+18;
+    if start.pc == 303 {
+        let (q, len) = slots_probe_early_alt(fs, bytes, start, neg, used);
+        goes_walks(fs, bytes, p, before, start);
+        walks_run(fs, bytes, p, before, start);
+        p.chain(fs, bytes, before, start, len);
+        assert(q.l =~= p.l.update(0, q.l[0]));
+        return (q, before+len);
+    }
+    let (fixed, k) = slots_probe_early_fixed_flags(fs, bytes, start, neg, used);
+    let (q, after) = slots_probe_early_low_flags(fs, bytes, fixed, neg, used);
+    goes_on(fs, bytes, p, before, start, k, fixed);
+    goes_on(fs, bytes, p, before+k, fixed, after, q);
+    let len = before+k+after;
+    goes_walks(fs, bytes, p, len, q);
+    walks_run(fs, bytes, p, len, q);
+    assert(q.l =~= p.l.update(0, q.l[0]));
+    (q, len)
+}
+
+/// General nonzero divisors reach the selected parent's resume point.
+#[verifier::spinoff_prover]
+pub(super) proof fn slots_probe_general_call(fs: Seq<Function>, bytes: Seq<u8>, id: usize,
+    neg: usize, used: usize, p: Plain, x: Words, sel: u64, a: u64, b: u64, position: u64)
+    -> (out: (Plain, nat))
+    requires slots_ones_code(fs, id, neg, used), tail_shape(fs, tail_id(fs, id), neg),
+        ones_code(fs, accum_id(fs, id)), neg_code(fs, neg), neg < id, used_code(fs, used), used < id,
+        calls(fs, p, id), p.x == slots_args(sel, a, b, position, x),
+        b != 0 && b != 3 && b != first_one(b),
+    ensures ({
+        let (q, steps) = out;
+        &&& steps > 0 && p.run(fs, bytes, steps) == Turn::Go(q)
+        &&& q.x is Put && q == gave(p, q.x->Put_0, x, q.paid)
+    }),
+{
+    reveal(slots_ones_code);
+    reveal(slots_early_code);
+    reveal(slots_late_code);
+    let start = slots_enter(fs, bytes, id, neg, p, x, sel, a, b, position);
+    let first = slots_general_entry(fs, bytes, neg, start);
+    let count = if b >> 63 != 0 { 17nat } else { 19nat };
+    let before = 9+count;
+    goes_on(fs, bytes, p, 9, start, count, first);
+    goes_walks(fs, bytes, p, before, first);
+    walks_run(fs, bytes, p, before, first);
+    let half = a >> 1;
+    assert(half < 9223372036854775808u64) by (bit_vector) requires half == a >> 1;
+    if position > 1 {
+        let (q, steps) = slots_probe_late_return(fs, bytes, first, neg, used);
+        p.chain(fs, bytes, before, first, steps);
+        return (q, before+steps);
+    }
+    let entry = slots_late_gate(fs, bytes, neg, first);
+    goes_on(fs, bytes, p, before, first, 4, entry);
+    goes_walks(fs, bytes, p, before+4, entry);
+    walks_run(fs, bytes, p, before+4, entry);
+    let (ready, scanned) = slots_probe_early_frame(fs, bytes, entry, neg, used);
+    p.chain(fs, bytes, before+4, entry, scanned);
+    let prep = before+4+scanned;
+    let last = slots_mask_gate(fs, bytes, neg, ready);
+    if last.pc == 329 {
+        let q = returned(fs, bytes, last, ready.l[0]);
+        goes_on(fs, bytes, ready, 7, last, 1, q);
+        goes_walks(fs, bytes, ready, 8, q);
+        walks_run(fs, bytes, ready, 8, q);
+        p.chain(fs, bytes, prep, ready, 8);
+        return (q, prep+8);
+    }
+    goes_walks(fs, bytes, ready, 6, last);
+    walks_run(fs, bytes, ready, 6, last);
+    p.chain(fs, bytes, prep, ready, 6);
+    let (q, steps) = slots_probe_from_331(fs, bytes, last, neg, used);
+    p.chain(fs, bytes, prep+6, last, steps);
+    (q, prep+6+steps)
 }
 
 /// OR updates preserve the easy columns that the late-position gate seeded.
