@@ -9,6 +9,7 @@ use super::leaf_clock_100::{head_below, stepped, zero_body, zero_call};
 use super::leaf_clock_100_code::{zero_audited, zero_id};
 use super::leaf_clock_code::{clock_audited, clock_code, last_id, prefix_id};
 use super::leaf_code::ones_code;
+use super::leaf_clock_slots::{slots_args, slots_power_call, slots_power_receipt, slots_three_call, slots_three_receipt};
 use super::leaf_scalars::{at, binary_by, binary_of, branch, close, combine, enter, goes, goes_on, inner,
     load, mark, moved, neg_goes, one, ones_call, ones_hits, store, when};
 use super::leaf_walks::{goes_walks, literal, repeat, stores, stores_walks, walks, walks_back, walks_goes,
@@ -2033,5 +2034,136 @@ pub(super) proof fn trial_hard_loop_returns(fs: Seq<Function>, bytes: Seq<u8>,
     reveal(trial_graph);
     hard_middle_audited(fs, ops, clock, neg, word, trial, guard, inc, reader, board);
     trial_hard_loop_run(fs, bytes, neg, ones_at(fs, trial), slots_at(fs, trial), hard_at(fs, trial), p)
+}
+
+/// The independent PC146 receipt for divisors covered by the two early returns.
+pub(super) closed spec fn trial_short_receipt(sel: u64, a: u64, b: u64) -> Scan {
+    if b == 3 { slots_three_receipt(sel, a) } else { slots_power_receipt(sel, a, b) }
+}
+
+#[verifier::spinoff_prover]
+proof fn trial_short_round(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, slots: usize,
+    hard: usize, p: Plain) -> (q: Plain)
+    requires proper_scan_code(fs, p.id, neg), trial_dispatch_code(fs, p.id, slots, hard),
+        slots_run_code(fs, slots, neg), slots_power_code(fs, slots, neg),
+        p.pc == 132, p.l.len() == 14, p.x == Words::Empty, 0 <= p.depth, p.depth + p.id < 128,
+        p.l[2] < 4, p.l[1] != 0, p.l[1] == 3 || p.l[1] == first_one(p.l[1]),
+    ensures ({
+        let r = trial_short_receipt(p.l[8], p.l[0], p.l[1]);
+        let saved = p.l.update(8, r.value).update(9, p.l[9].wrapping_add(1));
+        &&& q.l.len() == 14 && q.l[2] == p.l[2]
+        &&& if r.value == 65280 {
+            &&& p.run(fs, bytes, 27 + r.steps) == Turn::Go(q)
+            &&& q == (Plain { pc: 174, l: saved, paid: p.paid + 36 + r.ticks, ..p })
+        } else {
+            &&& p.run(fs, bytes, 35 + r.steps) == Turn::Go(q)
+            &&& q == (Plain { l: trial_remainder_slots(saved), paid: p.paid + 47 + r.ticks, ..p })
+            &&& q.l[1] < p.l[1] && q.l[0] == p.l[1] && q.l[8] == r.value
+            &&& q.l[1] == p.l[0] % p.l[1]
+        }
+    }),
+{
+    let guard = trial_y_guard(fs, bytes, neg, p);
+    let call = trial_prepare(fs, bytes, slots, hard, guard);
+    goes_on(fs, bytes, p, 8, guard, 8, call);
+    goes_walks(fs, bytes, p, 16, call);
+    walks_run(fs, bytes, p, 16, call);
+    let (sel, a, b, position) = (p.l[8], p.l[0], p.l[1], p.l[9]);
+    assert(call.x == slots_args(sel, a, b, position, Words::Empty));
+    if b == 3 {
+        slots_three_call(fs, bytes, slots, neg, call, Words::Empty, sel, a, position);
+    } else {
+        slots_power_call(fs, bytes, slots, neg, call, Words::Empty, sel, a, b, position);
+    }
+    let r = trial_short_receipt(sel, a, b);
+    let saved = trial_slots_after_call(fs, bytes, slots, hard, call, r);
+    p.chain(fs, bytes, 16, call, r.steps + 6);
+    let q = trial_after_dispatch(fs, bytes, saved, neg);
+    let n = if r.value == 65280 { 5nat } else { 13nat };
+    goes_walks(fs, bytes, saved, n, q);
+    walks_run(fs, bytes, saved, n, q);
+    p.chain(fs, bytes, 22 + r.steps, saved, n);
+    q
+}
+
+/// The receipt for the short loop on an existing chain of threes and powers of two.
+pub(super) closed spec fn trial_short_loop(sel: u64, x: u64, y: u64) -> Scan
+    decreases y,
+{
+    if y == 0 {
+        Scan { value: sel & 65280, steps: 13, ticks: 16 }
+    } else {
+        let r = trial_short_receipt(sel, x, y);
+        if r.value == 65280 {
+            Scan { value: 65280, steps: 31 + r.steps, ticks: 42 + r.ticks }
+        } else {
+            trial_short_loop(r.value, y, (x % y) as u64).after(35 + r.steps, 47 + r.ticks)
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn trial_short_loop_run(fs: Seq<Function>, bytes: Seq<u8>, neg: usize,
+    slots: usize, hard: usize, p: Plain) -> (out: (Plain, Plain))
+    requires proper_scan_code(fs, p.id, neg), trial_dispatch_code(fs, p.id, slots, hard),
+        slots_run_code(fs, slots, neg), slots_power_code(fs, slots, neg),
+        p.pc == 132, p.l[2] < 4 && short_divisors(p.l[0], p.l[1]),
+        p.x == Words::Empty, p.l.len() == 14, p.rest is Above, 0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let r = trial_short_loop(p.l[8], p.l[0], p.l[1]);
+        &&& r.steps > 0
+        &&& p.run(fs, bytes, (r.steps - 1) as nat) == Turn::Go(out.0)
+        &&& at(fs, out.0, 0) == Finish && out.0.turn(fs, bytes) == Turn::Go(out.1)
+        &&& p.run(fs, bytes, r.steps) == Turn::Go(out.1)
+        &&& out.1 == leaves(p, r.value, p.paid + r.ticks)
+    }),
+    decreases p.l[1],
+{
+    reveal(trial_short_loop);
+    let r = trial_short_loop(p.l[8], p.l[0], p.l[1]);
+    if p.l[1] == 0 {
+        let stop = trial_y_guard(fs, bytes, neg, p);
+        goes_walks(fs, bytes, p, 9, stop);
+        walks_run(fs, bytes, p, 9, stop);
+        trial_finish_after(fs, bytes, p, stop, neg, 9, r)
+    } else {
+        let next = trial_short_round(fs, bytes, neg, slots, hard, p);
+        let call = trial_short_receipt(p.l[8], p.l[0], p.l[1]);
+        if call.value == 65280 {
+            assert(65280u64 & 65280 == 65280) by (bit_vector);
+            trial_finish_after(fs, bytes, p, next, neg, 27 + call.steps, r)
+        } else {
+            let n = 35 + call.steps;
+            let (cut, q) = trial_short_loop_run(fs, bytes, neg, slots, hard, next);
+            let m = trial_short_loop(next.l[8], next.l[0], next.l[1]);
+            p.chain(fs, bytes, n, next, (m.steps - 1) as nat);
+            p.chain(fs, bytes, n, next, m.steps);
+            (cut, q)
+        }
+    }
+}
+
+/// The real short loop for the audited chain shape with only early-return divisors.
+pub(super) proof fn trial_short_loop_returns(fs: Seq<Function>, bytes: Seq<u8>,
+    clock: usize, neg: usize, word: usize, trial: usize, guard: usize, inc: usize,
+    reader: usize, board: usize, p: Plain) -> (out: (Plain, Plain))
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        p.id == trial, p.pc == 132, p.l[2] < 4 && short_divisors(p.l[0], p.l[1]),
+        p.x == Words::Empty, p.l.len() == 14, p.rest is Above, 0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let r = trial_short_loop(p.l[8], p.l[0], p.l[1]);
+        &&& r.steps > 0
+        &&& p.run(fs, bytes, (r.steps - 1) as nat) == Turn::Go(out.0)
+        &&& at(fs, out.0, 0) == Finish && out.0.turn(fs, bytes) == Turn::Go(out.1)
+        &&& p.run(fs, bytes, r.steps) == Turn::Go(out.1)
+        &&& out.1 == leaves(p, r.value, p.paid + r.ticks)
+    }),
+{
+    reveal(clock_graph);
+    reveal(trial_graph);
+    reveal(slots_ones_code);
+    reveal(slots_early_code);
+    reveal(slots_late_code);
+    trial_short_loop_run(fs, bytes, neg, slots_at(fs, trial), hard_at(fs, trial), p)
 }
 }
