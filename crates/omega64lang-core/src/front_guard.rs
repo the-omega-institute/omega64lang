@@ -47572,6 +47572,327 @@ impl RowTrace {
         }
     }
 
+    // Erase one actual primitive into the edge relation used by LineVisit.
+    // The record advances heap history even when Len/Get leaves the heap value unchanged.
+    #[verifier::spinoff_prover]
+    proof fn observed_line_op(fs:Seq<Function>, bytes:Seq<u8>, a:RowPoint, b:RowPoint,
+        visit:LineVisit, pc:int, h:&ReplayHeap)
+        requires a.vm_step(fs,bytes,b), a.active.id < fs.len(),
+            a.active.vm.frame.pc == pc, 0 <= pc && pc+1 < visit.at.len(),
+            visit.at[pc] == a.active.vm && visit.at[pc+1] == b.active.vm,
+            matches!(a.active.kind(fs),Kind::Op(0 | 10 | 13 | 14)),
+            a.heaps.len() > 0 && a.heaps.last() == *h,
+        ensures visit.op(fs,a.active.id,h,pc), b.active.id == a.active.id,
+            b.active.vm.frame.pc == pc+1 && b.active.slots == a.active.slots,
+            b.callers == a.callers && b.heaps.len() > 0 && b.heaps.last() == *h,
+    {
+        reveal(LineVisit::op);
+        a.launch_vm_data(fs,bytes,b);
+        let x = a.active.vm;
+        let y = b.active.vm;
+        let k = a.active.kind(fs);
+        if k == Kind::Op(13) || k == Kind::Op(14) {
+            buffer_arity(k);
+            let z = &b.heaps.last();
+            assert(b.heaps == a.heaps.push(*z));
+            assert(crate::procedure::buffer_transition(k,bytes,h,z,x.frame.base,
+                x.stack,y.stack,x.fuel,y.fuel,Ok(())));
+            let r = choose |r| #[trigger] buffer_completion(k,bytes,h,z,x.stack,y.stack,
+                x.fuel,y.fuel,r,Ok(()));
+            let n = if k == Kind::Op(13) {1int} else {2};
+            let args = x.stack.subrange(x.stack.len()-n,x.stack.len() as int);
+            assert(buffer_effect(k,bytes,h,z,args,r));
+            assert(*z == *h);
+            assert(buffer_effect(k,seq![],h,h,args,r));
+            assert(buffer_completion(k,seq![],h,h,x.stack,y.stack,x.fuel,y.fuel,r,Ok(())));
+            assert(buffer_transition(k,seq![],h,h,x.frame.base,x.stack,y.stack,
+                x.fuel,y.fuel,Ok(())));
+        } else {
+            let n = if k == Kind::Op(0) {0usize} else {10};
+            crate::audit_rules::numeric_row(n);
+            let base = x.frame.base as int;
+            assert(y.stack == x.stack.take(x.stack.len()-2).push(y.stack.last()));
+            assert(ext_equal(x.stack.take(base),y.stack.take(base)));
+            assert(crate::scalar_closure::expansion::answer(
+                crate::procedure::operands(n,x.stack),y.stack.last().value));
+        }
+    }
+
+    // Instruction PCs and chronological offsets differ after a taken jump.
+    // Use the head as padding for the PCs this visit never executes.
+    spec fn observed_line_slots(v:Seq<RowPoint>, i:int, eof:bool, lf:bool) -> LineVisit {
+        LineVisit { slots:v[i].active.slots, at:Seq::new(21,|pc:int|
+            if 0 <= pc <= 5 || (eof && pc == 6) {
+                v[i+pc].active.vm
+            } else if !eof && (8 <= pc <= 13 || (lf && pc == 14)) {
+                v[i+pc-2].active.vm
+            } else if !eof && !lf && 16 <= pc <= 20 {
+                v[i+pc-4].active.vm
+            } else {
+                v[i].active.vm
+            })
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn observed_line_eof_test(fs:Seq<Function>, bytes:Seq<u8>, v:Seq<RowPoint>,
+        i:int, last:int, visit:LineVisit, eof:bool, lf:bool)
+        requires vm_prefix(fs,bytes,v), 0 <= i && i+6 <= last < v.len(),
+            matches!(v.index(last).active.kind(fs),Kind::Return | Kind::Finish),
+            v[i].active.vm.frame.pc == 0, line_progress::line_code(fs,v[i].active.id),
+            v[i].heaps.len() > 0, v[i+6].active.vm.frame.pc == if eof {6usize} else {8},
+            visit == Self::observed_line_slots(v,i,eof,lf),
+        ensures ({
+            let id = v[i].active.id;
+            let h = &v[i].heaps.last();
+            let s = visit.at;
+            &&& visit.control(fs,id,0,s[1]) && visit.local(fs,id,1) && visit.local(fs,id,2)
+            &&& visit.op(fs,id,h,3) && visit.op(fs,id,h,4)
+            &&& visit.control(fs,id,5,s[if eof {6int} else {8}])
+            &&& (s[5].stack.last().value != 0) == eof
+        }),
+    {
+        let h = &v[i].heaps.last();
+        Self::parse_recover_line_control(fs,bytes,v,i,last);
+        Self::parse_recover_line_local(fs,bytes,v,i+1,last);
+        Self::parse_recover_line_local(fs,bytes,v,i+2,last);
+        Self::launch_vm_step(fs,bytes,v,i+3);
+        Self::observed_line_op(fs,bytes,v[i+3],v[i+4],visit,3,h);
+        Self::launch_vm_step(fs,bytes,v,i+4);
+        Self::observed_line_op(fs,bytes,v[i+4],v[i+5],visit,4,h);
+        Self::parse_recover_line_control(fs,bytes,v,i+5,last);
+        assert(v[i+5].active.vm.stack.len() > 0);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn observed_line_lf_test(fs:Seq<Function>, bytes:Seq<u8>, v:Seq<RowPoint>,
+        i:int, last:int, visit:LineVisit, lf:bool)
+        requires vm_prefix(fs,bytes,v), 0 <= i && i+12 <= last < v.len(),
+            matches!(v.index(last).active.kind(fs),Kind::Return | Kind::Finish),
+            v[i+6].active.id == v[i].active.id, line_progress::line_code(fs,v[i].active.id),
+            v[i+6].active.vm.frame.pc == 8 && v[i+6].active.slots == v[i].active.slots,
+            v[i+6].heaps.len() > 0 && v[i+6].heaps.last() == v[i].heaps.last(),
+            v[i+12].active.vm.frame.pc == if lf {14usize} else {16},
+            visit == Self::observed_line_slots(v,i,false,lf),
+        ensures ({
+            let id = v[i].active.id;
+            let h = &v[i].heaps.last();
+            let s = visit.at;
+            &&& visit.local(fs,id,8) && visit.local(fs,id,9) && visit.op(fs,id,h,10)
+            &&& visit.local(fs,id,11) && visit.op(fs,id,h,12)
+            &&& visit.control(fs,id,13,s[if lf {14int} else {16}])
+            &&& (s[13].stack.last().value != 0) == lf
+        }),
+    {
+        let h = &v[i].heaps.last();
+        Self::parse_recover_line_local(fs,bytes,v,i+6,last);
+        Self::parse_recover_line_local(fs,bytes,v,i+7,last);
+        Self::launch_vm_step(fs,bytes,v,i+8);
+        Self::observed_line_op(fs,bytes,v[i+8],v[i+9],visit,10,h);
+        Self::parse_recover_line_local(fs,bytes,v,i+9,last);
+        Self::launch_vm_step(fs,bytes,v,i+10);
+        Self::observed_line_op(fs,bytes,v[i+10],v[i+11],visit,12,h);
+        Self::parse_recover_line_control(fs,bytes,v,i+11,last);
+        assert(v[i+11].active.vm.stack.len() > 0);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn observed_line_pass(fs:Seq<Function>, bytes:Seq<u8>, v:Seq<RowPoint>,
+        i:int, last:int, source:Seq<u8>) -> (out:(int,LineVisit))
+        requires vm_prefix(fs,bytes,v), 0 <= i <= last < v.len(),
+            matches!(v.index(last).active.kind(fs),Kind::Return | Kind::Finish), ({
+                let a = v[i].active;
+                &&& line_progress::line_code(fs,a.id) && a.vm.frame.pc == 0
+                &&& a.vm.frame.base == a.vm.stack.len() && a.slots.len() == 2
+                &&& v[i].heaps.len() > 0 && token_bytes(&v[i].heaps.last(),a.slots[0].value,source)
+                &&& a.slots[1].value <= source.len() <= 524288
+            }),
+        ensures ({
+            let (j,visit) = out;
+            &&& i < j <= last
+            &&& visit.observed(fs,v[i].active.id,&v[i].heaps.last(),v[i].active,v[j].active)
+            &&& v[j].callers == v[i].callers
+            &&& v[j].heaps.len() > 0 && v[j].heaps.last() == v[i].heaps.last()
+        }),
+    {
+        let a = v[i];
+        let h = &a.heaps.last();
+        let p = a.active.slots[1].value as int;
+        let eof = p == source.len();
+        let lf = !eof && source[p] == 10;
+        let visit = Self::observed_line_slots(v,i,eof,lf);
+        Self::parse_recover_line_test(fs,bytes,v,i,last,source,true);
+        Self::observed_line_eof_test(fs,bytes,v,i,last,visit,eof,lf);
+        reveal(LineVisit::observed);
+        if eof {
+            Self::parse_recover_line_control(fs,bytes,v,i+6,last);
+            return (i+7,visit);
+        }
+        Self::parse_recover_line_test(fs,bytes,v,i+6,last,source,false);
+        Self::observed_line_lf_test(fs,bytes,v,i,last,visit,lf);
+        if lf {
+            Self::parse_recover_line_control(fs,bytes,v,i+12,last);
+            return (i+13,visit);
+        }
+        Self::parse_recover_line_local(fs,bytes,v,i+12,last);
+        Self::parse_recover_line_local(fs,bytes,v,i+13,last);
+        assert(i+14 < last);
+        Self::launch_vm_step(fs,bytes,v,i+14);
+        Self::observed_line_op(fs,bytes,v[i+14],v[i+15],visit,18,h);
+        Self::parse_recover_line_local(fs,bytes,v,i+15,last);
+        Self::parse_recover_line_control(fs,bytes,v,i+16,last);
+        (i+17,visit)
+    }
+
+    // Assemble the visits up to this child frame's first exit.
+    #[verifier::spinoff_prover]
+    proof fn observed_line_suffix(fs:Seq<Function>, bytes:Seq<u8>, v:Seq<RowPoint>,
+        i:int, last:int, source:Seq<u8>) -> (scan:LineScan)
+        requires vm_prefix(fs,bytes,v), 0 <= i <= last < v.len(),
+            matches!(v.index(last).active.kind(fs),Kind::Return | Kind::Finish), ({
+                let a = v[i].active;
+                &&& line_progress::line_code(fs,a.id) && a.vm.frame.pc == 0
+                &&& a.vm.frame.base == a.vm.stack.len() && a.slots.len() == 2
+                &&& v[i].heaps.len() > 0 && token_bytes(&v[i].heaps.last(),a.slots[0].value,source)
+                &&& a.slots[1].value <= source.len() <= 524288
+            }),
+            forall |k:int| i <= k < last ==> {
+                let x = #[trigger] v[k];
+                &&& v[i].callers.len() <= x.callers.len()
+                &&& v[i].callers.len() == x.callers.len() ==>
+                    !matches!(x.active.kind(fs),Kind::Return | Kind::Finish)
+            },
+        ensures ({
+            let a = v[i];
+            &&& i < last && scan.start == a.active && scan.end == v[last-1].active
+            &&& scan.end.id == a.active.id && scan.end.vm.frame.pc == 21
+            &&& scan.steps(fs,a.active.id,&a.heaps.last(),a.active.slots[0].value,
+                a.active.slots[1].value as int,scan.passes.len(),scan.end.slots[1].value)
+            &&& parse_local(fs,a.active.id,scan.end.vm,v[last].active.vm,
+                scan.end.slots,v[last].active.slots)
+            &&& v[last].active.vm.stack.last() == scan.end.slots[1]
+            &&& v[last].heaps.len() > 0 && v[last].heaps.last() == a.heaps.last()
+        }),
+        decreases last-i,
+    {
+        let a = v[i];
+        let id = a.active.id;
+        let h = &a.heaps.last();
+        let src = a.active.slots[0].value;
+        let p = a.active.slots[1].value as int;
+        scan_line(fs[id as int].code@,h,src,source,p);
+        let stop = line_limit(source,p);
+        assert(line_run(fs[id as int].code@,h,src,source,p,stop));
+        assert((p == source.len() || source[p] == 10) == (p == stop));
+        let (j,visit) = Self::observed_line_pass(fs,bytes,v,i,last,source);
+        let b = v[j];
+        visit.advance(fs,id,h,source,a.active,b.active);
+        reveal(LineScan::steps);
+        if p == stop {
+            Self::parse_recover_line_local(fs,bytes,v,j,last);
+            assert(v[j+1].active.vm.stack == b.active.vm.stack.push(b.active.slots[1]));
+            assert(v[j+1].active.kind(fs) == Kind::Finish);
+            assert(j+1 == last) by {
+                if j+1 < last {
+                    assert(v[j+1].callers == a.callers);
+                }
+            }
+            let scan = LineScan { start:a.active, end:b.active,
+                heads:seq![a.active,b.active], passes:seq![visit] };
+            assert forall |k:int| 0 <= k < scan.passes.len() implies
+                scan.heads[k].vm.frame.pc == 0 && #[trigger] scan.visit(fs,id,h,k) by {
+                assert(k == 0);
+            }
+            return scan;
+        }
+        assert forall |k:int| j <= k < last implies ({
+            let x = #[trigger] v[k];
+            &&& b.callers.len() <= x.callers.len()
+            &&& b.callers.len() == x.callers.len() ==>
+                !matches!(x.active.kind(fs),Kind::Return | Kind::Finish)
+        }) by { assert(v[i].callers.len() <= v[k].callers.len()); }
+        let tail = Self::observed_line_suffix(fs,bytes,v,j,last,source);
+        let scan = LineScan { start:a.active, end:tail.end,
+            heads:seq![a.active]+tail.heads, passes:seq![visit]+tail.passes };
+        assert(scan.heads.last() == tail.heads.last());
+        assert forall |k:int| 0 <= k < scan.passes.len() implies
+            scan.heads[k].vm.frame.pc == 0 && #[trigger] scan.visit(fs,id,h,k) by {
+            if k == 0 {
+                assert(scan.heads[1] == tail.start);
+            } else {
+                assert(tail.visit(fs,id,h,k-1));
+            }
+        }
+        scan
+    }
+
+    /// Project the actual line_end call in a successful VM prefix. A DrivePath
+    /// with record_run supplies that prefix through record_prefix.
+    #[verifier::spinoff_prover]
+    pub proof fn ordinary_observed_line_scan(fs:Seq<Function>, bytes:Seq<u8>, v:Seq<RowPoint>,
+        i:int, limit:int, line:usize, fields:usize, row:usize, source:Seq<u8>) -> (scan:LineScan)
+        requires vm_prefix(fs,bytes,v), 0 <= i < limit < v.len(),
+            v[limit].callers.len() <= v[i].callers.len(),
+            v[i].active.id < fs.len(), v[i].active.vm.frame.pc == 19,
+            v[i].active.kind(fs) == Kind::Call(line),
+            field_sites(fs,v[i].active.id,line,fields,row), source.len() <= 524288, ({
+                let a = v[i];
+                let s = a.active.vm.stack;
+                &&& s.len() >= 2 && a.heaps.len() > 0
+                &&& token_bytes(&a.heaps.last(),s[s.len()-2].value,source)
+                &&& s.last().value <= source.len()
+            }),
+        ensures ({
+            let a = v[i];
+            let s = a.active.vm.stack;
+            let src = s[s.len()-2].value;
+            let p = s.last().value as int;
+            let back = ParseLineCalls::at(v,i).line_back;
+            let visits = scan.passes.len();
+            let stop = scan.end.slots[1].value;
+            &&& i+2 < back <= limit && v[back-1].resume(fs,v[back])
+            &&& scan.start == v[i+1].active && scan.end == v[back-2].active
+            &&& scan.end.id == line && scan.end.vm.frame.pc == 21
+            &&& scan.steps(fs,line,&a.heaps.last(),src,p,visits,stop)
+            &&& stop == line_limit(source,p) && visits == stop-p+1
+            &&& parse_local(fs,line,scan.end.vm,v[back-1].active.vm,
+                scan.end.slots,v[back-1].active.slots)
+            &&& v[back-1].heaps.last() == a.heaps.last()
+            &&& v[back].active.vm.frame.pc == 20
+            &&& v[back].active.vm.stack.last() == scan.end.slots[1]
+            &&& v[back].active.vm.fuel+30*(stop-p)+(if stop == source.len() {14int} else {26int})
+                == a.active.vm.fuel
+        }),
+    {
+        field_progress::parse_calls(fs,v[i].active.id,line,fields,row);
+        assert(v[i].active.vm.frame.pc < fs[v[i].active.id as int].code@.len()) by {
+            reveal(field_sites);
+        }
+        let back = Self::ordinary_walk_call_return(fs,bytes,v,i,limit);
+        reveal(ParseLineCalls::at);
+        let a = v[i];
+        let e = v[i+1];
+        let s = a.active.vm.stack;
+        assert(ParseLineCalls::at(v,i).line_back == back);
+        assert(e.active.id == line && e.active.vm.frame.pc == 0 && e.active.slots.len() == 2);
+        assert(e.active.vm.frame.base == e.active.vm.stack.len() && e.heaps == a.heaps);
+        assert(e.active.slots[0] == s[s.len()-2] && e.active.slots[1] == s.last());
+        let d = e.callers.len();
+        assert forall |k:int| i+1 <= k < back-1 implies ({
+            let x = #[trigger] v[k];
+            &&& d <= x.callers.len()
+            &&& d == x.callers.len() ==> !matches!(x.active.kind(fs),Kind::Return | Kind::Finish)
+        }) by {}
+        let scan = Self::observed_line_suffix(fs,bytes,v,i+1,back-1,source);
+        scan.finish(fs,line,&a.heaps.last(),source,s[s.len()-2].value,s.last().value as int,
+            scan.passes.len(),scan.end.slots[1].value);
+        assert(e.active.vm.fuel+2 == a.active.vm.fuel);
+        assert(v[back-1].active.vm.fuel+1 == scan.end.vm.fuel);
+        assert(v[back].active.vm.stack == v[back-1].active.vm.stack);
+        assert(v[back].active.vm.fuel == v[back-1].active.vm.fuel);
+        scan
+    }
+
     // Recover both child spans from the same VM trace as the parse. The
     // field record already anchors its resumed state at store. Until we
     // can identify that state with the first return of this invocation,
