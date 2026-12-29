@@ -80577,6 +80577,79 @@ mod mode_launch;
 pub(crate) use mode_launch::{ordinary_first_mode_round, ordinary_first_turn};
 #[cfg(verus_keep_ghost)]
 pub(crate) use replay_link::{ModeAnswer, ModeMachine};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+// Consume the actual dispatch receipts in the module that owns the host
+// relation. The initial mode read remains the original two-state prefix.
+pub(crate) closed spec fn ordinary_guard_turns(fs: Seq<Function>, bytes: Seq<u8>,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>) -> bool {
+    &&& w.len() == 5 && o.len() == 4
+    &&& forall |i: int| 0 <= i < 4 ==> #[trigger] mode_launch::turned(fs, bytes, w, o, i)
+        && o[i] == mode_launch::moved()
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_guard_rounds(fs: Seq<Function>, bytes: Seq<u8>,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, heap: ReplayHeap,
+    push: Operation, eq: Operation, branch: DispatchStatus)
+    requires w.len() == 5, o.len() == 4,
+        ordinary_first_turn(fs, bytes, w.take(2), o.take(1)),
+        heap.valid(), heap.words() == w[0].heap.words(),
+        forall |i: int| 1 <= i <= 4 ==> {
+            let a = #[trigger] w[i];
+            &&& a.id == w[0].id && a.callers == w[0].callers && a.heap == w[0].heap
+            &&& a.vm.frame.base == 0 && a.vm.stack.len() <= 2
+        },
+        w[0].id < fs.len(), 8 < fs[w[0].id as int].code@.len() <= usize::MAX,
+        w[1].vm.frame.pc == 1 && w[2].vm.frame.pc == 2 && w[3].vm.frame.pc == 3,
+        ({
+            let code = fs[w[0].id as int].code@;
+            let len = code.len() as usize;
+            let done = Some((Ok(ReplayProgress::Moved), None));
+            let a = w[1].on(heap).b;
+            let b = w[2].on(heap).b;
+            let c = w[3].on(heap).b;
+            let d = w[4].on(heap).b;
+            &&& code[1].kind == Kind::Local(Local::Push(3)) && code[1].depth == a.vm.stack.len()
+            &&& code[2].kind == Kind::Op(10) && code[2].depth == b.vm.stack.len()
+            &&& code[3].kind == Kind::If(8) && code[3].depth == c.vm.stack.len()
+            &&& a.applied(code[1].kind, crate::procedure::REPLAY_MODE, bytes, b, push)
+            &&& a.control(code[1].kind, len, b, push, done)
+            &&& b.applied(code[2].kind, crate::procedure::REPLAY_MODE, bytes, c, eq)
+            &&& b.control(code[2].kind, len, c, eq, done)
+            &&& d.heap == c.heap && d.slots == c.slots && d.files == c.files && d.segment.shaped()
+            &&& crate::procedure::recorded_dispatch(c.vm.stack, c.vm.frame, len, c.vm.fuel,
+                code[3].kind, d.vm.stack, d.vm.frame, d.vm.fuel, &c.segment, &d.segment, branch)
+            &&& branch.0 == Ok(ReplayProgress::Moved)
+        }),
+        o[1] == o[0] && o[2] == o[0] && o[3] == o[0],
+    ensures ordinary_guard_turns(fs, bytes, w, o),
+{
+    reveal(ordinary_first_turn);
+    crate::procedure::value_limit();
+    let code = fs[w[0].id as int].code@;
+    let done: DispatchStatus = (Ok(ReplayProgress::Moved), None);
+    assert(w.take(2)[0] == w[0] && w.take(2)[1] == w[1] && o.take(1)[0] == o[0]);
+    assert(mode_launch::turned(fs, bytes, w, o, 0));
+    assert(replay_link::answer(done, w[2].vm) == replay_link::Answer::Moved);
+    assert(replay_link::answer(done, w[3].vm) == replay_link::Answer::Moved);
+    assert(replay_link::answer(branch, w[4].vm) == replay_link::Answer::Moved);
+    assert(replay_link::controlled(code[3].kind, code.len() as usize, w[3].on(heap).b,
+        w[4].on(heap).b, branch));
+    assert(replay_link::host(fs, bytes, w[1].on(heap), w[2].on(heap), o[1].told));
+    assert(replay_link::host(fs, bytes, w[2].on(heap), w[3].on(heap), o[2].told));
+    assert(replay_link::host(fs, bytes, w[3].on(heap), w[4].on(heap), o[3].told));
+    assert forall |i: int| 0 <= i < 4 implies #[trigger] mode_launch::turned(fs, bytes, w, o, i)
+        && o[i] == mode_launch::moved() by {
+        if i > 0 {
+            assert(!crate::procedure::buffer_kind(code[w[i].vm.frame.pc as int].kind));
+            assert(replay_link::host(fs, bytes, w[i].on(heap), w[i+1].on(heap), o[i].told));
+        }
+    }
+}
+}
+
 mod leaf_rows_code;
 pub use leaf_rows_code::{check_rows, RowWriters};
 #[cfg(verus_keep_ghost)]
