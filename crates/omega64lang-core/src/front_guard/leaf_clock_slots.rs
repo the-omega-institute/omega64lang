@@ -8,7 +8,7 @@ use super::leaf_code::{ones_code, tail_shape};
 use super::leaf_clock_mixed::{mix_args, mix_body, mix_call, mix_enters, mix_slots};
 use super::leaf_clock_mixed_code::mix_audited;
 use super::leaf_scalars::{at, binary_by, binary_of, branch, close, combine, both_bits, enter, goes, goes_on, inner, missing,
-    load, mark, moved, neg_goes, one, ones_call, ones_hits, store, tail_call, tail_steps, tail_ticks,
+    load, mark, moved, neg_goes, one, ones_call, ones_hits, store, tail_call, tail_hits, tail_steps, tail_ticks,
     used_call, used_steps, used_ticks as proof_used_ticks, when};
 use super::leaf_walks::{goes_walks, literal, repeat, stores, walks_back, walks_goes, walks_run};
 use super::plain::*;
@@ -832,6 +832,19 @@ spec fn slots_end_receipt(l: Seq<u64>) -> Scan {
         ticks: 6 + tail_ticks(a,top,prefix) } }
 }
 
+// The branch at PC974 either loads the mask or executes the real
+// clock_tail call. Its receipt already includes the four argument pops.
+proof fn slots_end_receipt_bound(l: Seq<u64>)
+    requires l.len() == 19,
+    ensures 0 < slots_end_receipt(l).ticks <= if l[14] == 0 { 3int } else { 134int },
+{
+    if l[14] != 0 {
+        let (a, top, prefix) = (l[1], l[14], l[13]);
+        assert(0 <= tail_hits(a, prefix) <= 3);
+        assert(69 <= tail_ticks(a, top, prefix) <= 128);
+    }
+}
+
 #[verifier::spinoff_prover]
 proof fn slots_end(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
     -> (out: (Plain,Plain))
@@ -846,12 +859,15 @@ proof fn slots_end(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used
             || out.0.pc == 984 && at(fs,out.0,0) == Kind::Finish)
         &&& out.0.turn(fs,bytes) == Turn::Go(out.1)
         &&& out.1 == leaves(p,r.value,p.paid+r.ticks)
+        &&& out.1.paid-p.paid == r.ticks
+        &&& 0 < out.1.paid-p.paid <= if p.l[14] == 0 { 3int } else { 134int }
     }),
 {
     reveal(slots_ones_code);
     reveal(slots_top_code);
     reveal(slots_single_code);
     reveal(accum_code);
+    slots_end_receipt_bound(p.l);
     let z = Words::Empty;
     let (sel,a,top,prefix) = (p.l[0],p.l[1],p.l[14],p.l[13]);
     let arg = load(fs,bytes,p,14);
@@ -899,6 +915,38 @@ spec fn slots_accum_receipt(l: Seq<u64>) -> Scan {
     slots_end_receipt(z.update(0,v)).after(32*n+31+(5*h) as nat,55*n+46+7*h)
 }
 
+// The walk counts only rounds that pass the continue test. The selected
+// tail is independent of the accumulation because slot 14 is untouched.
+proof fn slots_accum_walk_bound(l: Seq<u64>, cap: nat)
+    requires l.len() == 19,
+    ensures ({
+        let (z,n) = slots_accum_walk(l,cap);
+        z.len() == 19 && z[14] == l[14] && n <= cap
+    }),
+    decreases cap,
+{
+    if cap > 0 && l[13] >= l[17] {
+        let next = slots_accum_round_state(l);
+        assert(next.len() == 19 && next[14] == l[14]);
+        slots_accum_walk_bound(next,(cap-1) as nat);
+    }
+}
+
+// 55 per continuing round, 8 for the exiting test, 4 loads, the
+// existing clock_ones charge (33 + 7*h), and 1 to store its result.
+proof fn slots_accum_receipt_bound(l: Seq<u64>)
+    requires l.len() == 19,
+    ensures 0 < slots_accum_receipt(l).ticks <= if l[14] == 0 { 3535int } else { 3666int },
+{
+    slots_accum_walk_bound(l,63);
+    let (z,n) = slots_accum_walk(l,63);
+    let h = ones_hits(z[2],z[8],z[9]);
+    let finish = z.update(0,accum_bits(z[0],z[2],z[8],z[9]));
+    assert(finish[14] == l[14]);
+    assert(0 <= h <= 3 && n <= 63);
+    slots_end_receipt_bound(finish);
+}
+
 /// The multi-slot accumulation arm independently reaches 84's actual
 /// final Return/Finish, using the checked clock_ones and clock_tail leaves.
 #[verifier::spinoff_prover]
@@ -916,9 +964,12 @@ proof fn slots_accum_returns(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: u
             || out.0.pc == 984 && at(fs,out.0,0) == Kind::Finish)
         &&& out.0.turn(fs,bytes) == Turn::Go(out.1)
         &&& out.1 == leaves(p,r.value,p.paid+r.ticks)
+        &&& out.1.paid-p.paid == r.ticks
+        &&& 0 < out.1.paid-p.paid <= if p.l[14] == 0 { 3535int } else { 3666int }
     }),
 {
     reveal(slots_ones_code);
+    slots_accum_receipt_bound(p.l);
     let call = slots_accum_to_ones(fs,bytes,p,neg);
     let (l,n) = slots_accum_walk(p.l,63);
     let e = Words::Empty;
@@ -963,6 +1014,8 @@ proof fn slots_accum_from_909(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: 
             || cut.pc == 984 && at(fs,cut,0) == Kind::Finish)
         &&& cut.turn(fs,bytes) == Turn::Go(q)
         &&& q == leaves(p,r.value,p.paid+r.ticks)
+        &&& q.paid-p.paid == r.ticks
+        &&& 0 < q.paid-p.paid <= if p.l[14] == 0 { 3554int } else { 3685int }
         &&& q.h == p.h && q.used == p.used
     }),
 {
@@ -971,6 +1024,7 @@ proof fn slots_accum_from_909(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: 
     let ready = slots_accum_gate(fs,bytes,p,neg);
     let out = slots_accum_returns(fs,bytes,ready,neg,used);
     let r = slots_accum_receipt(p.l);
+    assert(ready.l == p.l && ready.paid == p.paid+19);
     assert(r.steps > 0);
     let prior = (r.steps-1) as nat;
     goes_walks(fs,bytes,p,11,ready);
