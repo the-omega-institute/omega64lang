@@ -20,6 +20,7 @@ mod meter;
 
 use omega64lang_core::audit_rules::{compare_next, first_difference};
 use omega64lang_core::procedure::ARTIFACT_LIMIT;
+use omega64lang_core::procedure_render::RuntimeRun;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -31,7 +32,7 @@ fn compare(subject: &str, expected: &[u8], actual: &[u8]) -> Result<(), String> 
     compare_at(subject, expected, actual, 1, &mut cursor, actual.len())
 }
 
-// verus-boundary d4985621fc664c359d010f23e9d0c1a2ef1a7402719f5e63d8ef38e2ddcd1c86 调用同一首差判据，匹配后推进游标，拒绝时保留分段 EOF 和完整文件坐标。
+// verus-boundary ad17276dc3691b2dfe42de1193c89b063080bc56666d93b4e19acf7ed7549d26 调用同一首差判据，匹配后推进游标，拒绝时保留分段 EOF 和完整文件坐标。
 fn compare_at(
     subject: &str,
     expected: &[u8],
@@ -48,18 +49,26 @@ fn compare_at(
         },
         Err(first) => first,
     };
+    Err(comparison_error(subject, expected, actual, start_line, offset, end, first))
+}
+
+// verus-boundary a820196c473e16c4624f9c32f5cc2968008524d059142a8c4ea6fc5c7e86532f 将核心定位的首差转换为原行号、文件坐标和 EOF 文本。
+fn comparison_error(
+    subject: &str, expected: &[u8], actual: &[u8], start_line: usize,
+    offset: usize, end: usize, first: usize,
+) -> String {
     let line = start_line
         + expected[..first]
             .iter()
             .filter(|&&byte| byte == b'\n')
             .count();
-    Err(byte_mismatch(
+    byte_mismatch(
         subject,
         line,
         offset + first,
         expected.get(first).copied(),
         actual[offset..end].get(first).copied(),
-    ))
+    )
 }
 
 // verus-boundary a2e16cbbb68fed14b4c8090f08dd4a1e3111c6565f1be0c9f6e8c4cf07846dc2 格式化已定位的行号、字节和 EOF 诊断。
@@ -469,8 +478,8 @@ fn check_stops(methods: &str, calls: &[&str]) -> Result<(), String> {
 }
 
 // Recognize the generator's standalone boundary lines, not arbitrary Rust.
-// verus-boundary 86f6847f45a1a0e0c9002519e1e1d83024a14b1875c3cf6d443b4e03894890de 主机逐段转换运行时及宿主边界，将数值函数、结构、方法和入口包装连续核对到用户区，输出首差。
-fn check_runtime(prefix: &[u8]) -> Result<(), String> {
+// verus-boundary ce3d5acb4d53493aae80cfe1f46e7c7860dfa8e050706586616f528819b01424 保留前序宿主投影和比较，将同次 run 缓冲和原坐标交还核心做末段比较。
+fn prepare_runtime(prefix: &[u8]) -> Result<RuntimeRun, String> {
     // The bootstrap shares the numeric methods up to the business-only row wrapper.
     let proved = omega64lang_core::business_runtime::proved_prefix()?;
     let numeric = omega64lang_core::business_runtime::bootstrap_numeric_prefix(proved.as_bytes())
@@ -538,8 +547,22 @@ fn check_runtime(prefix: &[u8]) -> Result<(), String> {
         compare_at(subject, text.as_bytes(), prefix, line, &mut at, last)?;
         line += text.lines().count();
     }
-    let run = project_run(binary)?;
-    compare_at("program.rs H::run", &run, prefix, line, &mut at, prefix.len())
+    Ok(RuntimeRun { line, start: at, bytes: project_run(binary)? })
+}
+
+// verus-boundary 81f9339b7fa7f76103d6b64b9bcfd89f0e5749a7ee2ecb64c14b8d529b6b3741 用末段原比较位置格式化宿主首错。
+fn runtime_run_error(prefix: &[u8], run: &RuntimeRun, first: usize) -> String {
+    if run.start > prefix.len() {
+        return format!("program.rs: byte {}: missing or ambiguous runtime method boundaries", run.start);
+    }
+    comparison_error("program.rs H::run", &run.bytes, prefix, run.line, run.start, prefix.len(), first)
+}
+
+#[cfg(test)]
+fn check_runtime(prefix: &[u8]) -> Result<(), String> {
+    let run = prepare_runtime(prefix)?;
+    omega64lang_core::procedure_render::compare_runtime_run(prefix, &run)
+        .map_err(|first| runtime_run_error(prefix, &run, first))
 }
 
 // verus-boundary 740fd9730144c2267ef86d4f94d87e06e47a8d7a78f6da5f01143204e08209aa 解析同一源码并定位用户区，把完整文件和分割位置交给联合审计。
