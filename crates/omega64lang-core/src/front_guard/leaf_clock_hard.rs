@@ -2779,67 +2779,64 @@ proof fn trial_sweep_walk(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, used: u
     q
 }
 
-/// Enter 90 and run its independent restoring-trial sweep to PC121 or PC132.
+/// Run the independent restoring-trial sweep inside the selected trial frame.
 #[verifier::spinoff_prover]
-proof fn trial_call_prefix(fs: Seq<Function>, bytes: Seq<u8>, trial: usize, neg: usize, used: usize,
-    p: Plain, x: Words, a: u64, b: u64, count: u64) -> (q: Plain)
-    requires trial_start_code(fs,trial,neg), final_scan_code(fs,trial,neg,used), calls(fs,p,trial),
-        p.x == Words::Put(count, Box::new(Words::Put(b, Box::new(Words::Put(a, Box::new(x)))))),
+proof fn trial_sweep_from_entry(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, used: usize,
+    entry: Plain) -> (q: Plain)
+    requires trial_start_code(fs, entry.id, neg), final_scan_code(fs, entry.id, neg, used),
+        entry.pc == 0, entry.x == Words::Empty, entry.l.len() == 14,
+        forall |i: int| 3 <= i < 14 ==> #[trigger] entry.l[i] == 0,
+        0 <= entry.depth, entry.depth + entry.id < 128,
     ensures ({
-        let (r, stop) = trial_sweep(trial_start_mask(a,b,count),a,b,count < 4);
-        let n = 1 + trial_setup_steps(a,b,count) + r.steps;
-        let t = 3 + trial_start_cost(a,b,count) + r.ticks;
-        &&& p.run(fs,bytes,n) == Turn::Go(q)
-        &&& q == inner(p,trial,x,if stop { 121 } else { 132 },
+        let (a, b, count) = (entry.l[0], entry.l[1], entry.l[2]);
+        let (r, stop) = trial_sweep(trial_start_mask(a, b, count), a, b, count < 4);
+        let n = trial_setup_steps(a, b, count) + r.steps;
+        let t = trial_start_cost(a, b, count) + r.ticks;
+        &&& entry.run(fs, bytes, n) == Turn::Go(q)
+        &&& q == moved(entry, if stop { 121 } else { 132 },
             if stop { one(65280) } else { Words::Empty }, q.l, t)
         &&& q.l.len() == 14 && q.l[0] == a && q.l[1] == b && q.l[2] == count && q.l[8] == r.value
         &&& if stop { r.value == 65280 && at(fs,q,0) == Return } else { q.l[9] == 0 }
     }),
 {
-    reveal(trial_start_code);
-    let args = seq![a,b,count];
-    let l = seq![a,b,count,0,0,0,0,0,0,0,0,0,0,0];
-    assert(top(p.x,3) == Some((args,x))) by {
-        reveal_with_fuel(top,4);
-        assert(top(p.x,3)->Some_0.0 =~= args);
-    }
-    let entry = enter(fs,bytes,p,x,trial,args,l);
-    assert(entry.depth + trial <= p.depth + p.id);
+    let (a, b, count) = (entry.l[0], entry.l[1], entry.l[2]);
     let head = trial_setup(fs,bytes,neg,entry);
-    let n = 1 + trial_setup_steps(a,b,count);
-    goes_on(fs,bytes,p,1,entry,trial_setup_steps(a,b,count),head);
-    goes_walks(fs,bytes,p,n,head);
-    walks_run(fs,bytes,p,n,head);
+    let n = trial_setup_steps(a,b,count);
+    goes_walks(fs,bytes,entry,n,head);
+    walks_run(fs,bytes,entry,n,head);
     let q = trial_sweep_walk(fs,bytes,neg,used,head);
     let (r,_) = trial_sweep(trial_start_mask(a,b,count),a,b,count < 4);
-    p.chain(fs,bytes,n,head,r.steps);
+    entry.chain(fs,bytes,n,head,r.steps);
     q
 }
 
-/// Start at the selected call of clock_trials and follow the actual count dispatch.
+/// Follow the actual count dispatch from the initialized trial frame.
 #[verifier::spinoff_prover]
-pub(super) proof fn trial_call_returns(fs: Seq<Function>, bytes: Seq<u8>,
+proof fn trial_body_returns(fs: Seq<Function>, bytes: Seq<u8>,
     ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
-    guard: usize, inc: usize, reader: usize, board: usize,
-    p: Plain, x: Words, a: u64, b: u64, count: u64) -> (out: (Plain, Plain, nat))
+    guard: usize, inc: usize, reader: usize, board: usize, p: Plain) -> (out: (Plain, Plain, nat))
     requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
-        crate::procedure::valid_program(fs, ops), calls(fs, p, trial),
-        p.x == Words::Put(count, Box::new(Words::Put(b, Box::new(Words::Put(a, Box::new(x)))))),
+        crate::procedure::valid_program(fs, ops),
+        p.id == trial, p.pc == 0, p.x == Words::Empty, p.l.len() == 14, p.rest is Above,
+        forall |i: int| 3 <= i < 14 ==> #[trigger] p.l[i] == 0,
+        0 <= p.depth, p.depth + p.id < 128,
     ensures ({
         let (cut, q, steps) = out;
-        &&& steps > 0 && p.run(fs, bytes, (steps - 1) as nat) == Turn::Go(cut)
+        &&& steps > 0
+        &&& p.run(fs, bytes, (steps - 1) as nat) == Turn::Go(cut)
         &&& p.run(fs, bytes, steps) == Turn::Go(q)
         &&& cut.id == trial && (cut.pc == 121 && at(fs, cut, 0) == Return
             || cut.pc == 177 && at(fs, cut, 0) == Finish)
         &&& cut.turn(fs, bytes) == Turn::Go(q)
-        &&& q.x is Put && q == gave(p, q.x->Put_0, x, q.paid)
+        &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
     }),
 {
     reveal(clock_graph);
     reveal(trial_graph);
-    let end = trial_call_prefix(fs, bytes, trial, neg, used_at(fs, trial), p, x, a, b, count);
+    let (a, b, count) = (p.l[0], p.l[1], p.l[2]);
+    let end = trial_sweep_from_entry(fs, bytes, neg, used_at(fs, trial), p);
     let (first, stop) = trial_sweep(trial_start_mask(a, b, count), a, b, count < 4);
-    let before = 1 + trial_setup_steps(a, b, count) + first.steps;
+    let before = trial_setup_steps(a, b, count) + first.steps;
     if stop {
         let q = returned(fs, bytes, end, 65280);
         assert(end.turn(fs, bytes) == Turn::Go(q)) by { reveal_with_fuel(goes, 2); }
@@ -2848,7 +2845,6 @@ pub(super) proof fn trial_call_returns(fs: Seq<Function>, bytes: Seq<u8>,
         return (end, q, before + 1);
     }
 
-    assert(end.depth + trial <= p.depth + p.id);
     let (cut, q, remaining) = if count < 4 {
         trial_slots_graph_returns(fs, bytes, ops, clock, neg, word, trial, guard, inc, reader, board, end)
     } else {
@@ -2861,6 +2857,94 @@ pub(super) proof fn trial_call_returns(fs: Seq<Function>, bytes: Seq<u8>,
     p.chain(fs, bytes, before, end, (remaining - 1) as nat);
     p.chain(fs, bytes, before, end, remaining);
     (cut, q, before + remaining)
+}
+
+/// The original clock_trials frame reaches its first return with its caller saved.
+#[verifier::spinoff_prover]
+pub(super) proof fn trial_call_returns(fs: Seq<Function>, bytes: Seq<u8>,
+    ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
+    guard: usize, inc: usize, reader: usize, board: usize,
+    p: Plain, x: Words, a: u64, b: u64, count: u64) -> (out: (Plain, Plain, nat))
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        crate::procedure::valid_program(fs, ops), calls(fs, p, trial),
+        p.x == Words::Put(count, Box::new(Words::Put(b, Box::new(Words::Put(a, Box::new(x)))))),
+    ensures ({
+        let (cut, q, steps) = out;
+        &&& steps > 1 && p.turn(fs, bytes) is Go
+        &&& super::fence::stays(fs, bytes, p.turn(fs, bytes)->Go_0,
+            (steps - 2) as nat, p.depth + 1, trial, -1)
+        &&& p.run(fs, bytes, (steps - 1) as nat) == Turn::Go(cut)
+        &&& p.run(fs, bytes, steps) == Turn::Go(q)
+        &&& cut.id == trial && cut.depth == p.depth + 1
+        &&& (cut.pc == 121 && at(fs, cut, 0) == Return || cut.pc == 177 && at(fs, cut, 0) == Finish)
+        &&& cut.turn(fs, bytes) == Turn::Go(q)
+        &&& q.x is Put && q == gave(p, q.x->Put_0, x, q.paid)
+    }),
+{
+    reveal(clock_graph);
+    reveal(trial_graph);
+    reveal(trial_start_code);
+    reveal(proper_scan_code);
+    let args = seq![a, b, count];
+    let l = seq![a, b, count, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert(top(p.x, 3) == Some((args, x))) by {
+        reveal_with_fuel(top, 4);
+        assert(top(p.x, 3)->Some_0.0 =~= args);
+    }
+    let entry = enter(fs, bytes, p, x, trial, args, l);
+    assert(entry.depth + trial <= p.depth + p.id);
+    let shadow = Plain { rest: super::fence::stopping_parent(entry.rest, 0, trial, 177), ..entry };
+    let (shadow_cut, end, steps) =
+        trial_body_returns(fs, bytes, ops, clock, neg, word, trial, guard, inc, reader, board, shadow);
+    let (cut, q) = super::fence::first_return_from_shadow(fs, bytes, entry, 177, steps, end);
+    assert(shadow_cut == (Plain { rest: super::fence::stopping_parent(cut.rest, 0, trial, 177), ..cut }));
+    goes_walks(fs, bytes, p, 1, entry);
+    walks_run(fs, bytes, p, 1, entry);
+    assert(p.turn(fs, bytes) == Turn::Go(entry)) by { reveal_with_fuel(goes, 2); }
+    p.chain(fs, bytes, 1, entry, (steps - 1) as nat);
+    p.chain(fs, bytes, 1, entry, steps);
+    (cut, q, 1 + steps)
+}
+
+/// Bind the available fuel for the actual clock_trials call to its checked trace.
+#[verifier::spinoff_prover]
+pub(super) proof fn trial_call_fuel(fs: Seq<Function>, bytes: Seq<u8>,
+    ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
+    guard: usize, inc: usize, reader: usize, board: usize, p: Plain, x: Words,
+    a: u64, b: u64, count: u64, total: int) -> (out: (Plain, Plain, nat, Option<(nat, Plain, Plain)>))
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        crate::procedure::valid_program(fs, ops), calls(fs, p, trial), p.paid <= total,
+        p.x == Words::Put(count, Box::new(Words::Put(b, Box::new(Words::Put(a, Box::new(x)))))),
+    ensures ({
+        let (cut, q, n, unpaid) = out;
+        &&& n > 1 && p.turn(fs, bytes) is Go
+        &&& super::fence::stays(fs, bytes, p.turn(fs, bytes)->Go_0, (n - 2) as nat, p.depth + 1, trial, -1)
+        &&& p.run(fs, bytes, (n - 1) as nat) == Turn::Go(cut)
+        &&& p.run(fs, bytes, n) == Turn::Go(q)
+        &&& cut.id == trial && cut.depth == p.depth + 1
+        &&& (cut.pc == 121 && at(fs, cut, 0) == Return || cut.pc == 177 && at(fs, cut, 0) == Finish)
+        &&& cut.turn(fs, bytes) == Turn::Go(q)
+        &&& q.x is Put && q == gave(p, q.x->Put_0, x, q.paid)
+        &&& match unpaid {
+            None => q.paid <= total,
+            Some((k, before, after)) => {
+                &&& total < q.paid && k < n
+                &&& p.run(fs, bytes, k) == Turn::Go(before)
+                &&& before.turn(fs, bytes) == Turn::Go(after)
+                &&& before.paid <= total < after.paid
+                &&& forall |i: nat| i <= k ==> {
+                    let step = #[trigger] p.run(fs, bytes, i);
+                    &&& step is Go && step->Go_0.paid <= total
+                }
+            },
+        }
+    }),
+{
+    let (cut, q, n) = trial_call_returns(fs, bytes, ops, clock, neg, word, trial, guard,
+        inc, reader, board, p, x, a, b, count);
+    let unpaid = if q.paid <= total { None }
+        else { Some(super::replay_link::first_unaffordable(fs, bytes, p, n, q, total)) };
+    (cut, q, n, unpaid)
 }
 
 }

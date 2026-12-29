@@ -517,6 +517,43 @@ proof fn totals(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, n: nat)
     }
 }
 
+/// The first instruction whose charge does not fit the remaining fuel.
+#[verifier::spinoff_prover]
+pub(super) proof fn first_unaffordable(fs: Seq<Function>, bytes: Seq<u8>, p: Plain,
+    n: nat, final_state: Plain, total: int) -> (out: (nat, Plain, Plain))
+    requires p.run(fs, bytes, n) == Turn::Go(final_state), p.paid <= total < final_state.paid,
+    ensures ({
+        let (k, before, after) = out;
+        &&& k < n
+        &&& p.run(fs, bytes, k) == Turn::Go(before)
+        &&& before.turn(fs, bytes) == Turn::Go(after)
+        &&& before.paid <= total < after.paid
+        &&& forall |i: nat| i <= k ==> {
+            let step = #[trigger] p.run(fs, bytes, i);
+            &&& step is Go && step->Go_0.paid <= total
+        }
+    }),
+    decreases n,
+{
+    reveal_with_fuel(Plain::run, 2);
+    assert(n > 0);
+    let next = p.turn(fs, bytes)->Go_0;
+    assert(p.turn(fs, bytes) == Turn::Go(next));
+    if next.paid > total { return (0, p, next); }
+
+    let rest = (n - 1) as nat;
+    let (k, before, after) = first_unaffordable(fs, bytes, next, rest, final_state, total);
+    assert forall |i: nat| i <= k + 1 implies {
+        let step = #[trigger] p.run(fs, bytes, i);
+        &&& step is Go && step->Go_0.paid <= total
+    } by {
+        if i > 0 {
+            assert(p.run(fs, bytes, i) == next.run(fs, bytes, (i - 1) as nat));
+        }
+    }
+    (k + 1, before, after)
+}
+
 /// The transfer. Nothing is assumed about the outcome on the runtime heap.
 pub(super) proof fn mode_carry(fs: Seq<Function>, bytes: Seq<u8>, total: int, a: ModeMachine, p: Plain, n: nat)
     requires mode_poised(fs, total, a, p), p.fits(fs, bytes, n), match p.run(fs, bytes, n) {
