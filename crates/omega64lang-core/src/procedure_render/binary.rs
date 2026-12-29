@@ -661,6 +661,179 @@ pub(super) proof fn indexed_first_mode(fs: Seq<Function>, bytes: Seq<u8>, files:
     (v, w, o, states)
 }
 
+pub(super) open spec fn ordinary_guard_shape(fs: Seq<Function>, id: usize) -> bool {
+    let code = fs[id as int].code@;
+    &&& id < fs.len() && 8 < code.len() <= usize::MAX
+    &&& code[0].kind == Kind::Op(27)
+    &&& code[1].kind == Kind::Local(crate::control::Local::Push(3))
+    &&& code[2].kind == Kind::Op(10)
+    &&& code[3].kind == Kind::If(8)
+    &&& code[8].kind == Kind::Op(27)
+}
+
+pub(super) open spec fn ordinary_guard_sites(fs: Seq<Function>, bytes: Seq<u8>,
+    files: Output, id: usize) -> bool {
+    exists |p: Positions| #[trigger] p.located(fs, bytes, id, files)
+        && p.at[1].live && p.at[2].live && p.at[3].live && p.at[8].live
+        && p.emit[1] && p.emit[2] && p.emit[3] && p.emit[8]
+        && files.rust.subrange(p.at[1].out.rust.len() as int, p.at[2].out.rust.len() as int)
+            == crate::control::local_statement(crate::control::Local::Push(3))
+        && files.rust.subrange(p.at[2].out.rust.len() as int, p.at[3].out.rust.len() as int)
+            == b"h.op("@ + decimal(10) + b");\n"@
+        && files.rust.subrange(p.at[3].out.rust.len() as int, p.at[4].out.rust.len() as int)
+            == b"if h.take()!=0{\n"@
+        && files.rust.subrange(p.at[8].out.rust.len() as int, p.at[9].out.rust.len() as int)
+            == b"h.op("@ + decimal(27) + b");\n"@
+}
+
+#[verifier::spinoff_prover]
+proof fn index_ordinary_guard(fs: Seq<Function>, bytes: Seq<u8>, files: Output, id: usize)
+    requires render::indexed(fs, bytes, files), ordinary_guard_shape(fs, id),
+        procedure::valid_program(fs, PRIMITIVES@),
+    ensures ordinary_guard_sites(fs, bytes, files, id),
+{
+    let code = fs[id as int].code@;
+    assert(procedure::valid_function(fs, PRIMITIVES@, id as int));
+    assert(render::has_positions(fs, bytes, files, id));
+    let p = choose |p: Positions| #[trigger] p.located(fs, bytes, id, files);
+    assert(p.at[0].live);
+    render::flow::follow(p, fs, bytes, files, id, 0, 1);
+    render::flow::follow(p, fs, bytes, files, id, 1, 2);
+    render::flow::follow(p, fs, bytes, files, id, 2, 3);
+    render::flow::follow(p, fs, bytes, files, id, 3, 8);
+    render::flow::emitted(p, fs, bytes, files, id, 1);
+    render::flow::emitted(p, fs, bytes, files, id, 2);
+    render::flow::emitted(p, fs, bytes, files, id, 3);
+    render::flow::emitted(p, fs, bytes, files, id, 8);
+    assert(interval(p.at[1], code[1], bytes, true, p.at[2], files));
+    assert(interval(p.at[2], code[2], bytes, true, p.at[3], files));
+    assert(interval(p.at[3], code[3], bytes, true, p.at[4], files));
+    assert(interval(p.at[8], code[8], bytes, true, p.at[9], files));
+    assert(ordinary_guard_sites(fs, bytes, files, id));
+}
+
+// The physical view has no K5 origins or recording receipts. Construct its
+// three successful successors and the corresponding value-only VM edges.
+#[verifier::spinoff_prover]
+pub(super) proof fn indexed_ordinary_guard(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    first: Seq<RowPoint>, initial: relay::HStateProjection)
+    -> (out: (Seq<RowPoint>, Seq<relay::HStateProjection>))
+    requires render::indexed(fs, bytes, files), crate::front_guard::vm_prefix(fs, bytes, first),
+        first.len() == 2, ordinary_guard_shape(fs, first[1].active.id),
+        first[1].active.id == first[0].active.id,
+        first[1].active.vm.frame == (crate::control::ReplayFrame { pc: 1, base: 0, depth: 1 }),
+        first[1].active.vm.stack == seq![ReplayWord { value: 0, origin: None }],
+        first[1].active.vm.fuel == 499999995,
+        initial.mode == 0 && initial.fault == 0,
+        initial.stack == seq![0u64] && initial.fuel == first[1].active.vm.fuel,
+    ensures ({
+        let (v, h) = out;
+        &&& v.len() == 5 && v.take(2) == first && h.len() == 4 && h[0] == initial
+        &&& crate::front_guard::vm_prefix(fs, bytes, v)
+        &&& ordinary_guard_sites(fs, bytes, files, first[1].active.id)
+        &&& v[2].active.vm.frame.pc == 2 && v[3].active.vm.frame.pc == 3
+        &&& v[4].active.vm.frame.pc == 8 && v[4].active.kind(fs) == Kind::Op(27)
+        &&& h[1] == (relay::HStateProjection { stack: seq![0u64, 3u64], fuel: 499999994, ..initial })
+        &&& h[2] == (relay::HStateProjection { stack: seq![0u64], fuel: 499999990, ..initial })
+        &&& h[3] == (relay::HStateProjection { stack: Seq::empty(), fuel: 499999989, ..initial })
+        &&& render::local_effect(fs, v[1], v[2])
+        &&& render::physical_binary(10, h[1].stack, h[1].fuel, h[2].stack, h[2].fuel, h[2].fault)
+        &&& render::flow::action(fs, v[3], v[4])
+        &&& v[4].active.vm.stack.len() == 0
+        &&& forall |i: int| 0 <= i < 4 ==> {
+            let q = #[trigger] v[i+1];
+            &&& values(q.active.vm.stack) == h[i].stack && q.active.vm.fuel == h[i].fuel
+            &&& q.active.id == v[1].active.id && q.active.slots == v[1].active.slots
+            &&& q.active.vm.frame.base == 0 && q.active.vm.frame.depth == 1
+            &&& q.callers == v[1].callers && q.heaps == v[1].heaps && q.files == v[1].files
+        }
+    }),
+{
+    let q = first[1];
+    let a = q.active;
+    let id = a.id;
+    index_ordinary_guard(fs, bytes, files, id);
+
+    let push = crate::control::Local::Push(3);
+    let added = ReplayState {
+        stack: crate::control::local_stack(push, a.vm.stack, a.slots),
+        fuel: (a.vm.fuel - 1) as usize, ..a.vm
+    };
+    let at_eq = ReplayState { frame: crate::control::ReplayFrame { pc: 2, ..a.vm.frame }, ..added };
+    let cmp = RowPoint { active: crate::front_guard::RowFrame { vm: at_eq, ..a }, ..q };
+    assert(added.stack =~= seq![ReplayWord { value: 0, origin: None }, ReplayWord { value: 3, origin: None }]);
+    assert(crate::control::local_slots(push, a.vm.stack, a.slots) == a.slots);
+    assert(q.data_done(fs, bytes, cmp, added));
+    assert(procedure::step_result::<()>(fs, id as int, added, at_eq, Ok(ReplayProgress::Moved)));
+    assert(q.vm_step(fs, bytes, cmp));
+    crate::control::local_correspondence(push, push, a.vm.stack, a.slots, 0, a.vm.fuel);
+    assert(render::local_effect(fs, q, cmp));
+
+    crate::audit_rules::numeric_row(10);
+    let operands = at_eq.stack;
+    let value = if operands[operands.len() - 2].value == operands.last().value { 1u64 } else { 0u64 };
+    let compared = ReplayState {
+        stack: operands.take(operands.len() - 2).push(ReplayWord { value, origin: None }),
+        fuel: (at_eq.fuel - 4) as usize, ..at_eq
+    };
+    let at_if = ReplayState { frame: crate::control::ReplayFrame { pc: 3, ..a.vm.frame }, ..compared };
+    let test = RowPoint { active: crate::front_guard::RowFrame { vm: at_if, ..a }, ..q };
+    assert(value == 0);
+    assert(compared.stack =~= seq![ReplayWord { value: 0, origin: None }]);
+    assert(crate::audit_rules::word_result(10, at_eq.stack[0].value, at_eq.stack[1].value,
+        compared.stack.last().value));
+    assert(cmp.data_done(fs, bytes, test, compared));
+    assert(procedure::step_result::<()>(fs, id as int, compared, at_if, Ok(ReplayProgress::Moved)));
+    assert(cmp.vm_step(fs, bytes, test));
+
+    let kind = test.active.kind(fs);
+    let taken = at_if.stack.last().value != 0;
+    let edge = procedure::chosen(kind, taken);
+    let dst = crate::control::selected_pc(at_if.frame.pc, edge);
+    assert(!taken && dst == 8);
+    let at_cont = ReplayState {
+        frame: crate::control::ReplayFrame { pc: dst as usize, ..at_if.frame },
+        stack: at_if.stack.drop_last(),
+        fuel: (at_if.fuel - crate::control::replay_control_ticks(at_if.fuel, procedure::decoded(kind))) as usize,
+    };
+    let cont = RowPoint { active: crate::front_guard::RowFrame { vm: at_cont, ..a }, ..q };
+    assert(procedure::step_result::<()>(fs, id as int, at_if, at_cont, Ok(ReplayProgress::Moved)));
+    assert(test.vm_step(fs, bytes, cont));
+    render::flow::prove_action(fs, bytes, test, cont);
+
+    let v = first.push(cmp).push(test).push(cont);
+    let h = seq![initial, relay::stack_fuel_projection(initial, cmp),
+        relay::stack_fuel_projection(initial, test), relay::stack_fuel_projection(initial, cont)];
+    assert(values(added.stack) =~= seq![0u64, 3u64]);
+    assert(values(compared.stack) =~= seq![0u64]);
+    assert(values(at_cont.stack) =~= Seq::<u64>::empty());
+    assert(render::physical_binary(10, h[1].stack, h[1].fuel, h[2].stack, h[2].fuel, h[2].fault));
+    assert(v.take(2) =~= first);
+    assert(crate::front_guard::vm_entry(fs, v));
+    assert forall |i: int| 0 <= i < v.len()-1 implies #[trigger] v[i].vm_step(fs, bytes, v[i+1]) by {
+        if i == 0 {
+            assert(v[0] == first[0] && v[1] == first[1]);
+            assert(first[0].vm_step(fs, bytes, first[1]));
+        } else if i == 1 {
+            assert(v[1] == q && v[2] == cmp);
+        } else if i == 2 {
+            assert(v[2] == cmp && v[3] == test);
+        } else {
+            assert(v[3] == test && v[4] == cont);
+        }
+    }
+    assert forall |i: int| 0 <= i < 4 implies {
+        let p = #[trigger] v[i+1];
+        &&& values(p.active.vm.stack) == h[i].stack && p.active.vm.fuel == h[i].fuel
+        &&& p.active.id == q.active.id && p.active.slots == q.active.slots
+        &&& p.active.vm.frame.base == 0 && p.active.vm.frame.depth == 1
+        &&& p.callers == q.callers && p.heaps == q.heaps && p.files == q.files
+    } by {
+        if i == 0 { assert(values(q.active.vm.stack) =~= initial.stack); }
+    }
+    (v, h)
+}
+
 // The first append belongs to the child entered by main PC20. Carry that
 // saved caller through the original buf, Set, Get and Text before dispatch.
 #[verifier::spinoff_prover]
