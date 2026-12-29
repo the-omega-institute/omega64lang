@@ -32165,9 +32165,9 @@ impl RowTrace {
             &&& a.active.slots.len() == 8 && a.active.vm.stack.len() == a.active.vm.frame.base
             &&& a.heaps.len() > 0 && a.heaps.last().valid()
             &&& 0 < a.active.slots[2].value < a.heaps.last().words().len()
-            &&& blank_op(fs,neg,self.points[j+5].active.vm,self.points[j+6].active.vm)
+            &&& (self.column_add(fs,neg,j+5) || self.parse_line_numbers(fs))
         }),
-        ensures ({
+        ensures self.column_add(fs,neg,j+5), ({
             let a = self.points[j];
             let b = self.points[j+8];
             let h = a.heaps.last();
@@ -32192,6 +32192,11 @@ impl RowTrace {
         assert(call.heaps == a.heaps.push(h));
         assert(n == h.words()[a.active.slots[2].value as int].len());
         assert(call.active.vm.stack == s.push(arg(n as u64)));
+        // A recorded walk already supplies the Eq inside not. A projected
+        // walk selects that event from the actual call at PC45.
+        if !self.column_add(fs,neg,j+5) {
+            self.parse_line_neg(fs,bytes,t,j+2,neg);
+        }
         let e = self.points[j+3];
         assert(self.edge(fs,bytes,j+2));
         assert(call.call(fs,e) && e.active.id == neg);
@@ -32914,11 +32919,6 @@ impl RowTrace {
         if p == s.len() {
             assert(k == rows.len());
             self.parse_line_at(fs,bytes,t,s,start+12);
-            if !recorded {
-                self.ordinary(fs,bytes,t,start+12);
-                self.ordinary(fs,bytes,t,start+13);
-                self.parse_line_neg(fs,bytes,t,start+14,neg);
-            }
             self.parse_line_exit(fs,bytes,t,start+12,neg);
             assert(self.points.last() == self.points[start+20]);
             return;
@@ -46695,6 +46695,118 @@ impl RowTrace {
             assert(self.points[k] == v[120+k]);
         }
         end
+    }
+
+    // An empty table takes the skip at PC29. The local prefix need only
+    // reach PC38. If it also contains the next guard, use its actual edges.
+    #[verifier::spinoff_prover]
+    pub proof fn ordinary_walk_zero_skip(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,
+        path:DrivePath,scan:ParseLines,row:usize,s:Seq<u8>,cut:ParseLineCalls,p:int)
+        -> (line:ParseLine)
+        requires vm_prefix(fs,bytes,path.v), Self::ordinary_edges(fs,bytes,path.v,path.seg),
+            self.ordinary_walk_ready(fs,bytes,path.v,t),
+            cut == ParseLineCalls::at(path.v,cut.line),
+            cut.actual(fs,path.v,scan.line,scan.fields,cut.fields_back),
+            field_sites(fs,self.points[0].active.id,scan.line,scan.fields,row),
+            126 <= cut.line && cut.fields_back-120+4 <= self.ready.len(),
+            0 <= p < s.len() <= 524288, p == line_limit(s,p) || s[p] == 35, ({
+                let a = path.v[cut.line-2];
+                let l = a.active.slots;
+                &&& path.v[cut.line].active.id == self.points[0].active.id
+                &&& a.active.id == self.points[0].active.id && a.callers == self.points[0].callers
+                &&& a.active.vm.frame.pc == 17 && a.active.vm.stack.len() == a.active.vm.frame.base
+                &&& l.len() == 8 && l[3].value == p && l[2].value == t
+                &&& a.heaps.len() > 0 && t < a.heaps.last().words().len()
+                &&& token_bytes(&a.heaps.last(),l[0].value,s)
+            }),
+        ensures self.parse_line_scan(fs,scan,line), line.inc == cut.line-126,
+            line.store == cut.fields_back-120 && line.advance == line.store+4,
+            line.run.log.len() == 0 && line.run.stop == line_limit(s,p) && parse_skips_line(s,p), ({
+                let start = path.v[cut.line-2];
+                let z = path.v[cut.fields_back];
+                let skip = path.v[cut.fields_back+4];
+                let lf = line_limit(s,p);
+                let next = line.advance+5;
+                let more = lf+1 < s.len();
+                let end = if more {next+11} else {next+12};
+                &&& self.points[line.store] == z && self.points[line.advance] == skip
+                &&& skip.active.vm.frame.pc == 38 && skip.active.id == start.active.id
+                &&& skip.callers == start.callers && skip.active.vm.stack.len() == skip.active.vm.frame.base
+                &&& skip.active.slots.len() == 8 && skip.active.slots[2].value == t
+                &&& skip.active.slots[5].value == lf && skip.active.slots[6] == z.active.vm.stack.last()
+                &&& skip.heaps == z.heaps.push(z.heaps.last()) && skip.heaps.last() == z.heaps.last()
+                &&& skip.heaps.last().valid() && 0 < t < skip.heaps.last().words().len()
+                &&& skip.heaps.last().words()[skip.active.slots[6].value as int]@.len() == 0
+                &&& end <= self.ready.len() ==> {
+                    let head = path.v[120+next];
+                    let dst = path.v[120+end];
+                    &&& self.points[next] == head && self.points[end] == dst
+                    &&& self.column_add(fs,skip.active.id,line.advance+2)
+                    &&& self.ordinary_walk_guard_events(fs,next)
+                    &&& head.active.vm.frame.pc == 4 && head.active.slots[3].value == lf+1
+                    &&& head.active.id == skip.active.id && head.callers == skip.callers
+                    &&& head.heaps == skip.heaps && head.active.slots[2].value == t
+                    &&& head.active.slots.len() == 8
+                    &&& head.active.vm.stack.len() == head.active.vm.frame.base
+                    &&& dst.active.vm.frame.pc == if more {13usize} else {43usize}
+                    &&& dst.active.id == head.active.id && dst.callers == head.callers
+                    &&& dst.active.slots == head.active.slots && dst.active.vm.stack == head.active.vm.stack
+                    &&& dst.active.vm.frame.base == head.active.vm.frame.base
+                    &&& dst.heaps.last() == skip.heaps.last()
+                }
+            }),
+    {
+        reveal(RowTrace::ordinary_walk_ready);
+        reveal(RowTrace::ordinary_operations);
+        reveal(field_sites);
+        reveal(parse_loop_code);
+        reveal(front_execution);
+        let v = path.v;
+        let id = self.points[0].active.id;
+        let start = v[cut.line-2];
+        let src = start.active.slots[0].value;
+        let (run,field) = cut.ordinary_walk_zero_fields(fs,bytes,path,scan.line,scan.fields,row,s,p);
+        let head = self.ordinary_walk_scan_at(fs,bytes,t,v,scan,row,s,cut.fields_back,cut,run,field);
+        let line = ParseLine { advance: head.store+4, ..head };
+        reveal(RowTrace::parse_line_scan);
+        assert(self.parse_line_scan(fs,scan,line));
+        self.parse_line_decide(fs,bytes,t,row,s,p,scan,line);
+        reveal(parse_skips_line);
+        let j = line.store;
+        let skip = self.points[line.advance];
+        let z = self.points[j];
+        assert(z == v[cut.fields_back] && skip == v[cut.fields_back+4]);
+        assert(skip.active.vm.frame.pc == 38);
+        // The Len at PC28 appends a read-only heap snapshot. Bind the
+        // source and the empty table to that snapshot before advancing.
+        let frame = crate::control::values(start.active.slots);
+        let table = z.active.vm.stack.last().value;
+        line.ret.resume_table(fs,id,scan.line,scan.fields,row,frame,run,table,
+            z.active.vm,z.active.slots,&start.heaps.last(),s,src,p);
+        assert(dispatch(fs[id as int].code@,frame,run.stop,table,false,scan.line,scan.fields,row));
+        self.ordinary(fs,bytes,t,j);
+        self.read_table(fs,bytes,t,j+1,6);
+        let len = self.points[j+2];
+        assert(len.heaps == z.heaps && len.active.vm.stack.len() == len.active.vm.frame.base+1);
+        self.pad_len(fs,bytes,t,j+2);
+        assert(self.edge(fs,bytes,j+2) && len.moved(fs,bytes,self.points[j+3],self.ready[j+2]));
+        assert(self.points[j+3].active.vm.stack.last().value == 0);
+        assert(self.edge(fs,bytes,j+3));
+        assert(self.points[j+3].moved(fs,bytes,skip,self.ready[j+3]));
+        assert(skip.heaps == z.heaps.push(z.heaps.last()) && token_bytes(&skip.heaps.last(),src,s));
+        let next = line.advance+5;
+        let more = line_limit(s,p)+1 < s.len();
+        let end = if more {next+11} else {next+12};
+        if end <= self.ready.len() {
+            self.parse_line_pair(fs,bytes,t,line.advance);
+            self.parse_line_advance(fs,bytes,t,line.advance);
+            let neg = called_at(fs,id,9);
+            self.parse_line_tests(fs,bytes,t,next,neg);
+            self.parse_line_guard(fs,bytes,t,next,neg,s.len());
+            reveal(RowTrace::ordinary_walk_guard_events);
+            assert(self.points[next] == v[120+next] && self.points[end] == v[120+end]);
+        }
+        line
     }
 
     // Continue the same parse activation from the actual field return.
