@@ -425,7 +425,8 @@ proof fn launch_control_edge(fs: Seq<Function>, bytes: Seq<u8>, a: ModeMachine, 
         a.segment.shaped(), heaps.len() > 0, heaps.last().valid(),
         valid_program(fs, PRIMITIVES@), mode_turn(fs, bytes, a, b, moved()),
         matches!(a.launch_point(heaps).active.kind(fs),
-            Kind::Call(_) | Kind::Finish | Kind::If(_) | Kind::Loop | Kind::Break(_)),
+            Kind::Call(_) | Kind::Finish | Kind::If(_) | Kind::Loop | Kind::Break(_)
+            | Kind::End(Some(0)) | Kind::End(Some(4))),
         a.launch_point(heaps).active.kind(fs) == Kind::Finish ==> ({
             let p = a.callers.last();
             &&& a.callers.len() > 0 && p.id < fs.len()
@@ -438,6 +439,12 @@ proof fn launch_control_edge(fs: Seq<Function>, bytes: Seq<u8>, a: ModeMachine, 
         &&& b.heap == a.heap && b.segment.shaped()
         &&& p.vm_step(fs, bytes, q)
         &&& RowTrace::ordinary_operation(fs, bytes, p, q, a.segment, b.segment)
+        &&& if let Kind::End(Some(head)) = p.active.kind(fs) {
+            &&& b.id == a.id && b.callers == a.callers && b.slots == a.slots
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: head, ..a.vm.frame })
+            &&& b.vm.stack == a.vm.stack && b.vm.fuel == a.vm.fuel
+            &&& b.segment == a.segment && b.files == a.files
+        } else { true }
         &&& if let Kind::Call(callee) = p.active.kind(fs) {
             &&& q.active.id == callee && q.active.vm.frame.pc == 0
             &&& b.slots.len() == fs[callee as int].slots
@@ -873,6 +880,21 @@ pub(super) proof fn mode_zero_parse_entry(fs: Seq<Function>, bytes: Seq<u8>, sou
     (v, vm_trace(fs, v, 120), scan)
 }
 
+// Only the line_end byte loop and the parse line loop need back edges.
+pub(super) open spec fn projected_parse_kind(fs: Seq<Function>, bytes: Seq<u8>, a: ModeMachine) -> bool {
+    let k = fs[a.id as int].code@[a.vm.frame.pc as int].kind;
+    &&& if buffer_kind(k) { projected_buffer_kind(k, bytes) }
+        else { matches!(k, Kind::Local(_) | Kind::Op(0 | 10 | 11) | Kind::Call(_)
+            | Kind::Finish | Kind::If(_) | Kind::Loop | Kind::Break(_)
+            | Kind::End(Some(0)) | Kind::End(Some(4))) }
+    &&& k == Kind::Finish ==> ({
+        let saved = a.callers.last();
+        &&& a.callers.len() > 0 && saved.id < fs.len()
+        &&& saved.vm.frame.pc < fs[saved.id as int].code@.len()
+        &&& fs[saved.id as int].code@[saved.vm.frame.pc as int].kind == Kind::Call(a.id)
+    })
+}
+
 /// Extend the mode-zero projection by the next successful turn of the
 /// same host prefix. The caller supplies the actual answer to that turn.
 #[verifier::spinoff_prover]
@@ -890,18 +912,10 @@ pub(super) proof fn mode_zero_parse_project_edge(fs: Seq<Function>, bytes: Seq<u
             &&& v.last().heaps.len() > 0 && h.valid()
             &&& h.words() == a.heap.words() && crate::mode_heap::covered(h, &a.heap)
             &&& turned(fs, bytes, w, o, i) && o[i] == moved()
+            &&& projected_parse_kind(fs, bytes, a)
             &&& ({
                 let k = fs[a.id as int].code@[a.vm.frame.pc as int].kind;
-                &&& if buffer_kind(k) {
-                    projected_buffer_kind(k, bytes) && h.used() + projected_buffer_growth(k) <= quota()
-                } else { matches!(k, Kind::Local(_) | Kind::Op(0 | 10 | 11) |
-                    Kind::Call(_) | Kind::Finish | Kind::If(_) | Kind::Loop | Kind::Break(_)) }
-                &&& k == Kind::Finish ==> ({
-                    let saved = a.callers.last();
-                    &&& a.callers.len() > 0 && saved.id < fs.len()
-                    &&& saved.vm.frame.pc < fs[saved.id as int].code@.len()
-                    &&& fs[saved.id as int].code@[saved.vm.frame.pc as int].kind == Kind::Call(a.id)
-                })
+                buffer_kind(k) ==> h.used() + projected_buffer_growth(k) <= quota()
             })
         }),
     ensures ({
@@ -916,6 +930,16 @@ pub(super) proof fn mode_zero_parse_project_edge(fs: Seq<Function>, bytes: Seq<u
         &&& z.valid() && b.heap.valid() && b.heap.kind() == 0 && b.segment.shaped()
         &&& z.words() == b.heap.words() && crate::mode_heap::covered(&z, &b.heap)
         &&& z.used() <= h.used() + projected_buffer_growth(v.last().active.kind(fs))
+        &&& if let Kind::End(Some(head)) = v.last().active.kind(fs) {
+            let from = v.last();
+            let to = y.last();
+            &&& to.active.vm.frame.pc == head && to.active.id == from.active.id
+            &&& to.active.vm.frame.base == from.active.vm.frame.base
+            &&& to.active.vm.frame.depth == from.active.vm.frame.depth
+            &&& to.active.vm.stack == from.active.vm.stack && to.active.vm.fuel == from.active.vm.fuel
+            &&& to.active.slots == from.active.slots && to.callers == from.callers
+            &&& to.heaps == from.heaps && to.files == from.files && ys.last() == seg.last()
+        } else { true }
     }),
 {
     reveal(projected_launch);
@@ -961,5 +985,170 @@ pub(super) proof fn mode_zero_parse_project_edge(fs: Seq<Function>, bytes: Seq<u
     assert(q.heaps.last().valid() && crate::mode_heap::covered(&q.heaps.last(), &b.heap));
     assert(q.heaps.last().used() <= heaps.last().used() + projected_buffer_growth(k));
     (y, ys)
+}
+
+// The guard reads the source length but allocates no cells. Its turns
+// include the back edge at PC42 and, at EOF, the break at PC11.
+pub(super) open spec fn guard_turns(fs: Seq<Function>, bytes: Seq<u8>,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, first: int, n: nat) -> bool {
+    forall |i: int| first <= i < first+n ==> {
+        let a = w[i];
+        &&& #[trigger] turned(fs, bytes, w, o, i) && o[i] == moved()
+        &&& a.id < fs.len() && a.vm.frame.pc < fs[a.id as int].code@.len()
+        &&& projected_parse_kind(fs, bytes, a)
+        &&& projected_buffer_growth(fs[a.id as int].code@[a.vm.frame.pc as int].kind) == 0
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn mode_zero_parse_project_guard(fs: Seq<Function>, bytes: Seq<u8>,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, n: nat) -> (out: DrivePath)
+    requires 121 <= path.v.len(), path.v.len()+n <= w.len(), path.v.len()-1+n <= o.len(),
+        projected_launch(w, path.v, path.seg), vm_prefix(fs, bytes, path.v),
+        RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        guard_turns(fs, bytes, w, o, path.v.len()-1, n), ({
+            let a = w[path.v.len()-1];
+            let h = &path.v.last().heaps.last();
+            &&& a.heap.kind() == 0 && a.heap.valid() && a.segment.shaped()
+            &&& h.valid() && h.words() == a.heap.words() && crate::mode_heap::covered(h, &a.heap)
+            &&& h.used() <= quota()
+        }),
+    ensures out.follows(path), out.v.len() == path.v.len()+n,
+        projected_launch(w, out.v, out.seg), vm_prefix(fs, bytes, out.v),
+        RowTrace::ordinary_edges(fs, bytes, out.v, out.seg),
+        out.v.last().heaps.last().used() <= path.v.last().heaps.last().used(),
+        n > 0 && path.v.last().active.kind(fs) == Kind::End(Some(4)) ==> ({
+            let i = path.v.len()-1;
+            let a = path.v[i];
+            let b = out.v[i+1];
+            &&& b.active.vm.frame.pc == 4 && b.active.id == a.active.id
+            &&& b.active.vm.stack == a.active.vm.stack && b.active.vm.fuel == a.active.vm.fuel
+            &&& b.active.slots == a.active.slots && b.callers == a.callers
+            &&& b.heaps == a.heaps && b.files == a.files && out.seg[i+1] == path.seg[i]
+        }),
+    decreases n,
+{
+    if n == 0 { return path; }
+    let i = path.v.len()-1;
+    assert(turned(fs, bytes, w, o, i) && o[i] == moved());
+    let (v, seg) = mode_zero_parse_project_edge(fs, bytes, w, o, path.v, path.seg);
+    let next = DrivePath { v, seg, ..path };
+    assert(guard_turns(fs, bytes, w, o, i+1, (n-1) as nat));
+    let out = mode_zero_parse_project_guard(fs, bytes, w, o, next, (n-1) as nat);
+    assert(out.v.take(path.v.len() as int) =~= path.v);
+    assert(out.seg.take(path.seg.len() as int) =~= path.seg);
+    assert(out.v[i+1] == v.last() && out.seg[i+1] == seg.last());
+    out
+}
+
+// Appending turns cannot change an earlier child's first return.
+proof fn keep_first_return(v: Seq<RowPoint>, y: Seq<RowPoint>, m: int, back: int)
+    requires y.len() >= v.len(), y.take(v.len() as int) == v, 0 <= m < back < v.len(),
+        RowTrace::ordinary_shallower(v, m).index_of_first(true) == Some(back-m),
+    ensures RowTrace::ordinary_shallower(y, m).index_of_first(true) == Some(back-m),
+{
+    reveal(RowTrace::ordinary_shallower);
+    let a = RowTrace::ordinary_shallower(v, m);
+    let b = RowTrace::ordinary_shallower(y, m);
+    a.index_of_first_ensures(true);
+    assert(a[back-m] && b[back-m]);
+    b.index_of_first_ensures(true);
+    let j = b.index_of_first(true).unwrap();
+    if j > back-m { assert(!b[back-m]); }
+    if j < back-m { assert(b[j] && !a[j] && a[j] == b[j]); }
+}
+
+// Consume an actual zero-field call on the same mode-zero path. The
+// prefix stops at PC42. The next guard takes eleven turns, plus the
+// break when the updated cursor has reached or passed EOF.
+#[verifier::spinoff_prover]
+pub(super) proof fn mode_zero_parse_zero_skip(fs: Seq<Function>, bytes: Seq<u8>,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, scan: ParseLines,
+    render: usize, parse: usize, row: usize, source: Seq<u8>, cut: ParseLineCalls, p: int)
+    -> (out: (DrivePath, RowTrace, ParseLine))
+    requires projected_launch(w, path.v, path.seg), vm_prefix(fs, bytes, path.v),
+        RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        RowTrace::ordinary_walk_entry(path.v, path.v.take(121), parse),
+        scan.ordinary_parse_at(path.v.take(121)), scan.render_input(fs, render, parse, source),
+        field_sites(fs, parse, scan.line, scan.fields, row),
+        cut == ParseLineCalls::at(path.v, cut.line),
+        cut.actual(fs, path.v, scan.line, scan.fields, cut.fields_back),
+        126 <= cut.line && path.v.len() == cut.fields_back+9,
+        0 <= p < source.len() <= 524288, p == line_limit(source, p) || source[p] == 35, ({
+            let v = path.v;
+            let a = v[cut.line-2];
+            let t = v[120].active.vm.stack.last().value;
+            let l = a.active.slots;
+            &&& v[cut.line].active.id == parse && a.active.id == parse
+            &&& a.callers == v[120].callers && a.active.vm.frame.pc == 17
+            &&& a.active.vm.stack.len() == a.active.vm.frame.base && l.len() == 8
+            &&& l[2].value == t && l[3].value == p
+            &&& a.heaps.len() > 0 && t < a.heaps.last().words().len()
+            &&& token_bytes(&a.heaps.last(), l[0].value, source)
+        }), ({
+            let i = path.v.len()-1;
+            let a = w[i];
+            let h = &path.v.last().heaps.last();
+            let n = if line_limit(source, p)+1 < source.len() { 12nat } else { 13nat };
+            &&& path.v.last().active.id == parse && path.v.last().active.vm.frame.pc == 42
+            &&& path.v.len()+n <= w.len() && i+n <= o.len()
+            &&& guard_turns(fs, bytes, w, o, i, n)
+            &&& a.heap.kind() == 0 && a.heap.valid() && a.segment.shaped()
+            &&& h.valid() && h.words() == a.heap.words() && crate::mode_heap::covered(h, &a.heap)
+            &&& h.used() <= quota()
+        }),
+    ensures ({
+        let (extended, trace, line) = out;
+        let v = extended.v;
+        let k = cut.fields_back;
+        let lf = line_limit(source, p);
+        let more = lf+1 < source.len();
+        let t = v[120].active.vm.stack.last().value;
+        &&& v.take(path.v.len() as int) == path.v
+        &&& extended.seg.take(path.seg.len() as int) == path.seg
+        &&& projected_launch(w, v, extended.seg) && vm_prefix(fs, bytes, v)
+        &&& RowTrace::ordinary_edges(fs, bytes, v, extended.seg)
+        &&& trace.ordinary_walk_ready(fs, bytes, v, t) && trace.parse_line_scan(fs, scan, line)
+        &&& line.store == k-120 && line.advance == line.store+4
+        &&& line.run.log.len() == 0 && line.run.stop == lf && parse_skips_line(source, p)
+        &&& v[k].active.vm.frame.pc == 26 && v[k+4].active.vm.frame.pc == 38
+        &&& v[k+4].active.slots[6] == v[k].active.vm.stack.last()
+        &&& v[k+8].active.vm.frame.pc == 42 && v[k+9].active.vm.frame.pc == 4
+        &&& v[k+9].active.slots[3].value == lf+1 && v[k+9].active.vm.fuel == v[k+8].active.vm.fuel
+        &&& v[k+9].active.vm.stack == v[k+8].active.vm.stack && v[k+9].active.slots == v[k+8].active.slots
+        &&& v[k+9].callers == v[k+8].callers && v[k+9].files == v[k+8].files
+        &&& v[k+9].heaps == v[k+8].heaps && extended.seg[k+9] == extended.seg[k+8]
+        &&& v.len() == k + (if more { 21int } else { 22int })
+        &&& v.last().active.id == parse && v.last().callers == v[k].callers
+        &&& v.last().active.vm.frame.pc == if more { 13usize } else { 43usize }
+        &&& v.last().active.slots == v[k+9].active.slots && v.last().active.vm.stack == v[k+9].active.vm.stack
+        &&& v.last().heaps.last() == v[k].heaps.last()
+        &&& trace.ordinary_walk_guard_events(fs, line.advance+5)
+    }),
+{
+    reveal(field_sites);
+    reveal(parse_loop_code);
+    reveal(RowTrace::ordinary_operations);
+    reveal(ParseLineCalls::at);
+    let old = path.v;
+    let n = if line_limit(source, p)+1 < source.len() { 12nat } else { 13nat };
+    let extended = mode_zero_parse_project_guard(fs, bytes, w, o, path, n);
+    let v = extended.v;
+    let k = cut.fields_back;
+    assert(old.last() == old[k+8] && old.last().active.kind(fs) == Kind::End(Some(4)));
+    assert(v.take(121) =~= old.take(121));
+    keep_first_return(old, v, cut.line+1, cut.line_back);
+    keep_first_return(old, v, cut.fields+1, k);
+    assert(cut == ParseLineCalls::at(v, cut.line));
+    assert(cut.field_setup(v).states =~= cut.field_setup(old).states);
+    assert(cut.actual(fs, v, scan.line, scan.fields, k));
+    let trace = RowTrace::ordinary_walk_project(fs, bytes, v.take(121), v,
+        scan, render, parse, row, source, (v.len()-121) as nat);
+    let t = v[120].active.vm.stack.last().value;
+    let line = trace.ordinary_walk_zero_skip(fs, bytes, t, extended, scan, row, source, cut, p);
+    let end = line.advance+5 + (if line_limit(source, p)+1 < source.len() { 11int } else { 12int });
+    assert(end == trace.ready.len() && 120+end == v.len()-1);
+    assert(v.last() == v[v.len()-1]);
+    (extended, trace, line)
 }
 }
