@@ -10,7 +10,8 @@ use super::leaf_clock_100_code::{zero_audited, zero_id};
 use super::leaf_clock_code::{clock_audited, clock_code, last_id, prefix_id};
 use super::leaf_code::{ones_code, tail_shape};
 use super::leaf_clock_slots::{slots_args, slots_power_call, slots_power_receipt,
-    slots_probe_general_call, slots_three_call, slots_three_receipt};
+    slots_power_receipt_bound, slots_probe_general_call, slots_three_call, slots_three_receipt,
+    slots_three_receipt_bound};
 use super::leaf_scalars::{at, binary_by, binary_of, both_bits, branch, close, combine, enter,
     goes, goes_on, inner, load, mark, moved, neg_goes, one, ones_call, ones_hits, store,
     used_call as proof_used_call, used_steps, used_ticks as proof_used_ticks, when};
@@ -2057,6 +2058,7 @@ proof fn trial_short_round(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, slots:
         let r = trial_short_receipt(p.l[8], p.l[0], p.l[1]);
         let saved = p.l.update(8, r.value).update(9, p.l[9].wrapping_add(1));
         &&& q.l.len() == 14 && q.l[2] == p.l[2]
+        &&& q.paid - p.paid <= 2893
         &&& if r.value == 65280 {
             &&& p.run(fs, bytes, 27 + r.steps) == Turn::Go(q)
             &&& q == (Plain { pc: 174, l: saved, paid: p.paid + 36 + r.ticks, ..p })
@@ -2077,9 +2079,12 @@ proof fn trial_short_round(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, slots:
     assert(call.x == slots_args(sel, a, b, position, Words::Empty));
     if b == 3 {
         slots_three_call(fs, bytes, slots, neg, call, Words::Empty, sel, a, position);
+        slots_three_receipt_bound(sel, a);
     } else {
         slots_power_call(fs, bytes, slots, neg, call, Words::Empty, sel, a, b, position);
+        slots_power_receipt_bound(sel, a, b);
     }
+    reveal(trial_short_receipt);
     let r = trial_short_receipt(sel, a, b);
     let saved = trial_slots_after_call(fs, bytes, slots, hard, call, r);
     p.chain(fs, bytes, 16, call, r.steps + 6);
@@ -2218,6 +2223,35 @@ pub(super) proof fn trial_short_loop_returns(fs: Seq<Function>, bytes: Seq<u8>,
     trial_short_loop_run(fs, bytes, neg, slots_at(fs, trial), hard_at(fs, trial), p)
 }
 
+/// Budget the remaining observed divisions and the final zero-guard exit.
+spec fn short_round_budget(position: nat, remaining: nat) -> int
+    decreases remaining,
+{
+    if remaining == 0 {
+        16
+    } else {
+        (if position < 2 { 5658int } else { 4502int })
+            + short_round_budget(position + 1, (remaining - 1) as nat)
+    }
+}
+
+proof fn short_round_budget_covers_exit(position: nat, remaining: nat)
+    ensures short_round_budget(position, remaining) >= 16,
+    decreases remaining,
+{
+    if remaining > 0 {
+        short_round_budget_covers_exit(position + 1, (remaining - 1) as nat);
+    }
+}
+
+spec fn short_round_count(p: Plain) -> int {
+    crate::native_k5::divisions(p.l[0], p.l[1])
+}
+
+spec fn bounded_short_rounds(p: Plain) -> bool {
+    0 <= short_round_count(p) && p.l[9] + short_round_count(p) <= p.l[2] < 4
+}
+
 /// Every small-count trial either finishes or revisits PC132 with a
 /// strictly smaller divisor. Each variant uses the actual call and return.
 #[verifier::spinoff_prover]
@@ -2236,6 +2270,8 @@ proof fn trial_slots_loop_returns(fs: Seq<Function>, bytes: Seq<u8>, neg: usize,
         &&& cut.id == p.id && cut.pc == 177 && at(fs, cut, 0) == Finish
         &&& cut.turn(fs, bytes) == Turn::Go(q)
         &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+        &&& bounded_short_rounds(p)
+            ==> q.paid - p.paid <= short_round_budget(p.l[9] as nat, short_round_count(p) as nat)
     }),
     decreases p.l[1],
 {
@@ -2256,11 +2292,24 @@ proof fn trial_slots_loop_returns(fs: Seq<Function>, bytes: Seq<u8>, neg: usize,
     if next.pc == 174 {
         let r = Scan { value: next.l[8] & 65280, steps: before+4, ticks: next.paid-p.paid+6 };
         let (cut, q) = trial_finish_after(fs, bytes, p, next, neg, before, r);
+        if bounded_short_rounds(p) && divisor != 0 {
+            remainder_length(divisor, (p.l[0] % divisor) as u64);
+            assert(short_round_count(p) > 0);
+            short_round_budget_covers_exit(p.l[9] as nat + 1, (short_round_count(p) - 1) as nat);
+        }
         return (cut, q, r.steps);
     }
     let (cut, q, after) = trial_slots_loop_returns(fs, bytes, neg, slots, used, hard, next);
     p.chain(fs, bytes, before, next, (after-1) as nat);
     p.chain(fs, bytes, before, next, after);
+    if bounded_short_rounds(p) {
+        remainder_length(divisor, next.l[1]);
+        assert(short_round_count(p) == 1 + short_round_count(next));
+        assert(p.l[9] < 3);
+        assert(next.l[9] == p.l[9].wrapping_add(1));
+        assert(next.l[9] as int == p.l[9] as int + 1);
+        assert(bounded_short_rounds(next));
+    }
     (cut, q, before+after)
 }
 
@@ -2280,6 +2329,8 @@ pub(super) proof fn trial_slots_graph_returns(fs: Seq<Function>, bytes: Seq<u8>,
         &&& cut.id == trial && cut.pc == 177 && at(fs, cut, 0) == Finish
         &&& cut.turn(fs, bytes) == Turn::Go(q)
         &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+        &&& bounded_short_rounds(p)
+            ==> q.paid - p.paid <= short_round_budget(p.l[9] as nat, short_round_count(p) as nat)
     }),
 {
     graph_tail(fs, clock, neg, word, trial, guard, inc, reader, board);
@@ -2811,6 +2862,12 @@ proof fn trial_sweep_from_entry(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, u
     q
 }
 
+/// Bound the initialization, restoring sweep and short Euclidean loop.
+pub(super) closed spec fn short_trial_budget(a: u64, b: u64, count: u64) -> int {
+    let first = trial_sweep(trial_start_mask(a, b, count), a, b, true).0;
+    trial_start_cost(a, b, count) + first.ticks + short_round_budget(0, count as nat)
+}
+
 /// Follow the actual count dispatch from the initialized trial frame.
 #[verifier::spinoff_prover]
 proof fn trial_body_returns(fs: Seq<Function>, bytes: Seq<u8>,
@@ -2830,6 +2887,8 @@ proof fn trial_body_returns(fs: Seq<Function>, bytes: Seq<u8>,
             || cut.pc == 177 && at(fs, cut, 0) == Finish)
         &&& cut.turn(fs, bytes) == Turn::Go(q)
         &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+        &&& p.l[2] < 4 && short_round_count(p) == p.l[2]
+            ==> q.paid - p.paid <= short_trial_budget(p.l[0], p.l[1], p.l[2])
     }),
 {
     reveal(clock_graph);
@@ -2840,6 +2899,7 @@ proof fn trial_body_returns(fs: Seq<Function>, bytes: Seq<u8>,
     let before = trial_setup_steps(a, b, count) + first.steps;
     if stop {
         let q = returned(fs, bytes, end, 65280);
+        short_round_budget_covers_exit(0, count as nat);
         assert(end.turn(fs, bytes) == Turn::Go(q)) by { reveal_with_fuel(goes, 2); }
         assert(end.run(fs, bytes, 1) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 2); }
         p.chain(fs, bytes, before, end, 1);
@@ -2847,7 +2907,12 @@ proof fn trial_body_returns(fs: Seq<Function>, bytes: Seq<u8>,
     }
 
     let (cut, q, remaining) = if count < 4 {
-        trial_slots_graph_returns(fs, bytes, ops, clock, neg, word, trial, guard, inc, reader, board, end)
+        let result =
+            trial_slots_graph_returns(fs, bytes, ops, clock, neg, word, trial, guard, inc, reader, board, end);
+        if short_round_count(p) == count {
+            assert(end.l[9] == 0 && bounded_short_rounds(end));
+        }
+        result
     } else {
         let (cut, q) =
             trial_hard_loop_returns(fs, bytes, ops, clock, neg, word, trial, guard, inc, reader, board, end);
@@ -2880,6 +2945,8 @@ pub(super) proof fn trial_call_returns(fs: Seq<Function>, bytes: Seq<u8>,
         &&& (cut.pc == 121 && at(fs, cut, 0) == Return || cut.pc == 177 && at(fs, cut, 0) == Finish)
         &&& cut.turn(fs, bytes) == Turn::Go(q)
         &&& q.x is Put && q == gave(p, q.x->Put_0, x, q.paid)
+        &&& count < 4 && crate::native_k5::divisions(a, b) == count
+            ==> q.paid - p.paid <= 3 + short_trial_budget(a, b, count)
     }),
 {
     reveal(clock_graph);
@@ -2927,6 +2994,8 @@ pub(super) proof fn trial_call_fuel(fs: Seq<Function>, bytes: Seq<u8>,
         &&& (cut.pc == 121 && at(fs, cut, 0) == Return || cut.pc == 177 && at(fs, cut, 0) == Finish)
         &&& cut.turn(fs, bytes) == Turn::Go(q)
         &&& q.x is Put && q == gave(p, q.x->Put_0, x, q.paid)
+        &&& count < 4 && crate::native_k5::divisions(a, b) == count
+            ==> q.paid - p.paid <= 3 + short_trial_budget(a, b, count)
         &&& match unpaid {
             None => q.paid <= total && super::replay_link::mode_surely(fs, bytes, total, m, p, n),
             Some((k, before, after)) => {
