@@ -1,9 +1,7 @@
 //! Run self-hosting methods from the root. Live frames decide when to
 //! return. A rejected instruction before that point has a separate prefix.
 use super::*;
-use crate::control::Local;
 verus! {
-spec fn is_push(kind: Kind) -> bool { matches!(kind, Kind::Local(Local::Push(_))) }
 // The numeric result uses the operands of this exact statement.
 #[verifier::spinoff_prover]
 fn number(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
@@ -108,8 +106,7 @@ pub(super) fn step(h:&mut H,fs:&[Function],id:usize,pc:usize,local:u64,
         operand(path.v[at].active.kind(fs@),values(path.v[at].active.slots),local),
         !(path.v[at].active.kind(fs@) is Op),!(path.v[at].active.kind(fs@) is Text),
     ensures state_linked(final(h),path.v[at+1]),
-        is_push(path.v[at].active.kind(fs@)) ==>
-            h_projection(final(h)) == push_projection(h_projection(old(h)), path.v[at+1]),
+        h_projection(final(h)) == control_projection(h_projection(old(h)), path.v[at+1]),
 {
     let ghost q=path.v[at];
     let ghost r=path.v[at+1];
@@ -158,6 +155,7 @@ pub(super) fn step(h:&mut H,fs:&[Function],id:usize,pc:usize,local:u64,
     }
     assert(q.heaps==r.heaps && q.files==r.files);
     assert(h.fuel==b.vm.fuel && h.stack@==values(b.vm.stack));
+    assert(old(h).env(h) && h.heap == old(h).heap);
 }
 }
 }
@@ -360,8 +358,8 @@ fn advance(h:&mut H,fs:&[Function],bytes:&[u8],row:&Fetch,
         visit(fs@,bytes@,files,path,at),
         path.v[at].record_answer(fs@,path.v[at+1],&path.seg[at],&path.seg[at+1]),
         completed_at(fs@,bytes@,files,path,at,old(h),final(h)),
-        is_push(path.v[at].active.kind(fs@)) ==>
-            h_projection(final(h)) == push_projection(h_projection(old(h)), path.v[at+1]),
+        !(path.v[at].active.kind(fs@) is Op) && !(path.v[at].active.kind(fs@) is Text) ==>
+            h_projection(final(h)) == control_projection(h_projection(old(h)), path.v[at+1]),
 {
     let ghost q = path.v[at];
     let ghost r = path.v[at+1];
@@ -535,18 +533,26 @@ spec fn projection_linked(p: &HStateProjection, q: RowPoint) -> bool {
 
 // Row points carry the new stack and fuel. The other H fields come from
 // the incoming projection, including the buffers the replay does not record.
-spec fn push_projection(p: HStateProjection, next: RowPoint) -> HStateProjection {
+spec fn control_projection(p: HStateProjection, next: RowPoint) -> HStateProjection {
     HStateProjection { stack: values(next.active.vm.stack), fuel: next.active.vm.fuel as u64, ..p }
 }
 
-proof fn push_projection_link(fs: Seq<Function>, q: RowPoint, r: RowPoint,
-    p: HStateProjection, v: u64)
+proof fn control_projection_link(fs: Seq<Function>, q: RowPoint, r: RowPoint, p: HStateProjection)
     requires projection_linked(&p, q),
-        q.active.kind(fs) == Kind::Local(crate::control::Local::Push(v)),
-        render::local_effect(fs, q, r),
-    ensures projection_linked(&push_projection(p, r), r),
-        push_projection(p, r).stack == p.stack.push(v),
-        push_projection(p, r).fuel + 1 == p.fuel,
+        !(q.active.kind(fs) is Op), !(q.active.kind(fs) is Text),
+        q.heaps == r.heaps, q.files == r.files,
+        render::local_effect(fs, q, r), render::flow::action(fs, q, r),
+    ensures projection_linked(&control_projection(p, r), r), ({
+        let next = control_projection(p, r);
+        match q.active.kind(fs) {
+            Kind::Local(op) => next.fuel + 1 == p.fuel
+                && crate::control::physical_local(op, p.stack, values(q.active.slots), q.active.vm.fuel)
+                    == (next.stack, values(r.active.slots), Ok(())),
+            Kind::Loop => next.stack == p.stack && next.fuel + 1 == p.fuel,
+            Kind::End(_) | Kind::Break(_) | Kind::Else(_) => next == p,
+            _ => true,
+        }
+    }),
 {}
 
 proof fn replay_boot_projection(fs: Seq<Function>, root: &ReplayStart, source: Seq<u8>)
