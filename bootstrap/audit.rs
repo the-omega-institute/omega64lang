@@ -20,6 +20,7 @@ mod meter;
 
 use omega64lang_core::audit_rules::{compare_next, first_difference};
 use omega64lang_core::procedure::ARTIFACT_LIMIT;
+use omega64lang_core::procedure_render::RuntimeRun;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -31,7 +32,7 @@ fn compare(subject: &str, expected: &[u8], actual: &[u8]) -> Result<(), String> 
     compare_at(subject, expected, actual, 1, &mut cursor, actual.len())
 }
 
-// verus-boundary d4985621fc664c359d010f23e9d0c1a2ef1a7402719f5e63d8ef38e2ddcd1c86 调用同一首差判据，匹配后推进游标，拒绝时保留分段 EOF 和完整文件坐标。
+// verus-boundary ad17276dc3691b2dfe42de1193c89b063080bc56666d93b4e19acf7ed7549d26 调用同一首差判据，匹配后推进游标，拒绝时保留分段 EOF 和完整文件坐标。
 fn compare_at(
     subject: &str,
     expected: &[u8],
@@ -48,18 +49,26 @@ fn compare_at(
         },
         Err(first) => first,
     };
+    Err(comparison_error(subject, expected, actual, start_line, offset, end, first))
+}
+
+// verus-boundary a820196c473e16c4624f9c32f5cc2968008524d059142a8c4ea6fc5c7e86532f 将核心定位的首差转换为原行号、文件坐标和 EOF 文本。
+fn comparison_error(
+    subject: &str, expected: &[u8], actual: &[u8], start_line: usize,
+    offset: usize, end: usize, first: usize,
+) -> String {
     let line = start_line
         + expected[..first]
             .iter()
             .filter(|&&byte| byte == b'\n')
             .count();
-    Err(byte_mismatch(
+    byte_mismatch(
         subject,
         line,
         offset + first,
         expected.get(first).copied(),
         actual[offset..end].get(first).copied(),
-    ))
+    )
 }
 
 // verus-boundary a2e16cbbb68fed14b4c8090f08dd4a1e3111c6565f1be0c9f6e8c4cf07846dc2 格式化已定位的行号、字节和 EOF 诊断。
@@ -369,27 +378,23 @@ const STATE: &str = concat!(
     "dest:std::path::PathBuf,\nstage:std::path::PathBuf,\nio:std::io::Result<()>,\n}\n",
 );
 
-// verus-boundary dfb932ab465617ec3607aaeaa2cf9bd183d8bbf726e559bf19e31d0be3d870c9 选取构造器源码范围后，将空机器构造和宿主初始值转换为入口包装，核对一次启动调用。
-fn project_run(src: &str) -> Result<String, String> {
+// verus-boundary 04463a232e475790cc5a96d49812347121f1ab8b299586871d16de0481a84b18 选取构造器源码、剥离注解和外壳，交给原字节对齐的字段投影或原规范化路径。
+fn project_run(src: &str) -> Result<Vec<u8>, String> {
+    use omega64lang_core::business_runtime::{
+        project_run_fields, project_run_from_source, run_constructor_span,
+        RUN_CONSTRUCTOR_HEAD, RUN_CONSTRUCTOR_TAIL,
+    };
     let invalid = "invalid run constructor";
-    let (begin, end) = omega64lang_core::business_runtime::run_constructor_span(src.as_bytes())
-        .ok_or(invalid)?;
+    let (begin, end) = run_constructor_span(src.as_bytes()).ok_or(invalid)?;
     let model = src.get(begin..end).ok_or(invalid)?;
     let body = project_methods(model, &[], (1, 0, 0), &[])?;
-    let body = body.strip_prefix(concat!(
-        "fn start_machine()->H{\nlet mut heap=Vec::new();\nheap.push(Vec::new());\nH{\n"
-    )).and_then(|s| s.strip_suffix("fault: 0,\n}\n}\n")).ok_or(invalid)?;
-    let fields = project_host_calls(body, &[
-        ("stack: Vec::new(),", "stack: vec![],\n"),
-        ("heap: heap,", "heap: vec![vec![]],\n"),
-        ("bytes: [Vec::new(),Vec::new()],", "bytes: [vec![],vec![]],\n"),
-        ("pending: Vec::new(),", "args: vec![],\ninput: String::new(),\npending: vec![],\n"),
-        ("name: Vec::new(),", "name: String::new(),\nkeys: vec![],\n"),
-        ("files: ReplayOutputs{rust:None,nodes:None},", concat!(
-            "files: Default::default(),\ndest: Default::default(),\nstage: Default::default(),\nio: Ok(()),\n"
-        )),
-    ])?;
-    Ok(format!("}}\nfn run(entry:fn(&mut H)){{\nlet mut h=H{{\n{fields}}};\nh.launch(entry);\n}}\n"))
+    let body = body.strip_prefix(RUN_CONSTRUCTOR_HEAD)
+        .and_then(|s| s.strip_suffix(RUN_CONSTRUCTOR_TAIL)).ok_or(invalid)?;
+    let run = match project_run_from_source(src.as_bytes(), begin, end, body.as_bytes()) {
+        Some(result) => result,
+        None => project_run_fields(body.as_bytes()),
+    };
+    Ok(run?)
 }
 
 // The two halves of the launch contract meet at the user entry. No claim
@@ -473,8 +478,8 @@ fn check_stops(methods: &str, calls: &[&str]) -> Result<(), String> {
 }
 
 // Recognize the generator's standalone boundary lines, not arbitrary Rust.
-// verus-boundary 534cf94c5b84ffcfba91eb477370d0df8026cb448929cbe8382dc72dbd61f675 主机逐段转换运行时及宿主边界，将数值函数、结构、方法和入口包装连续核对到用户区，输出首差。
-fn check_runtime(prefix: &[u8]) -> Result<(), String> {
+// verus-boundary ce3d5acb4d53493aae80cfe1f46e7c7860dfa8e050706586616f528819b01424 保留前序宿主投影和比较，将同次 run 缓冲和原坐标交还核心做末段比较。
+fn prepare_runtime(prefix: &[u8]) -> Result<RuntimeRun, String> {
     // The bootstrap shares the numeric methods up to the business-only row wrapper.
     let proved = omega64lang_core::business_runtime::proved_prefix()?;
     let numeric = omega64lang_core::business_runtime::bootstrap_numeric_prefix(proved.as_bytes())
@@ -542,7 +547,22 @@ fn check_runtime(prefix: &[u8]) -> Result<(), String> {
         compare_at(subject, text.as_bytes(), prefix, line, &mut at, last)?;
         line += text.lines().count();
     }
-    compare_at("program.rs H::run", project_run(binary)?.as_bytes(), prefix, line, &mut at, prefix.len())
+    Ok(RuntimeRun { line, start: at, bytes: project_run(binary)? })
+}
+
+// verus-boundary 81f9339b7fa7f76103d6b64b9bcfd89f0e5749a7ee2ecb64c14b8d529b6b3741 用末段原比较位置格式化宿主首错。
+fn runtime_run_error(prefix: &[u8], run: &RuntimeRun, first: usize) -> String {
+    if run.start > prefix.len() {
+        return format!("program.rs: byte {}: missing or ambiguous runtime method boundaries", run.start);
+    }
+    comparison_error("program.rs H::run", &run.bytes, prefix, run.line, run.start, prefix.len(), first)
+}
+
+#[cfg(test)]
+fn check_runtime(prefix: &[u8]) -> Result<(), String> {
+    let run = prepare_runtime(prefix)?;
+    omega64lang_core::procedure_render::compare_runtime_run(prefix, &run)
+        .map_err(|first| runtime_run_error(prefix, &run, first))
 }
 
 // verus-boundary 740fd9730144c2267ef86d4f94d87e06e47a8d7a78f6da5f01143204e08209aa 解析同一源码并定位用户区，把完整文件和分割位置交给联合审计。

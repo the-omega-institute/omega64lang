@@ -2350,22 +2350,48 @@ pub fn audit<O: ReplayObserver>(fs: &[Function], bytes: &[u8], limit: usize, rus
 pub enum RuntimeAuditError<E> {
     Core(AuditError),
     Runtime(E),
+    Run(RuntimeRun, usize),
+}
+
+/// The run bytes produced after checking the earlier runtime sections.
+pub struct RuntimeRun {
+    pub line: usize,
+    pub start: usize,
+    pub bytes: Vec<u8>,
 }
 
 #[cfg(verus_keep_ghost)]
 verus! {
-/// The host checker accepted the entire runtime slice of this file.
+/// The final comparison used the run returned by the same host preparation.
 #[verifier::prophetic]
-pub open spec fn runtime_checked<'a, E, C: FnOnce(&'a [u8]) -> Result<(), E>>(
+pub open spec fn runtime_checked<'a, E, C: FnOnce(&'a [u8]) -> Result<RuntimeRun, E>>(
     rust: Seq<u8>, split: usize, check: C,
 ) -> bool {
     &&& split <= rust.len()
-    &&& exists |prefix: &'a [u8], result: Result<(), E>| #[trigger] check.ensures((prefix,), result)
-        && result.is_ok() && prefix@ == rust.take(split as int)
+    &&& exists |prefix: &'a [u8], run: RuntimeRun| #[trigger] check.ensures((prefix,), Ok(run))
+        && prefix@ == rust.take(split as int) && run.start <= split
+        && rust.subrange(run.start as int, split as int) == run.bytes@
 }
 }
 
-/// Run the independent host check on the same split used by the core audit.
+/// Compare the run at the original cursor, through the end of this prefix.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures match result {
+        Ok(()) => run.start <= prefix.len()
+            && prefix@.subrange(run.start as int, prefix.len() as int) == run.bytes@,
+        Err(first) => first <= run.bytes.len()
+            && (run.start <= prefix.len() ==> first <= prefix.len() - run.start),
+    },
+))]
+pub fn compare_runtime_run(prefix: &[u8], run: &RuntimeRun) -> Result<(), usize> {
+    if run.start > prefix.len() {
+        return Err(0);
+    }
+    crate::audit_rules::compare_next(prefix, run.start, prefix.len(), &run.bytes)?;
+    Ok(())
+}
+
+/// Prepare the runtime and compare its final run on the core audit's split.
 /// A core rejection takes priority over any runtime discrepancy.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires forall |prefix: &'a [u8]| #[trigger] check_runtime.requires((prefix,)),
@@ -2384,10 +2410,11 @@ pub open spec fn runtime_checked<'a, E, C: FnOnce(&'a [u8]) -> Result<(), E>>(
             } else { true }
         },
         Err(RuntimeAuditError::Runtime(_)) => true,
+        Err(RuntimeAuditError::Run(_, _)) => true,
     },
 ))]
 #[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
-pub fn audit_with_runtime<'a, O: ReplayObserver, E, C: FnOnce(&'a [u8]) -> Result<(), E>>(
+pub fn audit_with_runtime<'a, O: ReplayObserver, E, C: FnOnce(&'a [u8]) -> Result<RuntimeRun, E>>(
     fs: &[Function], bytes: &[u8], limit: usize, rust: &'a [u8], split: usize, nodes: &[u8],
     budget: usize, observe: &mut O, check_runtime: C,
 ) -> Result<(ReplayStart, Option<Seal>), RuntimeAuditError<E>> {
@@ -2408,12 +2435,18 @@ pub fn audit_with_runtime<'a, O: ReplayObserver, E, C: FnOnce(&'a [u8]) -> Resul
     let prefix = &rust[..split];
     let checked = check_runtime(prefix);
     match checked {
-        Ok(_) => {
+        Ok(run) => {
+            if let Err(first) = compare_runtime_run(prefix, &run) {
+                return Err(RuntimeAuditError::Run(run, first));
+            }
             #[cfg(verus_keep_ghost)]
             proof! {
-                assert(checked.is_ok());
                 assert(prefix@ == rust@.take(split as int));
-                assert(check_runtime.ensures((prefix,), checked));
+                assert_seqs_equal!(
+                    prefix@.subrange(run.start as int, prefix.len() as int),
+                    rust@.subrange(run.start as int, split as int)
+                );
+                assert(check_runtime.ensures((prefix,), Ok(run)));
                 assert(runtime_checked(rust@, split, check_runtime));
                 if bytes@.len() <= 524288 && budget == 500000000 {
                     prove_audited_erasure(fs@, bytes@, rust@, split, nodes@, root, seal);

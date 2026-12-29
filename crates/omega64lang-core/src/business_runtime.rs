@@ -7,6 +7,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 const START: [u8; 34] = *b"// Generated runtime starts here.\n";
 const END: [u8; 29] = *b"// End of generated runtime.\n";
@@ -31,6 +33,21 @@ const ROW_ASSERTION: [u8; 52] = *b"\nlet a=s0;let b=s1;assert!(a!=0,\"row {b} {l
 const RUN_OPEN: [u8; 26] = *b"\n// Begin run constructor\n";
 const RUN_CLOSE: [u8; 23] = *b"// End run constructor\n";
 const RUN_REOPEN: [u8; 24] = *b"// Begin run constructor";
+pub const RUN_CONSTRUCTOR_HEAD: &str =
+    "fn start_machine()->H{\nlet mut heap=Vec::new();\nheap.push(Vec::new());\nH{\n";
+pub const RUN_CONSTRUCTOR_TAIL: &str = "fault: 0,\n}\n}\n";
+const RUN_HEAD: &str = "}\nfn run(entry:fn(&mut H)){\nlet mut h=H{\n";
+const RUN_TAIL: &str = "};\nh.launch(entry);\n}\n";
+pub const INVALID_RUN_FIELDS: &str = "invalid runtime host call projection";
+const RUN_FIELDS: [(&str, &str); 6] = [
+    ("stack: Vec::new(),", "stack: vec![],\n"),
+    ("heap: heap,", "heap: vec![vec![]],\n"),
+    ("bytes: [Vec::new(),Vec::new()],", "bytes: [vec![],vec![]],\n"),
+    ("pending: Vec::new(),", "args: vec![],\ninput: String::new(),\npending: vec![],\n"),
+    ("name: Vec::new(),", "name: String::new(),\nkeys: vec![],\n"),
+    ("files: ReplayOutputs{rust:None,nodes:None},",
+        "files: Default::default(),\ndest: Default::default(),\nstage: Default::default(),\nio: Ok(()),\n"),
+];
 
 enum Emission {
     Omit,
@@ -319,6 +336,341 @@ fn line_bounds(source: &[u8], from: usize) -> (usize, usize) {
     }
     let end = if lf > from && source[lf - 1] == b'\r' { lf - 1 } else { lf };
     (end, lf + 1)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+spec fn contains_run_field(line: Seq<u8>, rule: int) -> bool {
+    exists |at: int| #[trigger] marker_at(line, RUN_FIELDS@[rule].0.spec_bytes(), at, line.len() as int)
+}
+
+struct RunFieldSpan {
+    from: usize,
+    end: usize,
+    after: usize,
+    output_from: nat,
+    output_end: nat,
+}
+
+spec fn run_field_written(body: Seq<u8>, out: Seq<u8>, at: RunFieldSpan, i: int) -> bool {
+    &&& physical_line(body, at.from as int, at.end as int, at.after as int)
+    &&& RUN_HEAD.spec_bytes().len() <= at.output_from <= at.output_end <= out.len()
+    &&& body.subrange(at.from as int, at.end as int) == RUN_FIELDS@[i].0.spec_bytes()
+    &&& forall |j: int| 0 <= j < i ==>
+        !#[trigger] contains_run_field(body.subrange(at.from as int, at.end as int), j)
+    &&& out.subrange(at.output_from as int, at.output_end as int) == RUN_FIELDS@[i].1.spec_bytes()
+}
+
+spec fn run_field_follows(spans: Seq<RunFieldSpan>, i: int, cursor: int) -> bool {
+    let at = spans[i];
+    &&& at.after <= cursor
+    &&& i > 0 ==> spans[i - 1].after <= at.from && spans[i - 1].output_end <= at.output_from
+}
+
+spec fn run_fields_written(
+    body: Seq<u8>, out: Seq<u8>, spans: Seq<RunFieldSpan>, cursor: int,
+) -> bool {
+    &&& spans.len() <= RUN_FIELDS@.len()
+    &&& forall |i: int| 0 <= i < spans.len() ==>
+        run_field_written(body, out, #[trigger] spans[i], i) && run_field_follows(spans, i, cursor)
+}
+
+pub closed spec fn run_fields_projected(body: Seq<u8>, out: Seq<u8>) -> bool {
+    let end = out.len() - RUN_TAIL.spec_bytes().len();
+    &&& RUN_HEAD.spec_bytes().len() <= end
+    &&& out.take(RUN_HEAD.spec_bytes().len() as int) == RUN_HEAD.spec_bytes()
+    &&& out.skip(end) == RUN_TAIL.spec_bytes()
+    &&& exists |spans: Seq<RunFieldSpan>| spans.len() == RUN_FIELDS@.len()
+        && #[trigger] run_fields_written(body, out.take(end), spans, body.len() as int)
+}
+
+pub closed spec fn run_source_aligned(
+    source: Seq<u8>, begin: int, end: int, body: Seq<u8>,
+) -> bool {
+    let stop = end - RUN_CONSTRUCTOR_TAIL.spec_bytes().len();
+    let from = stop - body.len();
+    let head = from - RUN_CONSTRUCTOR_HEAD.spec_bytes().len();
+    &&& 0 <= begin <= head <= from <= stop <= end <= source.len()
+    &&& source.subrange(head, from) == RUN_CONSTRUCTOR_HEAD.spec_bytes()
+    &&& source.subrange(from, stop) == body
+    &&& source.subrange(stop, end) == RUN_CONSTRUCTOR_TAIL.spec_bytes()
+}
+
+spec fn run_files_span(
+    source: Seq<u8>, from: int, stop: int, out: Seq<u8>, at: RunFieldSpan,
+) -> bool {
+    &&& from <= from + at.from <= from + at.end <= stop
+    &&& source.subrange(from + at.from, from + at.end) == RUN_FIELDS@[5].0.spec_bytes()
+    &&& out.subrange(at.output_from as int, at.output_end as int) == RUN_FIELDS@[5].1.spec_bytes()
+}
+
+pub closed spec fn run_files_projected_from_source(
+    source: Seq<u8>, begin: int, end: int, body: Seq<u8>, out: Seq<u8>,
+) -> bool {
+    let stop = end - RUN_CONSTRUCTOR_TAIL.spec_bytes().len();
+    let from = stop - body.len();
+    let projected = out.take(out.len() - RUN_TAIL.spec_bytes().len());
+    &&& run_constructor_span_at(source, begin, end)
+    &&& run_source_aligned(source, begin, end, body)
+    &&& run_fields_projected(body, out)
+    &&& exists |spans: Seq<RunFieldSpan>|
+        #[trigger] run_fields_written(body, projected, spans, body.len() as int)
+        && spans.len() == RUN_FIELDS@.len() && run_files_span(source, from, stop, out, spans[5])
+}
+
+proof fn bind_run_files_source(
+    source: Seq<u8>, begin: int, end: int, body: Seq<u8>, out: Seq<u8>,
+)
+    requires
+        run_constructor_span_at(source, begin, end),
+        run_source_aligned(source, begin, end, body),
+        run_fields_projected(body, out),
+    ensures run_files_projected_from_source(source, begin, end, body, out),
+{
+    let stop = end - RUN_CONSTRUCTOR_TAIL.spec_bytes().len();
+    let from = stop - body.len();
+    let projected = out.take(out.len() - RUN_TAIL.spec_bytes().len());
+    let spans = choose |spans: Seq<RunFieldSpan>| spans.len() == RUN_FIELDS@.len()
+        && #[trigger] run_fields_written(body, projected, spans, body.len() as int);
+    assert(spans.len() == 6);
+    let files = spans[5];
+    assert(run_field_written(body, projected, files, 5));
+    assert(files.after <= body.len());
+    assert(source.subrange(from + files.from, from + files.end)
+        =~= body.subrange(files.from as int, files.end as int));
+    assert(out.subrange(files.output_from as int, files.output_end as int)
+        =~= projected.subrange(files.output_from as int, files.output_end as int));
+    assert(run_files_span(source, from, stop, out, files));
+    assert(exists |matched: Seq<RunFieldSpan>|
+        #[trigger] run_fields_written(body, projected, matched, body.len() as int)
+        && matched.len() == RUN_FIELDS@.len() && run_files_span(source, from, stop, out, matched[5]));
+}
+
+proof fn advance_run_fields(
+    body: Seq<u8>, old: Seq<u8>, out: Seq<u8>, spans: Seq<RunFieldSpan>,
+    cursor: int, after: int, matched: Option<RunFieldSpan>,
+)
+    requires
+        run_fields_written(body, old, spans, cursor), cursor <= after,
+        old.len() <= out.len(), out.take(old.len() as int) == old,
+        matched.is_some() ==> {
+            let span = matched.unwrap();
+            &&& spans.len() < RUN_FIELDS@.len()
+            &&& span.from == cursor && span.after == after
+            &&& span.output_from == old.len()
+            &&& run_field_written(body, out, span, spans.len() as int)
+        },
+    ensures run_fields_written(body, out, match matched {
+        Some(span) => spans.push(span),
+        None => spans,
+    }, after),
+{
+    let written = match matched {
+        Some(span) => spans.push(span),
+        None => spans,
+    };
+    assert forall |i: int| 0 <= i < written.len() implies
+        run_field_written(body, out, #[trigger] written[i], i) && run_field_follows(written, i, after)
+    by {
+        let span = written[i];
+        if i < spans.len() {
+            assert(span == spans[i]);
+            assert(out.subrange(span.output_from as int, span.output_end as int)
+                =~= old.subrange(span.output_from as int, span.output_end as int));
+        } else {
+            assert(i == spans.len() && span == matched.unwrap());
+        }
+        if i > 0 {
+            assert(written[i - 1] == spans[i - 1]);
+        }
+    }
+}
+
+} // verus!
+
+#[cfg_attr(verus_keep_ghost, verus_spec(found =>
+    ensures
+        match found {
+            Some(i) => i < RUN_FIELDS.len() && contains_run_field(line@, i as int)
+                && forall |j: int| 0 <= j < i ==> !#[trigger] contains_run_field(line@, j),
+            None => forall |j: int| 0 <= j < RUN_FIELDS@.len() ==> !#[trigger] contains_run_field(line@, j),
+        },
+))]
+fn run_field_index(line: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= RUN_FIELDS.len(),
+            forall |j: int| 0 <= j < i ==> !#[trigger] contains_run_field(line@, j),
+        decreases RUN_FIELDS.len() - i,
+    ))]
+    while i < RUN_FIELDS.len() {
+        let model = RUN_FIELDS[i].0.as_bytes();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4 || i == 5);
+            reveal_strlit("stack: Vec::new(),");
+            reveal_strlit("heap: heap,");
+            reveal_strlit("bytes: [Vec::new(),Vec::new()],");
+            reveal_strlit("pending: Vec::new(),");
+            reveal_strlit("name: Vec::new(),");
+            reveal_strlit("files: ReplayOutputs{rust:None,nodes:None},");
+            let text = RUN_FIELDS@[i as int].0;
+            assert(vstd::string::is_ascii(text));
+            vstd::string::is_ascii_spec_bytes(text);
+            assert(model@.len() > 0);
+        }
+        if let Some(_at) = first_marker(line, model, 0, line.len()) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(marker_at(line@, model@, _at as int, line.len() as int));
+                assert(contains_run_field(line@, i as int));
+            }
+            return Some(i);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(!contains_run_field(line@, i as int)); }
+        i += 1;
+    }
+    None
+}
+
+/// Project the constructor fields and write the same run that the host compares.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures result.is_ok() ==> run_fields_projected(body@, result.unwrap()@),
+        result.is_err() ==> result.unwrap_err() == INVALID_RUN_FIELDS,
+))]
+pub fn project_run_fields(body: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let invalid = INVALID_RUN_FIELDS;
+    let mut out = Vec::new();
+    append(&mut out, RUN_HEAD.as_bytes());
+    let mut cursor = 0;
+    let mut next_rule = 0;
+    #[cfg(verus_keep_ghost)]
+    vstd::prelude::proof_decl! { let ghost mut spans = Seq::<RunFieldSpan>::empty(); }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            cursor <= body.len(), next_rule == spans.len(),
+            invalid == INVALID_RUN_FIELDS,
+            out@.take(RUN_HEAD.spec_bytes().len() as int) == RUN_HEAD.spec_bytes(),
+            RUN_HEAD.spec_bytes().len() <= out.len(),
+            run_fields_written(body@, out@, spans, cursor as int),
+        decreases body.len() - cursor,
+    ))]
+    while cursor < body.len() {
+        let (end, after) = line_bounds(body, cursor);
+        let line = &body[cursor..end];
+        #[cfg(verus_keep_ghost)]
+        vstd::prelude::proof_decl! { let ghost previous = out@; }
+        if let Some(i) = run_field_index(line) {
+            if i != next_rule {
+                return Err(invalid);
+            }
+            let (model, expected_replacement) = RUN_FIELDS[i];
+            let model_bytes = model.as_bytes();
+            let replacement = project_host_line(line, model_bytes, expected_replacement).ok_or(invalid)?;
+            append(&mut out, replacement.as_bytes());
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let span = RunFieldSpan {
+                    from: cursor, end, after,
+                    output_from: previous.len(), output_end: out@.len(),
+                };
+                let input = body@.subrange(cursor as int, end as int);
+                assert(physical_line(body@, cursor as int, end as int, after as int));
+                assert(line@ == input && line@ == model_bytes@);
+                assert(model_bytes@ == RUN_FIELDS@[i as int].0.spec_bytes());
+                assert(replacement == expected_replacement
+                    && replacement.spec_bytes() == RUN_FIELDS@[i as int].1.spec_bytes());
+                assert forall |j: int| 0 <= j < i implies
+                    !#[trigger] contains_run_field(input, j) by {
+                    assert(!contains_run_field(line@, j));
+                }
+                assert(out@.take(previous.len() as int) == previous);
+                assert(RUN_HEAD.spec_bytes().len() <= span.output_from <= span.output_end);
+                assert(out@.subrange(previous.len() as int, out@.len() as int)
+                    == replacement.spec_bytes());
+                assert(run_field_written(body@, out@, span, i as int));
+                advance_run_fields(body@, previous, out@, spans, cursor as int, after as int, Some(span));
+                spans = spans.push(span);
+            }
+            next_rule += 1;
+        } else {
+            append(&mut out, line);
+            out.push(b'\n');
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(out@.take(previous.len() as int) == previous);
+                advance_run_fields(body@, previous, out@, spans, cursor as int, after as int, None);
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(out@.take(RUN_HEAD.spec_bytes().len() as int) == previous.take(RUN_HEAD.spec_bytes().len() as int)); }
+        cursor = after;
+    }
+    if next_rule != RUN_FIELDS.len() {
+        return Err(invalid);
+    }
+    #[cfg(verus_keep_ghost)]
+    vstd::prelude::proof_decl! { let ghost body_out = out@; }
+    append(&mut out, RUN_TAIL.as_bytes());
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(out@.take(body_out.len() as int) == body_out);
+        assert(out@.skip(body_out.len() as int) == RUN_TAIL.spec_bytes());
+        assert(out@.take(RUN_HEAD.spec_bytes().len() as int) == RUN_HEAD.spec_bytes());
+        assert(exists |matches: Seq<RunFieldSpan>| matches.len() == RUN_FIELDS@.len()
+            && #[trigger] run_fields_written(body@, body_out, matches, body@.len() as int)) by {
+            assert(run_fields_written(body@, body_out, spans, body@.len() as int));
+        }
+    }
+    Ok(out)
+}
+
+/// Use the original field slice when it agrees with the already stripped body.
+/// An aligned projection error is returned to the host without a second scan.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires run_constructor_span_at(source@, begin as int, end as int),
+    ensures
+        result.is_some() <==> run_source_aligned(source@, begin as int, end as int, body@),
+        result.is_some() && result.unwrap().is_err() ==>
+            result.unwrap().unwrap_err() == INVALID_RUN_FIELDS,
+        result.is_some() && result.unwrap().is_ok() ==>
+            run_files_projected_from_source(source@, begin as int, end as int,
+                body@, result.unwrap().unwrap()@),
+))]
+pub fn project_run_from_source(
+    source: &[u8], begin: usize, end: usize, body: &[u8],
+) -> Option<Result<Vec<u8>, &'static str>> {
+    let tail = RUN_CONSTRUCTOR_TAIL.as_bytes();
+    let head = RUN_CONSTRUCTOR_HEAD.as_bytes();
+    if begin > end || end > source.len() || tail.len() > end - begin {
+        return None;
+    }
+    let stop = end - tail.len();
+    if body.len() > stop - begin {
+        return None;
+    }
+    let from = stop - body.len();
+    if head.len() > from - begin {
+        return None;
+    }
+    let fields = &source[from..stop];
+    if first_difference(head, &source[from - head.len()..from]).is_some()
+        || first_difference(tail, &source[stop..end]).is_some()
+        || first_difference(body, fields).is_some()
+    {
+        return None;
+    }
+    let result = project_run_fields(fields);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(run_source_aligned(source@, begin as int, end as int, body@));
+        if result.is_ok() {
+            bind_run_files_source(source@, begin as int, end as int, body@, result.unwrap()@);
+        }
+    }
+    Some(result)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
