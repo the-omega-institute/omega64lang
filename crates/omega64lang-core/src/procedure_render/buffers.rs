@@ -1267,6 +1267,12 @@ proof fn ordinary_indexed_guard<'a, E, C: FnOnce(&'a [u8]) -> Result<render::Run
             assert(physical[0] == states.0);
         }
     }
+    // The first false test records Eq and its condition on the same prefix.
+    assert(w.len() == 5 && o.len() == 4);
+    assert(w[2].vm.stack == v[2].active.vm.stack);
+    assert(w[3].vm.stack == seq![crate::control::ReplayWord { value: 0, origin: Some((0, 4)) }]);
+    assert(w[3].segment.nodes().len() == 5 && w[4].segment.nodes().len() == 8);
+    assert(w[4].vm == v[4].active.vm && w[4].vm.frame.pc == 8);
     (v, physical, w, o)
 }
 }
