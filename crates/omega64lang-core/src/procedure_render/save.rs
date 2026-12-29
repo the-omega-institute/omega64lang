@@ -370,6 +370,9 @@ pub(super) fn edge(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):
         compare(old(h),h,&q.heaps.last(),a.stack,a.fuel,a.frame.base,b.stack,b.fuel,q.files,r.files,Ok(()));
     }
 }
+pub(super) open spec fn nonbyte(op:Operation)->bool {
+    matches!(op,Operation::Save(Err(DataFault::Host(SaveFault::NonByte))))
+}
 // The replay checker accepts only the two bootstrap names. NonByte can
 // refer to either operand. Only the data case charges the file budget.
 pub(super) open spec fn name_scope(m:&ReplayHeap,s:Seq<ReplayWord>,op:Operation)->bool {
@@ -426,6 +429,7 @@ pub(super) fn stop_at(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(byte
     ensures refused(fs,bytes,files,path,stop,id,pos,op,i,old(h),final(h)),
         site(fs,bytes,files,path.v.last(),i),
         old(h).stored(final(h)),final(h).fault!=0,
+        nonbyte(op) ==> final(h).fault==5,
         same(final(h),&stop.heap,stop.stack,stop.fuel),
         final(h).files==old(h).files,final(h).budget<=old(h).budget,
         final(h).budget+(if final(h).fault==5 {
