@@ -47952,6 +47952,7 @@ impl RowTrace {
             &&& i+2 < back <= limit && v[back-1].resume(fs,v[back])
             &&& scan.start == v[i+1].active && scan.end == v[back-2].active
             &&& scan.end.id == line && scan.end.vm.frame.pc == 21
+            &&& scan.end.slots.len() == 2 && v[back-1].heaps.len() > 0
             &&& scan.steps(fs,line,&a.heaps.last(),src,p,visits,stop)
             &&& stop == line_limit(source,p) && visits == stop-p+1
             &&& parse_local(fs,line,scan.end.vm,v[back-1].active.vm,
@@ -77479,7 +77480,8 @@ impl ParseLineCalls {
         assert(v[f+1].active.slots[1] == start.active.slots[3]);
         assert(v[f+1].active.slots[2] == observed.end.slots[1] && v[f+1].active.slots[3] == arg(1));
         assert(v[f].heaps == v[m].heaps && v[m].heaps == v[m-1].heaps);
-        assert(v[f+1].heaps.last() == before && v[f].heaps.last() == before);
+        assert(v[f+1].heaps == v[f].heaps && v[f].heaps.len() > 0);
+        assert(v[f].heaps.last() == before && v[f+1].active.slots.len() == 7);
         let lead = self.ordinary_walk_zero_lead(fs, bytes, path, line, fields, row, s, p);
         let z = v[f+2].heaps.last();
         let t = v[f+2].active.vm.stack.last().value;
@@ -77493,6 +77495,10 @@ impl ParseLineCalls {
         let a = ret.begin(run);
         let b = RowPoint { active: ret.load, heaps: run.heap, ..ret.entered };
         assert((FieldTrace { entry: self.field_entry(v), ..run }) == run);
+        reveal(table_sites);
+        run.entry.replay(fs, fields, &before, &z, t);
+        RowTrace::launch_vm_step(fs, bytes, v, f+3);
+        assert(v[f+4].active == (RowFrame { vm: run.entry.first, ..run.entry.head }));
         assert(a == lead.heads[0] && b == lead.heads.last());
         reveal(FieldScan::rounds);
         reveal(FieldScan::steps);
