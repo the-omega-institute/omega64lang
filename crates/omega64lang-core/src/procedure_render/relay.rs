@@ -545,6 +545,29 @@ pub(in super::super) closed spec fn h_projection(h: &H) -> HStateProjection {
     }
 }
 
+pub(in super::super) open spec fn ordinary_entry_projection(h: &H,
+    source: Seq<u8>, table: Seq<u8>, p: HStateProjection) -> bool {
+    &&& p == h_projection(h)
+    &&& p.mode == 0 && p.table == 0 && p.fault == 0
+    &&& p.stack.len() == 0 && p.files == (procedure::ReplayFiles { rust: None, nodes: None })
+    &&& p.bytes.0.len() == 0 && p.bytes.1.len() == 0 && p.pending.len() == 0 && p.name.len() == 0
+    &&& p.fuel == 499_999_997 && p.budget == 50_331_648
+    &&& source.len() <= 524288 && table.len() <= 524288
+    &&& p.memory as int + 8 * (source.len() + table.len()) == 256_000_000
+    &&& p.heap.len() == 6 && p.heap[0].len() == 0
+    &&& p.heap[1] == Seq::new(source.len(), |i: int| source[i] as u64)
+    &&& p.heap[2] == Seq::new(table.len(), |i: int| table[i] as u64)
+    &&& p.heap[3].len() == 0 && p.heap[4].len() == 0 && p.heap[5].len() == 0
+}
+
+pub(in super::super) proof fn project_ordinary_entry(h: &H,
+    source: Seq<u8>, table: Seq<u8>, p: HStateProjection)
+    requires h.ordinary_loaded(source, table), p == h_projection(h),
+    ensures ordinary_entry_projection(h, source, table, p),
+{
+    assert(p.heap[1] == h.heap@[1]@ && p.heap[2] == h.heap@[2]@);
+}
+
 // The successful branch of H::read_mode, expressed on erased state.
 pub(in super::super) open spec fn read_mode_projection(p: HStateProjection) -> HStateProjection {
     HStateProjection { stack: p.stack.push(p.mode), fuel: (p.fuel - 2) as u64, ..p }

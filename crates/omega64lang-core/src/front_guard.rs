@@ -33864,6 +33864,21 @@ pub closed spec fn main_render_code(fs:Seq<Function>,bytes:Seq<u8>,main:usize,na
     &&& d[101].kind == Kind::Local(Local::Get(0)) && d[102].kind == Kind::Finish
     &&& forall |i:int| 0 <= i < 33 ==> #[trigger] main_name(d,bytes,i)
 }
+
+/// The checked compiler graph identifies the root's first mode test.
+pub(crate) proof fn indexed_ordinary_entry_shape(fs: Seq<Function>, bytes: Seq<u8>,
+    main: usize, names: usize, render: usize)
+    requires main_render_code(fs, bytes, main, names, render),
+    ensures ({
+        let c = fs[main as int].code@;
+        &&& main < fs.len() && c.len() == 24 && fs[main as int].slots == 0
+        &&& c[0].kind == Kind::Op(27) && c[1].kind == Kind::Local(Local::Push(3))
+        &&& c[2].kind == Kind::Op(10) && c[3].kind == Kind::If(8)
+        &&& c[8].kind == Kind::Op(27)
+    }),
+{
+    reveal(main_render_code);
+}
 }
 
 /// Ordinary branch only. Bind both mode tests, the source argument,

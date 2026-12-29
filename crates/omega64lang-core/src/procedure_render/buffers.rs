@@ -1085,16 +1085,17 @@ impl Arguments<'_> {
 // Rust suffix and precisely the root that the ordinary prefix consumes.
 #[verifier::spinoff_prover]
 proof fn ordinary_indexed_entry<'a, E, C: FnOnce(&'a [u8]) -> Result<(), E>>(
-    args: &Arguments, h: &H, fs: Seq<crate::procedure::Function>, bytes: Seq<u8>,
+    source: Seq<u8>, table: Seq<u8>, h: &H, fs: Seq<crate::procedure::Function>, bytes: Seq<u8>,
     rust: Seq<u8>, split: usize, nodes: Seq<u8>, check: C,
     root: crate::procedure::ReplayStart,
 ) -> (out: (Seq<crate::front_guard::RowPoint>, Seq<crate::front_guard::ModeMachine>,
     Seq<crate::front_guard::ModeAnswer>, (HStateProjection, HStateProjection)))
-    requires args.started(h), h.mode == 0 && h.fault == 0,
+    requires h.ordinary_loaded(source, table),
         super::super::runtime_checked(rust, split, check),
         super::super::encoded(fs, bytes, rust.skip(split as int), nodes),
         super::super::indexed(fs, bytes, super::super::Output { rust: rust.skip(split as int), nodes }),
-        root.initial(fs, args.source@, 500_000_000), fs.len() <= usize::MAX,
+        root.initial(fs, bytes, 500_000_000), fs.len() <= usize::MAX,
+        fs[root.id as int].slots == 0,
         fs[root.id as int].code@[0].kind == crate::procedure::Kind::Op(27),
     ensures ({
         let files = super::super::Output { rust: rust.skip(split as int), nodes };
@@ -1103,11 +1104,12 @@ proof fn ordinary_indexed_entry<'a, E, C: FnOnce(&'a [u8]) -> Result<(), E>>(
         let heap = w[0].heap;
         let r = crate::mode_transfer::rebased(&heap);
         let first = v[0];
-        &&& h.ordinary_loaded(args.source@, args.extra@)
+        &&& h.ordinary_loaded(source, table)
         &&& super::super::has_positions(fs, bytes, files, main)
         &&& files.rust.skip(files.rust.len() - super::super::entry(fs.len()).len())
             == b"fn main(){run(f"@ + crate::business_render::decimal(main as u64) + b");}\n"@
         &&& fs[main as int].args == 0 && first.active.id == main
+        &&& first.active.slots.len() == 0 && first.callers.len() == 0
         &&& binary::site(fs, bytes, files, first, 27)
         &&& first == (crate::front_guard::RowPoint { heaps: seq![r], ..root.first_point(fs) })
         &&& v.len() == 2 && crate::front_guard::vm_prefix(fs, bytes, v)
@@ -1132,16 +1134,13 @@ proof fn ordinary_indexed_entry<'a, E, C: FnOnce(&'a [u8]) -> Result<(), E>>(
         &&& v[1].active.id == main && v[1].active.slots == first.active.slots
         &&& v[1].callers == first.callers && v[1].heaps == first.heaps && v[1].files == first.files
         &&& states.0.mode == 0 && states.0.stack.len() == 0 && states.0.fuel == 499999997
+        &&& binary::relay::ordinary_entry_projection(h, source, table, states.0)
         &&& states.1.mode == 0 && states.1.fault == 0
         &&& states.1.stack == seq![0u64] && states.1.fuel == v[1].active.vm.fuel
         &&& binary::first_mode_physical_result(h, states)
     }),
 {
     let files = super::super::Output { rust: rust.skip(split as int), nodes };
-    assert(args.mode() == 0 && args.status() == 0);
-    assert(args.valid() && args.second());
-    assert(!args.src_error && !args.aux_error);
-    assert(h.ordinary_loaded(args.source@, args.extra@));
     assert(h.heap@[0]@.len() == 0 && h.memory <= usize::MAX);
     let heap = crate::mode_heap::ordinary_entry_heap(h.heap, h.memory as usize);
     crate::mode_transfer::rebase(&heap);
@@ -1168,42 +1167,47 @@ proof fn ordinary_indexed_entry<'a, E, C: FnOnce(&'a [u8]) -> Result<(), E>>(
     }
     let out = binary::indexed_first_mode(fs, bytes, files, first, root.segment, h, heap);
     assert(out.1[0].heap == heap);
+    binary::relay::project_ordinary_entry(h, source, table, (out.3).0);
     out
 }
 
-// Extend the first mode read on the same checked Rust/Nodes split.
+// The successful audit supplies the checked root for the compiler bytes.
+// Only the actual ordinary entry supplies the runtime source and table.
 #[verifier::spinoff_prover]
 proof fn ordinary_indexed_guard<'a, E, C: FnOnce(&'a [u8]) -> Result<(), E>>(
-    args: &Arguments, h: &H, fs: Seq<crate::procedure::Function>, bytes: Seq<u8>,
+    source: Seq<u8>, table: Seq<u8>, h: &H, fs: Seq<crate::procedure::Function>, bytes: Seq<u8>,
     rust: Seq<u8>, split: usize, nodes: Seq<u8>, check: C,
-    root: crate::procedure::ReplayStart,
+    end: crate::procedure::ReplayStart, seal: Option<crate::scalar_closure::Seal>,
 ) -> (out: (Seq<crate::front_guard::RowPoint>, Seq<HStateProjection>,
     Seq<crate::front_guard::ModeMachine>, Seq<crate::front_guard::ModeAnswer>))
-    requires args.started(h), h.mode == 0 && h.fault == 0,
+    requires h.ordinary_loaded(source, table),
         super::super::runtime_checked(rust, split, check),
-        super::super::encoded(fs, bytes, rust.skip(split as int), nodes),
-        super::super::indexed(fs, bytes, super::super::Output { rust: rust.skip(split as int), nodes }),
-        root.initial(fs, args.source@, 500_000_000), fs.len() <= usize::MAX,
-        binary::ordinary_guard_shape(fs, root.id),
+        super::super::audited(fs, bytes, rust, split, nodes, 500_000_000, end, seal),
+        fs.len() <= usize::MAX,
+        (exists |names: usize, render: usize|
+            #[trigger] crate::front_guard::main_render_code(fs, bytes, end.id, names, render)),
     ensures ({
         let files = super::super::Output { rust: rust.skip(split as int), nodes };
         let (v, states, w, o) = out;
+        let id = end.id;
         &&& v.len() == 5 && states.len() == v.len()
-        &&& h.ordinary_loaded(args.source@, args.extra@)
+        &&& h.ordinary_loaded(source, table)
+        &&& binary::relay::ordinary_entry_projection(h, source, table, states[0])
         &&& files.rust.skip(files.rust.len() - super::super::entry(fs.len()).len())
-            == b"fn main(){run(f"@ + crate::business_render::decimal(root.id as u64) + b");}\n"@
-        &&& v[0].active.id == root.id && v[0].active.vm.frame == root.frame
+            == b"fn main(){run(f"@ + crate::business_render::decimal(id as u64) + b");}\n"@
+        &&& v[0].active.id == id && v[0].active.slots.len() == 0 && v[0].callers.len() == 0
+        &&& v[0].active.vm.frame
+            == (crate::control::ReplayFrame { pc: 0, base: 0, depth: 1 })
+        &&& super::super::entry_prefix(fs, bytes, files, id, v[0].active.vm)
         &&& binary::site(fs, bytes, files, v[0], 27)
         &&& binary::first_mode_physical_result(h, (states[0], states[1]))
         &&& crate::front_guard::ordinary_first_turn(fs, bytes, w, o)
         &&& w.len() == 2 && o.len() == 1
         &&& w[0].vm == v[0].active.vm && w[1].vm == v[1].active.vm
-        &&& v[0] == (crate::front_guard::RowPoint {
-            heaps: seq![crate::mode_transfer::rebased(&w[0].heap)], ..root.first_point(fs)
-        })
+        &&& v[0].heaps == seq![crate::mode_transfer::rebased(&w[0].heap)]
         &&& crate::front_guard::RowTrace::ordinary_edges(fs, bytes, v.take(2),
-            seq![root.segment, root.segment])
-        &&& binary::ordinary_guard_sites(fs, bytes, files, root.id)
+            seq![w[0].segment, w[0].segment])
+        &&& binary::ordinary_guard_sites(fs, bytes, files, id)
         &&& crate::front_guard::vm_prefix(fs, bytes, v)
         &&& v[1].active.vm.frame.pc == 1 && v[2].active.vm.frame.pc == 2
         &&& v[3].active.vm.frame.pc == 3 && v[4].active.vm.frame.pc == 8
@@ -1216,9 +1220,9 @@ proof fn ordinary_indexed_guard<'a, E, C: FnOnce(&'a [u8]) -> Result<(), E>>(
             states[3].fuel, states[3].fault)
         &&& super::super::flow::action(fs, v[3], v[4])
         &&& v[4].active.kind(fs) == crate::procedure::Kind::Op(27)
-        &&& v[4].active.id == root.id && v[4].callers == v[1].callers
+        &&& v[4].active.id == id && v[4].callers == v[1].callers
         &&& v[4].active.slots == v[1].active.slots && v[4].heaps == v[1].heaps && v[4].files == v[1].files
-        &&& v[4].active.vm.frame == (crate::control::ReplayFrame { pc: 8, ..root.frame })
+        &&& v[4].active.vm.frame == (crate::control::ReplayFrame { pc: 8, ..v[0].active.vm.frame })
         &&& v[4].active.vm.stack.len() == 0 && v[4].active.vm.fuel == states[4].fuel
         &&& forall |i: int| 0 <= i < v.len() ==> {
             let q = #[trigger] v[i];
@@ -1228,7 +1232,16 @@ proof fn ordinary_indexed_guard<'a, E, C: FnOnce(&'a [u8]) -> Result<(), E>>(
     }),
 {
     let files = super::super::Output { rust: rust.skip(split as int), nodes };
-    let (first, w, o, states) = ordinary_indexed_entry(args, h, fs, bytes, rust, split, nodes, check, root);
+    let witness = choose |p: crate::front_guard::DrivePath|
+        #[trigger] crate::front_guard::drive_delivered(p, &end, fs, bytes, seal)
+        && p.budget == 500_000_000 && super::super::root_outcome(fs, bytes, files, p, end, Ok(seal));
+    let root = witness.start;
+    assert(root.initial(fs, bytes, 500_000_000) && root.id == end.id);
+    let (names, render) = choose |names: usize, render: usize|
+        #[trigger] crate::front_guard::main_render_code(fs, bytes, end.id, names, render);
+    crate::front_guard::indexed_ordinary_entry_shape(fs, bytes, end.id, names, render);
+    assert(binary::ordinary_guard_shape(fs, end.id));
+    let (first, w, o, states) = ordinary_indexed_entry(source, table, h, fs, bytes, rust, split, nodes, check, root);
     let (v, guard) = binary::indexed_ordinary_guard(fs, bytes, files, first, states.1);
     assert(v[0] == first[0] && v[1] == first[1]);
     assert(v[4].active.id == root.id && v[4].active.vm.fuel == guard[3].fuel);
@@ -1259,7 +1272,7 @@ verus! {
     }
 }
 // Begin launch methods
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).launch_initial(),args.bounded(), ensures out==0,args.started(final(self)),))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).launch_initial(),args.bounded(), ensures out==0,args.started(final(self)),final(self).mode==0 && final(self).fault==0 ==> final(self).ordinary_loaded(args.source@,args.extra@),))]
 fn launch_before(&mut self,args:&Arguments,)->u64{
 let mut r0=0u64;
 let mut r1=0u64;
