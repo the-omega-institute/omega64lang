@@ -5,7 +5,7 @@ use super::helper_progress::{bit, calls, gave, leaves};
 use super::leaf_clock::{divide, kept, kept_by, packed, returned, Scan};
 use super::leaf_clock_100::{head_below, stepped};
 use super::leaf_code::{ones_code, tail_shape};
-use super::leaf_clock_mixed::{mix_args, mix_body, mix_call, mix_enters, mix_slots};
+use super::leaf_clock_mixed::{mix_args, mix_body, mix_call, mix_enters, mix_most, mix_slots};
 use super::leaf_clock_mixed_code::mix_audited;
 use super::leaf_scalars::{at, binary_by, binary_of, branch, close, combine, both_bits, enter, goes, goes_on, inner, missing,
     load, mark, moved, neg_goes, one, ones_call, ones_hits, store, tail_call, tail_hits, tail_steps, tail_ticks,
@@ -1355,6 +1355,7 @@ proof fn slots_probe_mixed_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, n
         &&& cut.id == p.id && cut.pc == 931 && at(fs, cut, 0) == Kind::Return
         &&& cut.turn(fs, bytes) == Turn::Go(q)
         &&& q == leaves(p, s.value, p.paid+s.ticks)
+        &&& q.paid - p.paid <= 4624
     }),
 {
     reveal(slots_ones_code);
@@ -1363,6 +1364,7 @@ proof fn slots_probe_mixed_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, n
     let (sel, a, b, prefix, stop, twice, top) = (p.l[0], p.l[1], p.l[2], p.l[13], p.l[17], p.l[5], p.l[14]);
     let l = mix_slots(sel, a, b, prefix, stop, twice, top);
     let s = mix_body(l);
+    mix_most(l);
     let e = Words::Empty;
     let call = slots_mix_entry(fs, bytes, p, neg);
     mix_call(fs, bytes, p.id, neg, call, e, sel, a, b, prefix, stop, twice, top);
@@ -2238,6 +2240,7 @@ proof fn slots_probe_finish(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: us
         &&& (at(fs, cut, 0) == Kind::Return || at(fs, cut, 0) == Kind::Finish)
         &&& cut.turn(fs, bytes) == Turn::Go(q)
         &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+        &&& q.paid - p.paid <= 4662
         &&& p.l[0] & 20224 == 20224 ==> q.paid - p.paid <= 3704
         &&& (p.l[10] & p.l[10].wrapping_sub(1) != 0 && p.l[0] & 20224u64 == 20224u64
             ==> super::fence::stays(fs, bytes, p, (steps - 1) as nat, p.depth, p.id, -1))
@@ -2298,6 +2301,7 @@ proof fn slots_probe_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: us
         let (q, steps) = out;
         &&& steps > 0 && p.run(fs, bytes, steps) == Turn::Go(q)
         &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+        &&& q.paid - p.paid <= 4943
         &&& p.l[3] > 1 ==> q.paid - p.paid <= 3985
     }),
 {
@@ -2875,6 +2879,7 @@ proof fn slots_probe_band_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, ne
         let (q, steps) = out;
         &&& steps > 0 && p.run(fs, bytes, steps) == Turn::Go(q)
         &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+        &&& q.paid - p.paid <= 5041
         &&& p.l[3] > 1 ==> q.paid - p.paid <= 4083
     }),
 {
@@ -2928,6 +2933,7 @@ proof fn slots_probe_from_501(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: 
         let (q, steps) = out;
         &&& steps > 0 && p.run(fs, bytes, steps) == Turn::Go(q)
         &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+        &&& q.paid - p.paid <= 5105
         &&& p.l[3] > 1 ==> q.paid - p.paid <= 4147
     }),
 {
@@ -3431,7 +3437,8 @@ proof fn slots_probe_shift_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, n
         &&& if returned {
             q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
         } else {
-            q == (Plain { pc: 501, l: p.l.update(7, q.l[7]), paid: q.paid, ..p })
+            &&& q == (Plain { pc: 501, l: p.l.update(7, q.l[7]), paid: q.paid, ..p })
+            &&& q.paid - p.paid <= 74
         }
     }),
 {
@@ -3489,6 +3496,7 @@ proof fn slots_probe_from_331(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: 
         let (q, steps) = out;
         &&& steps > 0 && p.run(fs, bytes, steps) == Turn::Go(q)
         &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+        &&& q.paid - p.paid <= 5225
         &&& p.l[3] > 1 ==> q.paid - p.paid <= 4357
     }),
 {
@@ -3793,6 +3801,7 @@ proof fn slots_probe_early_alt(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg:
         &&& p.run(fs, bytes, steps) == Turn::Go(q)
         &&& q == (Plain { pc: 322, l: p.l.update(0, s),
             paid: p.paid + if keep {19int} else {30+proof_used_ticks(1,b,r)}, ..p })
+        &&& q.paid - p.paid <= 220
     }),
 {
     reveal(slots_ones_code);
@@ -3845,6 +3854,7 @@ proof fn slots_probe_early_frame(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, ne
         let (q, steps) = out;
         &&& 0 < steps && p.run(fs, bytes, steps) == Turn::Go(q)
         &&& q == (Plain { pc: 322, l: p.l.update(0, q.l[0]), paid: q.paid, ..p })
+        &&& q.paid - p.paid <= 316
     }),
 {
     reveal(slots_ones_code);
@@ -3888,6 +3898,7 @@ proof fn slots_probe_body_returns(fs: Seq<Function>, bytes: Seq<u8>, neg: usize,
         let (q, steps) = out;
         &&& steps > 0 && p.run(fs, bytes, steps) == Turn::Go(q)
         &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+        &&& q.paid - p.paid <= 5593
         &&& p.l[3] > 1 ==> q.paid - p.paid <= 4437
     }),
 {
@@ -3942,6 +3953,8 @@ pub(super) proof fn slots_probe_general_call(fs: Seq<Function>, bytes: Seq<u8>, 
         &&& steps > 9 && p.run(fs, bytes, steps) == Turn::Go(q)
         &&& q.x is Put && q == gave(p, q.x->Put_0, x, q.paid)
         &&& p.turn(fs, bytes) is Go
+        &&& q.paid - p.turn(fs, bytes)->Go_0.paid <= 5607
+        &&& q.paid - p.paid <= 5611
         &&& position > 1 ==> q.paid - p.turn(fs, bytes)->Go_0.paid <= 4451
             && q.paid - p.paid <= 4455
         &&& super::fence::stays(fs, bytes, p.turn(fs, bytes)->Go_0, (steps - 2) as nat, p.depth + 1, id, -1)
