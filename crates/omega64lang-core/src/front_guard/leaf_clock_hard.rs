@@ -2113,6 +2113,7 @@ proof fn trial_slots_general_round(fs: Seq<Function>, bytes: Seq<u8>, neg: usize
         let saved = p.l.update(8, mask).update(9, p.l[9].wrapping_add(1));
         &&& n > 0 && p.run(fs, bytes, n) == Turn::Go(q)
         &&& q.l.len() == 14 && q.l[2] == p.l[2]
+        &&& q.paid - p.paid <= 5658
         &&& p.l[9] > 1 ==> q.paid - p.paid <= 4502
         &&& if mask == 65280 {
             q == (Plain { pc: 174, l: saved, paid: q.paid, ..p })
