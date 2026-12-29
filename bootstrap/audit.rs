@@ -369,17 +369,23 @@ const STATE: &str = concat!(
     "dest:std::path::PathBuf,\nstage:std::path::PathBuf,\nio:std::io::Result<()>,\n}\n",
 );
 
-// verus-boundary 8c6b03c580fd653904a75f7e5273f3c542eb45caa2d4fe09a9b693e45adc5162 选取构造器源码范围、剥离注解及外壳，将有序投影写出的同一字节缓冲交给宿主比较。
+// verus-boundary 04463a232e475790cc5a96d49812347121f1ab8b299586871d16de0481a84b18 选取构造器源码、剥离注解和外壳，交给原字节对齐的字段投影或原规范化路径。
 fn project_run(src: &str) -> Result<Vec<u8>, String> {
+    use omega64lang_core::business_runtime::{
+        project_run_fields, project_run_from_source, run_constructor_span,
+        RUN_CONSTRUCTOR_HEAD, RUN_CONSTRUCTOR_TAIL,
+    };
     let invalid = "invalid run constructor";
-    let (begin, end) = omega64lang_core::business_runtime::run_constructor_span(src.as_bytes())
-        .ok_or(invalid)?;
+    let (begin, end) = run_constructor_span(src.as_bytes()).ok_or(invalid)?;
     let model = src.get(begin..end).ok_or(invalid)?;
     let body = project_methods(model, &[], (1, 0, 0), &[])?;
-    let body = body.strip_prefix(concat!(
-        "fn start_machine()->H{\nlet mut heap=Vec::new();\nheap.push(Vec::new());\nH{\n"
-    )).and_then(|s| s.strip_suffix("fault: 0,\n}\n}\n")).ok_or(invalid)?;
-    Ok(omega64lang_core::business_runtime::project_run_fields(body.as_bytes())?)
+    let body = body.strip_prefix(RUN_CONSTRUCTOR_HEAD)
+        .and_then(|s| s.strip_suffix(RUN_CONSTRUCTOR_TAIL)).ok_or(invalid)?;
+    let run = match project_run_from_source(src.as_bytes(), begin, end, body.as_bytes()) {
+        Some(result) => result,
+        None => project_run_fields(body.as_bytes()),
+    };
+    Ok(run?)
 }
 
 // The two halves of the launch contract meet at the user entry. No claim

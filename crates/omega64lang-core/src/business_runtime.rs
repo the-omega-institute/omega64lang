@@ -33,8 +33,12 @@ const ROW_ASSERTION: [u8; 52] = *b"\nlet a=s0;let b=s1;assert!(a!=0,\"row {b} {l
 const RUN_OPEN: [u8; 26] = *b"\n// Begin run constructor\n";
 const RUN_CLOSE: [u8; 23] = *b"// End run constructor\n";
 const RUN_REOPEN: [u8; 24] = *b"// Begin run constructor";
+pub const RUN_CONSTRUCTOR_HEAD: &str =
+    "fn start_machine()->H{\nlet mut heap=Vec::new();\nheap.push(Vec::new());\nH{\n";
+pub const RUN_CONSTRUCTOR_TAIL: &str = "fault: 0,\n}\n}\n";
 const RUN_HEAD: &[u8] = b"}\nfn run(entry:fn(&mut H)){\nlet mut h=H{\n";
 const RUN_TAIL: &[u8] = b"};\nh.launch(entry);\n}\n";
+const INVALID_RUN_FIELDS: &str = "invalid runtime host call projection";
 const RUN_FIELDS: [(&[u8], &str); 6] = [
     (b"stack: Vec::new(),", "stack: vec![],\n"),
     (b"heap: heap,", "heap: vec![vec![]],\n"),
@@ -381,6 +385,68 @@ pub closed spec fn run_fields_projected(body: Seq<u8>, out: Seq<u8>) -> bool {
         && #[trigger] run_fields_written(body, out.take(end), spans, body.len() as int)
 }
 
+pub closed spec fn run_source_aligned(
+    source: Seq<u8>, begin: int, end: int, body: Seq<u8>,
+) -> bool {
+    let stop = end - RUN_CONSTRUCTOR_TAIL.spec_bytes().len();
+    let from = stop - body.len();
+    let head = from - RUN_CONSTRUCTOR_HEAD.spec_bytes().len();
+    &&& 0 <= begin <= head <= from <= stop <= end <= source.len()
+    &&& source.subrange(head, from) == RUN_CONSTRUCTOR_HEAD.spec_bytes()
+    &&& source.subrange(from, stop) == body
+    &&& source.subrange(stop, end) == RUN_CONSTRUCTOR_TAIL.spec_bytes()
+}
+
+spec fn run_files_span(
+    source: Seq<u8>, from: int, stop: int, out: Seq<u8>, at: RunFieldSpan,
+) -> bool {
+    &&& from <= from + at.from <= from + at.end <= stop
+    &&& source.subrange(from + at.from, from + at.end) == RUN_FIELDS@[5].0@
+    &&& out.subrange(at.output_from as int, at.output_end as int) == RUN_FIELDS@[5].1.spec_bytes()
+}
+
+pub closed spec fn run_files_projected_from_source(
+    source: Seq<u8>, begin: int, end: int, body: Seq<u8>, out: Seq<u8>,
+) -> bool {
+    let stop = end - RUN_CONSTRUCTOR_TAIL.spec_bytes().len();
+    let from = stop - body.len();
+    let projected = out.take(out.len() - RUN_TAIL@.len());
+    &&& run_constructor_span_at(source, begin, end)
+    &&& run_source_aligned(source, begin, end, body)
+    &&& run_fields_projected(body, out)
+    &&& exists |spans: Seq<RunFieldSpan>|
+        #[trigger] run_fields_written(body, projected, spans, body.len() as int)
+        && spans.len() == RUN_FIELDS@.len() && run_files_span(source, from, stop, out, spans[5])
+}
+
+proof fn bind_run_files_source(
+    source: Seq<u8>, begin: int, end: int, body: Seq<u8>, out: Seq<u8>,
+)
+    requires
+        run_constructor_span_at(source, begin, end),
+        run_source_aligned(source, begin, end, body),
+        run_fields_projected(body, out),
+    ensures run_files_projected_from_source(source, begin, end, body, out),
+{
+    let stop = end - RUN_CONSTRUCTOR_TAIL.spec_bytes().len();
+    let from = stop - body.len();
+    let projected = out.take(out.len() - RUN_TAIL@.len());
+    let spans = choose |spans: Seq<RunFieldSpan>| spans.len() == RUN_FIELDS@.len()
+        && #[trigger] run_fields_written(body, projected, spans, body.len() as int);
+    assert(spans.len() == 6);
+    let files = spans[5];
+    assert(run_field_written(body, projected, files, 5));
+    assert(files.after <= body.len());
+    assert(source.subrange(from + files.from, from + files.end)
+        =~= body.subrange(files.from as int, files.end as int));
+    assert(out.subrange(files.output_from as int, files.output_end as int)
+        =~= projected.subrange(files.output_from as int, files.output_end as int));
+    assert(run_files_span(source, from, stop, out, files));
+    assert(exists |matched: Seq<RunFieldSpan>|
+        #[trigger] run_fields_written(body, projected, matched, body.len() as int)
+        && matched.len() == RUN_FIELDS@.len() && run_files_span(source, from, stop, out, matched[5]));
+}
+
 proof fn advance_run_fields(
     body: Seq<u8>, old: Seq<u8>, out: Seq<u8>, spans: Seq<RunFieldSpan>,
     cursor: int, after: int, matched: Option<RunFieldSpan>,
@@ -463,9 +529,10 @@ fn run_field_index(line: &[u8]) -> Option<usize> {
 /// Project the constructor fields and write the same run that the host compares.
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     ensures result.is_ok() ==> run_fields_projected(body@, result.unwrap()@),
+        result.is_err() ==> result.unwrap_err() == INVALID_RUN_FIELDS,
 ))]
 pub fn project_run_fields(body: &[u8]) -> Result<Vec<u8>, &'static str> {
-    let invalid = "invalid runtime host call projection";
+    let invalid = INVALID_RUN_FIELDS;
     let mut out = Vec::new();
     append(&mut out, RUN_HEAD);
     let mut cursor = 0;
@@ -537,6 +604,52 @@ pub fn project_run_fields(body: &[u8]) -> Result<Vec<u8>, &'static str> {
         }
     }
     Ok(out)
+}
+
+/// Use the original field slice when it agrees with the already stripped body.
+/// An aligned projection error is returned to the host without a second scan.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires run_constructor_span_at(source@, begin as int, end as int),
+    ensures
+        result.is_some() <==> run_source_aligned(source@, begin as int, end as int, body@),
+        result.is_some() && result.unwrap().is_err() ==>
+            result.unwrap().unwrap_err() == INVALID_RUN_FIELDS,
+        result.is_some() && result.unwrap().is_ok() ==>
+            run_files_projected_from_source(source@, begin as int, end as int,
+                body@, result.unwrap().unwrap()@),
+))]
+pub fn project_run_from_source(
+    source: &[u8], begin: usize, end: usize, body: &[u8],
+) -> Option<Result<Vec<u8>, &'static str>> {
+    let tail = RUN_CONSTRUCTOR_TAIL.as_bytes();
+    let head = RUN_CONSTRUCTOR_HEAD.as_bytes();
+    if begin > end || end > source.len() || tail.len() > end - begin {
+        return None;
+    }
+    let stop = end - tail.len();
+    if body.len() > stop - begin {
+        return None;
+    }
+    let from = stop - body.len();
+    if head.len() > from - begin {
+        return None;
+    }
+    let fields = &source[from..stop];
+    if first_difference(head, &source[from - head.len()..from]).is_some()
+        || first_difference(tail, &source[stop..end]).is_some()
+        || first_difference(body, fields).is_some()
+    {
+        return None;
+    }
+    let result = project_run_fields(fields);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(run_source_aligned(source@, begin as int, end as int, body@));
+        if result.is_ok() {
+            bind_run_files_source(source@, begin as int, end as int, body@, result.unwrap()@);
+        }
+    }
+    Some(result)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>

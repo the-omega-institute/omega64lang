@@ -2976,3 +2976,44 @@ fn run_constructor_preserves_marker_order_and_line_endings() {
         assert_eq!(super::project_run(&changed).unwrap_err(), "invalid runtime host call projection");
     }
 }
+
+#[test]
+fn run_files_projection_distinguishes_source_alignment_from_field_rejection() {
+    use omega64lang_core::business_runtime::{
+        project_run_from_source, run_constructor_span, RUN_CONSTRUCTOR_HEAD, RUN_CONSTRUCTOR_TAIL,
+    };
+
+    fn project(source: &str, body: &str) -> Option<Result<Vec<u8>, &'static str>> {
+        let source = source.as_bytes();
+        let (begin, end) = run_constructor_span(source).unwrap();
+        project_run_from_source(source, begin, end, body.as_bytes())
+    }
+
+    let source = include_str!("../../crates/omega64lang-core/src/procedure_render/binary.rs");
+    let (begin, end) = run_constructor_span(source.as_bytes()).unwrap();
+    let (_, contents) = source[begin..end].split_once(RUN_CONSTRUCTOR_HEAD).unwrap();
+    let body = contents.strip_suffix(RUN_CONSTRUCTOR_TAIL).unwrap();
+    let files = "files: ReplayOutputs{rust:None,nodes:None},";
+    let replacement = b"files: Default::default(),\ndest: Default::default(),\nstage: Default::default(),\nio: Ok(()),\n";
+    let run = project(source, body).unwrap().unwrap();
+    assert_eq!(run, super::project_run(source).unwrap());
+    assert!(run.windows(replacement.len()).any(|window| window == replacement));
+
+    let changed_line = files.replace("nodes:None", "nodes:0000");
+    let changed_source = source.replacen(files, &changed_line, 1);
+    assert_eq!(source.len(), changed_source.len());
+    assert!(project(&changed_source, body).is_none());
+
+    let error = "invalid runtime host call projection";
+    let extra_line = format!("{files} // extra");
+    for malformed in [changed_line.as_str(), extra_line.as_str()] {
+        let changed_source = source.replacen(files, malformed, 1);
+        let changed_body = body.replacen(files, malformed, 1);
+        assert_eq!(project(&changed_source, &changed_body), Some(Err(error)));
+        assert_eq!(super::project_run(&changed_source).unwrap_err(), error);
+    }
+
+    let crlf = format!("{}{}{}", &source[..begin], source[begin..end].replace('\n', "\r\n"), &source[end..]);
+    assert!(project(&crlf, body).is_none());
+    assert_eq!(super::project_run(&crlf).unwrap(), run);
+}
