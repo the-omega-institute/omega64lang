@@ -462,12 +462,14 @@ fn check_stops(methods: &str, calls: &[&str]) -> Result<(), String> {
 }
 
 // Recognize the generator's standalone boundary lines, not arbitrary Rust.
-// verus-boundary bbcf52a4f4c0fab17b93ab731204e057919a83e6fa2fc3eabc9fc45c2d16d61c 主机逐段转换运行时及宿主边界，将数值函数、结构、方法和入口包装连续核对到用户区，输出首差。
+// verus-boundary de1287e3f782040baf747fea88af766782090f23260244162bfe05afca4fa357 主机逐段转换运行时及宿主边界，将数值函数、结构、方法和入口包装连续核对到用户区，输出首差。
 fn check_runtime(prefix: &[u8]) -> Result<(), String> {
     // The bootstrap shares the numeric methods up to the business-only row wrapper.
     let proved = omega64lang_core::business_runtime::proved_prefix()?;
-    let end = proved.find("\nfn m_row(").ok_or("missing numeric runtime boundary")? + 1;
-    compare("program.rs numeric", &proved.as_bytes()[..end], &prefix[..end.min(prefix.len())])?;
+    let numeric = omega64lang_core::business_runtime::bootstrap_numeric_prefix(proved.as_bytes())
+        .ok_or("missing numeric runtime boundary")?;
+    let end = numeric.len();
+    compare("program.rs numeric", numeric, &prefix[..end.min(prefix.len())])?;
 
     let invalid = |offset| format!("program.rs: byte {offset}: missing or ambiguous runtime method boundaries");
     let labels: [&[u8]; 19] = [

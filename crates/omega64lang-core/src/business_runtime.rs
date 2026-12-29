@@ -25,6 +25,7 @@ const GATE_HEAD: [u8; 12] = *b"fn row_gate(";
 const GATE_BODY: [u8; 10] = *b" -> u64 {\n";
 const GATE_END: [u8; 5] = *b"\ns0}\n";
 const ROW_HEAD: [u8; 9] = *b"fn m_row(";
+const SELF_NUMERIC_END: [u8; 10] = *b"\nfn m_row(";
 const ROW_BODY: [u8; 8] = *b")->u64{\n";
 const ROW_ASSERTION: [u8; 52] = *b"\nlet a=s0;let b=s1;assert!(a!=0,\"row {b} {label}\");\n";
 
@@ -48,6 +49,10 @@ spec fn first_marker_at(
     &&& start <= at
     &&& marker_at(source, marker, at, limit)
     &&& forall |i: int| start <= i < at ==> !#[trigger] marker_at(source, marker, i, limit)
+}
+
+pub closed spec fn bootstrap_numeric_end_at(reference: Seq<u8>, end: int) -> bool {
+    first_marker_at(reference, SELF_NUMERIC_END@, 0, reference.len() as int, end - 1)
 }
 
 spec fn marked_region(source: Seq<u8>, begin: int, end: int) -> bool {
@@ -196,6 +201,23 @@ fn first_marker(source: &[u8], marker: &[u8], start: usize, limit: usize) -> Opt
         at += 1;
     }
     None
+}
+
+/// Self bootstrap shares the reference up to the first business row wrapper.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures
+        match result {
+            Some(prefix) => {
+                &&& 0 < prefix.len() <= reference.len()
+                &&& prefix@ == reference@.take(prefix.len() as int)
+                &&& bootstrap_numeric_end_at(reference@, prefix.len() as int)
+            },
+            None => forall |end: int| !#[trigger] bootstrap_numeric_end_at(reference@, end),
+        },
+))]
+pub fn bootstrap_numeric_prefix(reference: &[u8]) -> Option<&[u8]> {
+    let boundary = first_marker(reference, &SELF_NUMERIC_END, 0, reference.len())?;
+    Some(&reference[..boundary + 1])
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
@@ -552,6 +574,15 @@ fn extract_prefix(proof: &str) -> Result<String, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::{check_row_guard, extract_prefix, project_reference, project_runtime, runtime_region};
+
+    #[test]
+    fn bootstrap_numeric_prefix_ends_at_the_first_standalone_row_wrapper() {
+        let numeric = b"fn m_row(first_line)\nx fn m_row(mid_line)\nfn m_rowish(near)\n";
+        let reference = [numeric.as_slice(), b"fn m_row(first)\nfn m_row(later)\n"].concat();
+        assert_eq!(super::bootstrap_numeric_prefix(&reference), Some(numeric.as_slice()));
+        assert_eq!(super::bootstrap_numeric_prefix(numeric), None);
+        assert_eq!(super::bootstrap_numeric_prefix(b"\nfn m_row("), Some(b"\n".as_slice()));
+    }
 
     #[test]
     fn row_guard_compares_the_first_bodies_and_preserves_diagnostics() {
