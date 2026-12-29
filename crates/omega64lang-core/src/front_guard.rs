@@ -77559,7 +77559,8 @@ impl ParseLineCalls {
             &&& token_bytes(&z, v[j].active.slots[0].value, s)
             &&& a.active.vm.frame.pc == 3 && a.callers == v[j].callers && a.files == v[j].files
             &&& lead.steps(fs, fields, a) && lead.heads == seq![a, b] && lead.visits.len() == 1
-            &&& b.active.vm.frame.pc == 83 && b.callers == a.callers && b.files == a.files
+            &&& b.active.id == fields && b.active.vm.frame.pc == 83
+            &&& b.callers == a.callers && b.files == a.files
             &&& b.active.slots[1].value == p && b.active.slots[4].value == t
             &&& v[k-1].active.vm.frame.pc == 84 && v[k-1].resume(fs, v[k])
             &&& v[k].heaps.len() > 0 && v[k].active.vm.stack.len() > 0
