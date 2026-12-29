@@ -285,6 +285,21 @@ fn starts_with(line: &[u8], prefix: &[u8]) -> bool {
     prefix.len() <= line.len() && first_difference(&line[..prefix.len()], prefix).is_none()
 }
 
+/// Select a replacement for one complete, already selected host line.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures
+        result.is_some() <==> line@ == model@,
+        result.is_some() ==> result.unwrap() == replacement,
+))]
+pub fn project_host_line<'a>(
+    line: &[u8], model: &[u8], replacement: &'a str,
+) -> Option<&'a str> {
+    if first_difference(model, line).is_some() {
+        return None;
+    }
+    Some(replacement)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires from < source.len(),
     ensures physical_line(source@, from as int, result.0 as int, result.1 as int),

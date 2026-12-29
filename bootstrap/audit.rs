@@ -212,15 +212,19 @@ fn project_save(body: &str) -> Result<String, String> {
 }
 
 // Each modeled operation must occupy one whole line and occur once, in order.
-// verus-boundary edff9aa41422116b52ded617716c9cb102396eb2be0bf059fc1d3b9809c5fd2f 宿主按已知次序将完整的输入或保存语句转换为标准库调用，核对各出现一次。
+// verus-boundary e976d9e49a236361fe9c7344c0890bd6bd37b98949d1a4a22b9ced4c02f62f5f 宿主按既有顺序选择规则，复用整行比较后写入原替换文本。
 fn project_host_calls(methods: &str, calls: &[(&str, &str)]) -> Result<String, String> {
     let invalid = "invalid runtime host call projection";
     let mut out = String::with_capacity(methods.len());
     let mut next = 0;
     for line in methods.lines() {
         if let Some(i) = calls.iter().position(|&(model, _)| line.contains(model)) {
-            if i != next || line != calls[i].0 { return Err(invalid.into()); }
-            out.push_str(calls[i].1);
+            if i != next { return Err(invalid.into()); }
+            let (model, replacement) = calls[i];
+            let replacement = omega64lang_core::business_runtime::project_host_line(
+                line.as_bytes(), model.as_bytes(), replacement,
+            ).ok_or(invalid)?;
+            out.push_str(replacement);
             next += 1;
         } else {
             out.push_str(line);
