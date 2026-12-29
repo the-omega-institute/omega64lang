@@ -626,10 +626,6 @@ proof fn slots_general_entry(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, p: P
     q
 }
 
-spec fn slots_late_mask(sel: u64, low: u64) -> u64 {
-    if low == 1 { sel | 20224 } else { (sel | 20224) | 4096 }
-}
-
 /// Late position seeds all the easy slots before the remaining scans.
 #[verifier::spinoff_prover]
 proof fn slots_late_gate(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, p: Plain) -> (q: Plain)
@@ -638,7 +634,7 @@ proof fn slots_late_gate(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, p: Plain
     ensures ({
         let late = p.l[3] > 1;
         let even = p.l[4] != 1;
-        let s = slots_late_mask(p.l[0], p.l[4]);
+        let s = if even { (p.l[0] | 20224) | 4096 } else { p.l[0] | 20224 };
         &&& goes(fs, bytes, p, if late { (18 + when(even, 5)) as nat } else { 4nat }, q)
         &&& if late {
             &&& q == (Plain { pc: 322, l: p.l.update(0, s), paid: p.paid + 28 + when(even, 7), ..p })
@@ -727,6 +723,7 @@ proof fn slots_accum_round(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usi
         p.x == Words::Empty, p.l[5] != 0,
     ensures goes(fs,bytes,p,27,q),
         q == (Plain { pc: 933, l: slots_accum_round_state(p.l), paid: p.paid + 47, ..p }),
+        q.l[14] == p.l[14],
 {
     let empty = Words::Empty;
     let a = load(fs,bytes,p,13);
@@ -768,6 +765,7 @@ proof fn slots_accum_goes(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usiz
         &&& goes(fs,bytes,p,32*n+6,q)
         &&& q == (Plain { pc: 967, l, paid: p.paid + 55*n + 8, ..p })
         &&& q.l.len() == 19 && q.l[13] < p.l[17] && n <= cap
+        &&& q.l[14] == p.l[14]
     }),
     decreases cap,
 {
@@ -808,6 +806,7 @@ proof fn slots_accum_to_ones(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: u
             x: slots_args(l[0],l[2],l[8],l[9],Words::Empty), paid:p.paid+55*n+12, ..p })
         &&& q.l.len() == 19
         &&& n <= 63 && q.l[13] < p.l[17]
+        &&& q.l[14] == p.l[14]
     }),
 {
     let v = p.l[13];
@@ -915,38 +914,6 @@ spec fn slots_accum_receipt(l: Seq<u64>) -> Scan {
     slots_end_receipt(z.update(0,v)).after(32*n+31+(5*h) as nat,55*n+46+7*h)
 }
 
-// The walk counts only rounds that pass the continue test. The selected
-// tail is independent of the accumulation because slot 14 is untouched.
-proof fn slots_accum_walk_bound(l: Seq<u64>, cap: nat)
-    requires l.len() == 19,
-    ensures ({
-        let (z,n) = slots_accum_walk(l,cap);
-        z.len() == 19 && z[14] == l[14] && n <= cap
-    }),
-    decreases cap,
-{
-    if cap > 0 && l[13] >= l[17] {
-        let next = slots_accum_round_state(l);
-        assert(next.len() == 19 && next[14] == l[14]);
-        slots_accum_walk_bound(next,(cap-1) as nat);
-    }
-}
-
-// 55 per continuing round, 8 for the exiting test, 4 loads, the
-// existing clock_ones charge (33 + 7*h), and 1 to store its result.
-proof fn slots_accum_receipt_bound(l: Seq<u64>)
-    requires l.len() == 19,
-    ensures 0 < slots_accum_receipt(l).ticks <= if l[14] == 0 { 3535int } else { 3666int },
-{
-    slots_accum_walk_bound(l,63);
-    let (z,n) = slots_accum_walk(l,63);
-    let h = ones_hits(z[2],z[8],z[9]);
-    let finish = z.update(0,accum_bits(z[0],z[2],z[8],z[9]));
-    assert(finish[14] == l[14]);
-    assert(0 <= h <= 3 && n <= 63);
-    slots_end_receipt_bound(finish);
-}
-
 /// The multi-slot accumulation arm independently reaches 84's actual
 /// final Return/Finish, using the checked clock_ones and clock_tail leaves.
 #[verifier::spinoff_prover]
@@ -969,7 +936,6 @@ proof fn slots_accum_returns(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: u
     }),
 {
     reveal(slots_ones_code);
-    slots_accum_receipt_bound(p.l);
     let call = slots_accum_to_ones(fs,bytes,p,neg);
     let (l,n) = slots_accum_walk(p.l,63);
     let e = Words::Empty;
@@ -989,6 +955,9 @@ proof fn slots_accum_returns(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: u
     p.chain(fs,bytes,32*n+10+m,resumed,2);
     let out = slots_end(fs,bytes,next,neg,used);
     let after = slots_end_receipt(next.l);
+    assert(next.l[14] == call.l[14]);
+    assert(0 <= h <= 3 && n <= 63);
+    assert(next.paid == p.paid + 55*n + 46 + 7*h);
     p.chain(fs,bytes,32*n+12+m,next,(after.steps-1) as nat);
     p.chain(fs,bytes,32*n+12+m,next,after.steps);
     out
@@ -2226,6 +2195,7 @@ proof fn slots_probe_single_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, 
         &&& (at(fs, cut, 0) == Kind::Return || at(fs, cut, 0) == Kind::Finish)
         &&& cut.turn(fs, bytes) == Turn::Go(q)
         &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+        &&& q.paid - p.paid <= 3322
     }),
 {
     reveal(slots_ones_code);
@@ -2268,6 +2238,7 @@ proof fn slots_probe_finish(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: us
         &&& (at(fs, cut, 0) == Kind::Return || at(fs, cut, 0) == Kind::Finish)
         &&& cut.turn(fs, bytes) == Turn::Go(q)
         &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+        &&& p.l[0] & 20224 == 20224 ==> q.paid - p.paid <= 3704
         &&& (p.l[10] & p.l[10].wrapping_sub(1) != 0 && p.l[0] & 20224u64 == 20224u64
             ==> super::fence::stays(fs, bytes, p, (steps - 1) as nat, p.depth, p.id, -1))
     }),
@@ -2327,6 +2298,7 @@ proof fn slots_probe_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: us
         let (q, steps) = out;
         &&& steps > 0 && p.run(fs, bytes, steps) == Turn::Go(q)
         &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+        &&& p.l[3] > 1 ==> q.paid - p.paid <= 3985
     }),
 {
     reveal(slots_ones_code);
@@ -2903,6 +2875,7 @@ proof fn slots_probe_band_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, ne
         let (q, steps) = out;
         &&& steps > 0 && p.run(fs, bytes, steps) == Turn::Go(q)
         &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+        &&& p.l[3] > 1 ==> q.paid - p.paid <= 4083
     }),
 {
     reveal(slots_ones_code);
@@ -2955,6 +2928,7 @@ proof fn slots_probe_from_501(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: 
         let (q, steps) = out;
         &&& steps > 0 && p.run(fs, bytes, steps) == Turn::Go(q)
         &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+        &&& p.l[3] > 1 ==> q.paid - p.paid <= 4147
     }),
 {
     reveal(slots_ones_code);
@@ -2964,6 +2938,7 @@ proof fn slots_probe_from_501(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: 
     if ready.pc == 529 {
         let (_, q) = slots_probe_top_return(fs, bytes, ready, neg);
         let steps = 5+tail_steps(ready.l[1], ready.l[14], ready.l[13]);
+        assert(tail_ticks(ready.l[1], ready.l[14], ready.l[13]) <= 128);
         p.chain(fs, bytes, before, ready, steps);
         (q, before+steps)
     } else {
@@ -2971,27 +2946,6 @@ proof fn slots_probe_from_501(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: 
         p.chain(fs, bytes, before, ready, steps);
         (q, before+steps)
     }
-}
-
-spec fn slots_direct_prefix(prefix: u64, modulus: u64) -> bool {
-    prefix < modulus && prefix & prefix.wrapping_add(1) == 0 && prefix != 0
-}
-
-spec fn slots_shifted_prefix(prefix: u64, modulus: u64, sel: u64, low: u64) -> bool {
-    let step = first_one(prefix);
-    &&& prefix < modulus && sel & 20224 == 20224
-    &&& prefix & prefix.wrapping_add(step) == 0
-    &&& (low >= step || sel & 4096 != 0)
-}
-
-/// The late gate can return directly from its mask or through either
-/// ordinary prefix scan before the top/band traversal.
-pub(super) closed spec fn slots_late_quick(sel: u64, a: u64, b: u64) -> bool {
-    let low = first_one(b);
-    let mask = slots_late_mask(sel, low);
-    let modulus = slots_modulus(b);
-    &&& (mask & 65280 == 65280 || slots_direct_prefix(a >> 1, modulus)
-        || slots_shifted_prefix(a >> 1, modulus, mask, low))
 }
 
 /// The first ordinary scan tests the same nonempty low-run prefix and
@@ -3004,7 +2958,7 @@ proof fn slots_probe_run_guard(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg:
         0 <= p.depth, p.depth+p.id < 128,
     ensures ({
         let prefix = p.l[13];
-        let keep = slots_direct_prefix(prefix, p.l[5]);
+        let keep = prefix < p.l[5] && prefix & prefix.wrapping_add(1) == 0 && prefix != 0;
         &&& goes(fs, bytes, p, 24, q)
         &&& q == (Plain { pc: if keep { 347usize } else { 392usize }, paid: p.paid+46, ..p })
     }),
@@ -3474,7 +3428,6 @@ proof fn slots_probe_shift_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, n
         let (q, steps, returned) = out;
         &&& steps > 0 && goes(fs, bytes, p, steps, q)
         &&& 0 <= q.paid - p.paid <= 164
-        &&& slots_shifted_prefix(p.l[13], p.l[5], p.l[0], p.l[4]) ==> returned
         &&& if returned {
             q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
         } else {
@@ -3536,9 +3489,7 @@ proof fn slots_probe_from_331(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: 
         let (q, steps) = out;
         &&& steps > 0 && p.run(fs, bytes, steps) == Turn::Go(q)
         &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
-        &&& (slots_direct_prefix(p.l[13], p.l[5])
-            || slots_shifted_prefix(p.l[13], p.l[5], p.l[0], p.l[4]))
-            ==> q.paid - p.paid <= 489
+        &&& p.l[3] > 1 ==> q.paid - p.paid <= 4357
     }),
 {
     let first = slots_probe_run_guard(fs, bytes, p, neg, used);
@@ -3575,10 +3526,7 @@ proof fn slots_probe_late_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, ne
         let (q, steps) = out;
         &&& steps > 0 && p.run(fs, bytes, steps) == Turn::Go(q)
         &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
-        &&& slots_late_mask(p.l[0], p.l[4]) & 65280 == 65280 ==> q.paid - p.paid <= 48
-        &&& (slots_direct_prefix(p.l[13], p.l[5])
-            || slots_shifted_prefix(p.l[13], p.l[5], slots_late_mask(p.l[0], p.l[4]), p.l[4]))
-            ==> q.paid - p.paid <= 536
+        &&& q.paid - p.paid <= 4404
     }),
 {
     let entry = slots_late_gate(fs, bytes, neg, p);
@@ -3940,14 +3888,12 @@ proof fn slots_probe_body_returns(fs: Seq<Function>, bytes: Seq<u8>, neg: usize,
         let (q, steps) = out;
         &&& steps > 0 && p.run(fs, bytes, steps) == Turn::Go(q)
         &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
-        &&& p.l[3] > 1 && slots_late_quick(p.l[0], p.l[1], p.l[2])
-            && p.l[13] == p.l[1] >> 1 ==> q.paid - p.paid <= 569
+        &&& p.l[3] > 1 ==> q.paid - p.paid <= 4437
     }),
 {
     reveal(slots_ones_code);
     reveal(slots_early_code);
     reveal(slots_late_code);
-    reveal(slots_late_quick);
     let b = p.l[2];
     let first = slots_general_entry(fs, bytes, neg, p);
     let count = if b >> 63 != 0 { 17nat } else { 19nat };
@@ -3996,7 +3942,8 @@ pub(super) proof fn slots_probe_general_call(fs: Seq<Function>, bytes: Seq<u8>, 
         &&& steps > 9 && p.run(fs, bytes, steps) == Turn::Go(q)
         &&& q.x is Put && q == gave(p, q.x->Put_0, x, q.paid)
         &&& p.turn(fs, bytes) is Go
-        &&& position > 1 && slots_late_quick(sel, a, b) ==> q.paid - p.paid <= 587
+        &&& position > 1 ==> q.paid - p.turn(fs, bytes)->Go_0.paid <= 4451
+            && q.paid - p.paid <= 4455
         &&& super::fence::stays(fs, bytes, p.turn(fs, bytes)->Go_0, (steps - 2) as nat, p.depth + 1, id, -1)
         &&& exists |cut: Plain|
             #[trigger] p.run(fs, bytes, (steps - 1) as nat) == Turn::Go(cut)
