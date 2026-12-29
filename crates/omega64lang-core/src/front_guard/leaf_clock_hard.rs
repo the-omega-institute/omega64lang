@@ -3875,4 +3875,91 @@ pub(super) proof fn short_board_table_on_mode(fs: Seq<Function>, bytes: Seq<u8>,
     (q, n)
 }
 
+/// The ordinary three-division caller pays the eight arguments and the
+/// actual Euclidean prefix before budgeting the board at PC47.
+#[verifier::spinoff_prover]
+pub(super) proof fn short_board_after_euclid(fs: Seq<Function>, bytes: Seq<u8>,
+    ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
+    guard: usize, inc: usize, reader: usize, board: usize, caller: RowPoint, prefix: EuclidPrefix,
+    p: Plain, m: super::replay_link::ModeMachine, total: int, tables: ColumnCall, suffix: SumSuffix)
+    -> (out: (Plain, nat))
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        crate::procedure::valid_program(fs, ops), prefix.steps(fs, clock, neg, word),
+        prefix.start.at.len() > 12, caller.heaps.len() > 0,
+        caller.call(fs, prefix.start.at[0]), caller.active.vm.fuel >= 18363,
+        super::replay_link::mode_poised(fs, total, m, p),
+        m.id == prefix.next.active.id && m.vm == prefix.next.active.vm
+            && m.slots == prefix.next.active.slots,
+        m.callers.len() > 0 && m.callers.last() == (super::replay_link::Waiting {
+            id: caller.active.id, vm: caller.active.vm, slots: caller.active.slots,
+        }),
+        prefix.next.heaps.len() > 0 && m.heap.words() == prefix.next.heaps.last().words(),
+        m.vm.frame.depth + clock < 128,
+        tables.clock_tables(suffix), suffix.start().heaps.len() > 0, suffix.exit().heaps.len() > 0,
+        tables.next.active.slots.len() > 26,
+        ({
+            let a = prefix.start.at[0];
+            let l = a.active.slots;
+            let t = tables.next.active.slots;
+            let h = caller.heaps.last();
+            let z = suffix.exit().heaps.last();
+            &&& a.active.id == clock && h.valid() && l[1].value > 0 && l[6].value == 3
+            &&& 0 < l[7].value < l[2].value && l[2].value > 5
+            &&& l[2].value == t[23].value && l[3].value == t[24].value
+            &&& l[4].value == t[25].value && l[5].value == t[26].value
+            &&& retains(&z, &h, t[25].value, z.words().len())
+            &&& board_suffix(&suffix.start().heaps.last(), t[26].value)
+            &&& h.active() + crate::business_bounds::clock_bytes(l[0].value, l[1].value) + 1776
+                <= crate::mode_transfer::quota()
+        }),
+    ensures ({
+        let (q, n) = out;
+        &&& m.vm.fuel + 203 == caller.active.vm.fuel
+        &&& p.pc == 47 && p.l[11] == 3 && n > 0 && p.run(fs, bytes, n) == Turn::Go(q)
+        &&& q == (Plain { h: q.h, used: q.used, ..leaves(p, 0, q.paid) })
+        &&& q.paid - (total - caller.active.vm.fuel) <= 18363
+        &&& q.used - p.used <= 1776 && q.h.len() == p.h.len()
+        &&& super::replay_link::mode_surely(fs, bytes, total, m, p, n)
+    }),
+{
+    reveal(clock_graph);
+    let a = prefix.start.at[0];
+    let e = prefix.next;
+    let orig = caller.heaps.last();
+    let initial = suffix.exit().heaps.last();
+    let after = e.heaps.last();
+    let h = crate::mode_transfer::rebased(&m.heap);
+    let l = a.active.slots;
+    let table = tables.next.active.slots[25].value;
+    assert(0 < l[7].value < l[2].value < table < initial.words().len() <= orig.words().len());
+    prefix.counted(fs, clock, neg, word, caller);
+    assert(a.active.vm.fuel + 8 == caller.active.vm.fuel);
+    assert(e.active.vm.stack.len() == e.active.vm.frame.base);
+    super::replay_link::poised_live(fs, total, m, p);
+    assert(h.words() == after.words());
+    assert(h.active() == after.active());
+    assert(super::replay_link::agrees(fs, total, m.on(h), p.counted(m.heap.active() as int)));
+    assert(p.pc == 47 && p.x == Words::Empty && p.rest is Above);
+    assert(super::replay_link::valued(m.slots, p.l));
+    assert(p.l.len() == 15 && m.slots.len() == 15);
+    assert forall |j: int| 0 <= j < 8 implies #[trigger] p.l[j] == l[j].value by {
+        assert(e.active.slots[j] == l[j]);
+        assert(m.slots[j] == e.active.slots[j]);
+        assert(p.l[j] == m.slots[j].value);
+    }
+    assert(p.l[0] == l[0].value && p.l[1] == l[1].value && p.l[11] == 3);
+    assert(h.valid() && h.words().len() == p.h.len());
+    crate::buffer_rules::replay_limits();
+    assert(p.h.len() <= 2_000_001);
+    assert(retains(&initial, &h, table, initial.words().len())) by {
+        assert forall |j: int| table <= j < initial.words().len() implies
+            #[trigger] h.words()[j] == initial.words()[j] by {
+            assert(j != l[7].value);
+            assert(h.words()[j] == after.words()[j] && after.words()[j] == orig.words()[j]);
+        }
+    }
+    short_board_table_on_mode(fs, bytes, ops, clock, neg, word, trial, guard, inc,
+        reader, board, p, m, total, tables, suffix)
+}
+
 }
