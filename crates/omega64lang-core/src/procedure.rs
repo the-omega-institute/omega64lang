@@ -716,6 +716,11 @@ pub proof fn arrived_height(fs: Seq<Function>, ops: Seq<(&str, usize, usize)>, i
     ensures p.height <= 128,
 {}
 
+/// Share the executable height limit with the proof of a moved answer.
+pub(crate) proof fn value_limit()
+    ensures VALUE_LIMIT == 128,
+{}
+
 pub proof fn destination_arrived(fs: Seq<Function>, ops: Seq<(&str, usize, usize)>, id: int, p: Point)
     requires valid_program(fs, ops), 0 <= id < fs.len(),
         destination(fs[id].code@, p.pc as int, p.height as int),

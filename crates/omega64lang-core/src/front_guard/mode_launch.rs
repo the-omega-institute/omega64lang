@@ -73,6 +73,9 @@ pub(crate) proof fn ordinary_first_mode_round(fs: Seq<Function>, bytes: Seq<u8>,
     let b = ModeMachine { vm: next.active.vm, ..a };
     let h = first.heaps.last();
     assert(u == a.on(h).b && v == b.on(h).b);
+    crate::procedure::value_limit();
+    let height = b.vm.stack.len() - b.vm.frame.base;
+    assert(height == 1 && 0 <= height <= VALUE_LIMIT);
     assert(answer((Ok(ReplayProgress::Moved), None), b.vm) == Answer::Moved);
     assert(mode_read(fs, bytes, 0, a.on(h), b.on(h), Answer::Moved));
     assert(mode_turn(fs, bytes, a, b, moved()));
@@ -910,7 +913,19 @@ pub(super) proof fn mode_zero_parse_entry(fs: Seq<Function>, bytes: Seq<u8>, sou
     reveal(RowTrace::ordinary_operations);
     assert(RowTrace::ordinary_prefix(fs, bytes, v));
     assert(v[0] == w[0].launch_point(v[0].heaps));
-    assert(v[0] == (RowPoint { heaps: seq![rebased(&h)], ..root.first_point(fs) }));
+    let entry = root.first_point(fs);
+    assert(v[0] == (RowPoint { heaps: seq![rebased(&h)], ..entry })) by {
+        reveal(main_render_code);
+        assert(main + 1 == fs.len() && root.id + 1 == fs.len());
+        assert(main == root.id);
+        let start = w[0];
+        assert(start.id == entry.active.id && start.vm == entry.active.vm);
+        assert(start.slots == entry.active.slots && start.files == entry.files);
+        assert(start.callers.len() == 0);
+        assert(v[0].active == entry.active && v[0].files == entry.files);
+        assert(v[0].callers =~= entry.callers);
+        assert(v[0].heaps == seq![rebased(&h)]);
+    }
     assert(v[0].active.vm.fuel + 3 == 500_000_000);
     let a = v[0].heaps.last();
     assert(projected_launch(w, v, seg));
