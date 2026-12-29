@@ -730,6 +730,7 @@ fn edge(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u
         path.v[at].active.kind(fs)==Kind::Op(i),input(old(h),path.v[at]),
     ensures moved(fs,bytes,files,path,at,i,old(h),final(h)),input(final(h),path.v[at+1]),
         final(h).files==old(h).files,final(h).budget==old(h).budget,
+        final(h).bytes==old(h).bytes,final(h).pending==old(h).pending,final(h).name==old(h).name,
 {
     let ghost q=path.v[at];
     let ghost r=path.v[at+1];
@@ -1243,7 +1244,7 @@ spec fn sliced(&self,end:&H)->bool {
     let issue=f>=4 && self.good(x) && y+z<=src.len() && d<=2000000;
     let built=issue && self.memory>=8*z;
     let push=built && f>4;
-    &&& end.files==self.files && end.budget==self.budget && end.pending==self.pending
+    &&& end.files==self.files && end.budget==self.budget && end.pending==self.pending && end.name==self.name
     &&& end.mode==self.mode && end.table==self.table && end.bytes==self.bytes
     &&& end.fuel+(if f<4 {f as int} else if push {5int}else{4int})==f
     &&& end.fault==if f<4 {1u8} else if !self.good(x) {8u8} else if y+z>src.len() {12u8}

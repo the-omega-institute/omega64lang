@@ -177,6 +177,8 @@ pub(super) fn step(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):
         i!=23,site(fs,bytes,files,path.v[at],i),state_linked(final(h),path.v[at+1]),
         i!=24 ==> final(h).files==old(h).files && final(h).budget==old(h).budget,
         i==24 ==> final(h).budget<=old(h).budget && final(h).files.view()!=old(h).files.view(),
+        projects_buffer_op(i) ==>
+            h_projection(final(h)) == buffer_projection(h_projection(old(h)), path.v[at+1]),
 {
     if i==24 {
         save::edge(h,i,Ghost(fs),Ghost(bytes),Ghost(files),Ghost(path),Ghost(at));
@@ -194,6 +196,7 @@ pub(super) fn step(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):
             }
         }
         edge(h,i,Ghost(fs),Ghost(bytes),Ghost(files),Ghost(path),Ghost(at));
+        proof { buffer_projection_matches(old(h), h, path.v[at], path.v[at+1]); }
     }
 }
 }
@@ -365,6 +368,11 @@ fn advance(h:&mut H,fs:&[Function],bytes:&[u8],row:&Fetch,
             Kind::Text { .. } => false,
             _ => true,
         } ==> h_projection(final(h)) == stack_fuel_projection(h_projection(old(h)), path.v[at+1]),
+        match path.v[at].active.kind(fs@) {
+            Kind::Op(i) if projects_buffer_op(i) =>
+                h_projection(final(h)) == buffer_projection(h_projection(old(h)), path.v[at+1]),
+            _ => true,
+        },
 {
     let ghost q = path.v[at];
     let ghost r = path.v[at+1];
@@ -540,6 +548,48 @@ spec fn projection_linked(p: &HStateProjection, q: RowPoint) -> bool {
 // the incoming projection, including the buffers the replay does not record.
 spec fn stack_fuel_projection(p: HStateProjection, next: RowPoint) -> HStateProjection {
     HStateProjection { stack: values(next.active.vm.stack), fuel: next.active.vm.fuel as u64, ..p }
+}
+
+spec fn projects_buffer_op(i: usize) -> bool {
+    12 <= i <= 22 || i == 27
+}
+
+// Buffer operations may replace a heap version and its charged-cell count.
+// Both come from the same successor that supplies the stack and fuel.
+spec fn buffer_projection(p: HStateProjection, r: RowPoint) -> HStateProjection {
+    let m = r.heaps.last();
+    HStateProjection {
+        heap: Seq::new(m.words().len(), |i: int| m.words()[i]@),
+        memory: (256000000 - 8 * m.used()) as u64,
+        ..stack_fuel_projection(p, r)
+    }
+}
+
+proof fn buffer_projection_matches(before: &H, after: &H, q: RowPoint, r: RowPoint)
+    requires input(before, q), input(after, r),
+        before.files == after.files, before.budget == after.budget,
+        before.bytes == after.bytes, before.pending == after.pending, before.name == after.name,
+    ensures h_projection(after) == buffer_projection(h_projection(before), r),
+{
+    let actual = h_projection(after);
+    let expected = buffer_projection(h_projection(before), r);
+    assert(actual.heap =~= expected.heap) by {
+        assert forall |i: int| 0 <= i < actual.heap.len() implies
+            #[trigger] actual.heap[i] == expected.heap[i] by {
+            assert(after.heap@[i]@ == r.heaps.last().words()[i]@);
+        };
+    };
+}
+
+proof fn buffer_projection_link(p: HStateProjection, q: RowPoint, r: RowPoint)
+    requires projection_linked(&p, q), r.heaps.last().valid(), r.files == q.files,
+    ensures projection_linked(&buffer_projection(p, r), r),
+{
+    crate::buffer_rules::replay_limits();
+    let m = r.heaps.last();
+    let next = buffer_projection(p, r);
+    assert forall |i: int| 0 <= i < m.words().len() implies
+        #[trigger] next.heap[i] == m.words()[i]@ by {};
 }
 
 proof fn control_projection_link(fs: Seq<Function>, q: RowPoint, r: RowPoint, p: HStateProjection)
