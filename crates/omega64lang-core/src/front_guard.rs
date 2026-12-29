@@ -76618,6 +76618,157 @@ pub struct FieldRead {
 }
 
 impl FieldRead {
+    // Op14 records a new snapshot of the same heap. Only its value
+    // enters the local byte certificate, which has no new allocation.
+    #[verifier::spinoff_prover]
+    proof fn recover_byte(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+        i: int, last: int, start: RowPoint, s: Seq<u8>) -> (at: Seq<ReplayState>)
+        requires vm_prefix(fs, bytes, v), 0 <= i <= last < v.len(),
+            matches!(v.index(last).active.kind(fs), Kind::Return | Kind::Finish),
+            scan_steps(fs, start.active.id), start.active.vm.frame.pc == 9,
+            start == (RowPoint { heaps: start.heaps, ..v[i] }),
+            start.heaps.len() > 0 && v[i].heaps.len() > 0,
+            start.heaps.last() == v[i].heaps.last(),
+            start.active.vm.frame.base == start.active.vm.stack.len(),
+            start.active.slots.len() == 7,
+            token_bytes(&start.heaps.last(), start.active.slots[0].value, s),
+            start.active.slots[1].value < start.active.slots[2].value <= s.len(),
+        ensures i+4 <= last, at == Seq::new(5, |j:int| v[i+j].active.vm),
+            byte_steps(fs, start.active.id, start, at, v[i+4].active.slots),
+            v[i+3].heaps == v[i].heaps.push(start.heaps.last()),
+            v[i+4].heaps == v[i+3].heaps && v[i+4].files == start.files,
+            v[i+4].callers == start.callers && v[i+4].active.id == start.active.id,
+            v[i+4].active.vm.frame.pc == 13 && v[i+4].active.vm.fuel + 7 == start.active.vm.fuel,
+            v[i+4].active.slots == start.active.slots.update(5,
+                arg(s[start.active.slots[1].value as int] as u64)),
+    {
+        reveal(scan_steps);
+        let id = start.active.id;
+        let l = start.active.slots;
+        let h = start.heaps.last();
+        RowTrace::parse_recover_line_local(fs, bytes, v, i, last);
+        assert(v[i+1].active.vm.frame.pc == 10);
+        RowTrace::parse_recover_line_local(fs, bytes, v, i+1, last);
+        let a = v[i+2];
+        let b = v[i+3];
+        assert(a.active.vm.frame.pc == 11 && a.active.kind(fs) == Kind::Op(14));
+        assert(i+2 < last);
+        RowTrace::launch_vm_step(fs, bytes, v, i+2);
+        assert(a.active.vm.stack == start.active.vm.stack.push(l[0]).push(l[1]));
+        RowTrace::parse_recover_line_value(fs, bytes, a, b, &h, 14, seq![l[0], l[1]]);
+        a.launch_vm_data(fs, bytes, b);
+        let ready = a.dispatch_input(fs, b);
+        assert(a.moved(fs, bytes, b, ready));
+        a.launch_vm_buffer(fs, bytes, b, ready);
+        assert(b.heaps == v[i].heaps.push(h));
+        assert(b.active.vm.frame.pc == 12);
+        RowTrace::parse_recover_line_local(fs, bytes, v, i+3, last);
+        assert(v[i].vm_step(fs, bytes, v[i+1]));
+        assert(v[i+1].vm_step(fs, bytes, a));
+        assert(b.vm_step(fs, bytes, v[i+4]));
+        assert(v[i+4].files == start.files);
+        let at = Seq::new(5, |j:int| v[i+j].active.vm);
+        reveal(byte_steps);
+        assert(byte_steps(fs, id, start, at, v[i+4].active.slots));
+        byte_value(fs, id, start, at, v[i+4].active.slots, s);
+        at
+    }
+
+    // The comment test uses the same two numeric events and the actual
+    // branch receipt. A fallthrough leaves the space call for the next step.
+    #[verifier::spinoff_prover]
+    pub(super) proof fn recover_read(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+        i: int, last: int, start: RowPoint, s: Seq<u8>) -> (read: FieldRead)
+        requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+            0 <= i <= last < path.v.len(),
+            matches!(path.v.index(last).active.kind(fs), Kind::Return | Kind::Finish),
+            scan_steps(fs, start.active.id), start.active.vm.frame.pc == 9,
+            start == (RowPoint { heaps: start.heaps, ..path.v[i] }),
+            path.v[i].heaps.len() > 0 && start.heaps.len() > 0,
+            start.heaps.last() == path.v[i].heaps.last(),
+            ({
+                let l = start.active.slots;
+                &&& l.len() == 7
+                &&& FieldLead::ready_mode(start, start.active.id, s, l[1].value as int, l[2].value as int)
+                &&& l[1].value < l[2].value
+            }),
+        ensures read.steps(fs, start.active.id, start), ({
+            let v = path.v;
+            let l = start.active.slots;
+            let byte = s[l[1].value as int];
+            let taken = l[3].value == 1 && byte == 35;
+            let end = if taken { i+11 } else { i+10 };
+            let b = read.next;
+            &&& end <= last && read.at == Seq::new(10, |j:int| v[i+j].active.vm)
+            &&& read.at[9].frame.pc == 18
+            &&& read.jump == if taken { Some(v[i+10].active.vm) } else { None }
+            &&& (taken ==> v[i+10].active.vm.frame.pc == 19)
+            &&& b == (RowPoint { heaps: start.heaps, ..v[end] })
+            &&& v[end].heaps == v[i].heaps.push(start.heaps.last())
+            &&& b.heaps == start.heaps && b.files == start.files && b.callers == start.callers
+            &&& b.active.id == start.active.id && b.active.slots == l.update(5, arg(byte as u64))
+            &&& b.active.vm.frame.base == start.active.vm.frame.base
+            &&& b.active.vm.frame.depth == start.active.vm.frame.depth
+            &&& b.active.vm.stack == start.active.vm.stack && b.active.vm.fuel + 19 == start.active.vm.fuel
+            &&& b.active.vm.frame.pc == if taken { 83usize } else { 21usize }
+        }),
+    {
+        reveal(scan_steps);
+        let v = path.v;
+        let seg = path.seg;
+        let id = start.active.id;
+        let first = Self::recover_byte(fs, bytes, v, i, last, start, s);
+        RowTrace::parse_recover_line_local(fs, bytes, v, i+4, last);
+        assert(v[i+5].active.vm.frame.pc == 14);
+        RowTrace::parse_recover_line_local(fs, bytes, v, i+5, last);
+        assert(v[i+6].active.vm.frame.pc == 15 && v[i+6].active.kind(fs) == Kind::Op(10));
+        assert(i+6 < last);
+        RowTrace::launch_vm_step(fs, bytes, v, i+6);
+        RowTrace::ordinary_operation_on(fs, bytes, v, seg, i+6);
+        RowTrace::launch_vm_numeric(fs, bytes, v[i+6], v[i+7], 10);
+        assert(v[i+7].active.vm.frame.pc == 16);
+        RowTrace::parse_recover_line_local(fs, bytes, v, i+7, last);
+        assert(v[i+8].active.vm.frame.pc == 17 && v[i+8].active.kind(fs) == Kind::Op(7));
+        assert(i+8 < last);
+        RowTrace::launch_vm_step(fs, bytes, v, i+8);
+        RowTrace::ordinary_operation_on(fs, bytes, v, seg, i+8);
+        RowTrace::launch_vm_numeric(fs, bytes, v[i+8], v[i+9], 7);
+        let test = v[i+9];
+        assert(test.active.vm.frame.pc == 18);
+        RowTrace::parse_recover_line_control(fs, bytes, v, i+9, last);
+        assert(RowTrace::ordinary_operation(fs, bytes, test, v[i+10], seg[i+9], seg[i+10]));
+        assert(test.record_step(fs, bytes, v[i+10], &seg[i+9], &seg[i+10]));
+        test.record_move(fs, bytes, v[i+10], &seg[i+9], &seg[i+10]);
+        let taken = test.active.vm.stack.last().value != 0;
+        assert(test.record_answer(fs, v[i+10], &seg[i+9], &seg[i+10]));
+        assert(v[i+10].active.vm.frame.pc == if taken { 19usize } else { 21usize });
+        if taken {
+            assert(v[i+10].active.vm.frame.pc == 19);
+            RowTrace::parse_recover_line_control(fs, bytes, v, i+10, last);
+            assert(v[i+10].vm_step(fs, bytes, v[i+11]));
+        }
+        let end = if taken { i+11 } else { i+10 };
+        assert(v[i+4].vm_step(fs, bytes, v[i+5]));
+        assert(v[i+5].vm_step(fs, bytes, v[i+6]));
+        assert(v[i+7].vm_step(fs, bytes, v[i+8]));
+        assert(v[end].active.slots == v[i+4].active.slots);
+        assert(v[end].files == start.files && v[end].heaps == v[i+4].heaps);
+        let at = Seq::new(10, |j:int| v[i+j].active.vm);
+        assert(at.take(5) =~= first);
+        let read = FieldRead {
+            at, jump: if taken { Some(v[i+10].active.vm) } else { None },
+            next: RowPoint { heaps: start.heaps, ..v[end] },
+        };
+        reveal(byte_steps);
+        reveal(hash_steps);
+        reveal(FieldRead::steps);
+        assert(byte_steps(fs, id, start, at, read.next.active.slots));
+        assert(hash_steps(fs, id, at, 4, read.next.active.slots));
+        assert(read.steps(fs, id, start));
+        read.advance(fs, id, start, s);
+        assert(taken == (start.active.slots[3].value == 1 && s[start.active.slots[1].value as int] == 35));
+        read
+    }
     #[verifier::opaque]
     pub open spec fn steps(self, fs: Seq<Function>, id: usize, point: RowPoint) -> bool {
         let v = self.at;
@@ -76992,6 +77143,59 @@ pub struct FieldLead {
 }
 
 impl FieldLead {
+    // A comment at the current head is a complete one-visit lead.
+    // The caller supplies the projected head, not a prebuilt visit.
+    #[verifier::spinoff_prover]
+    pub(super) proof fn recover_comment(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+        i: int, last: int, start: RowPoint, s: Seq<u8>, p: int) -> (lead: FieldLead)
+        requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+            0 <= i <= last < path.v.len(),
+            matches!(path.v.index(last).active.kind(fs), Kind::Return | Kind::Finish),
+            scan_steps(fs, start.active.id), table_sites(fs[start.active.id as int].code@),
+            start == (RowPoint { heaps: start.heaps, ..path.v[i] }),
+            path.v[i].heaps.len() > 0 && start.heaps.len() > 0,
+            start.heaps.last() == path.v[i].heaps.last(),
+            start.active.vm.frame.pc == 3,
+            Self::ready_mode(start, start.active.id, s, p, line_limit(s, p)),
+            start.active.slots[3].value == 1,
+            p < line_limit(s, p) && s[p] == 35,
+        ensures lead.steps(fs, start.active.id, start), ({
+            let v = path.v;
+            let b = RowPoint { heaps: start.heaps, ..v[i+15] };
+            &&& i+15 <= last && lead.heads == seq![start, b] && lead.visits.len() == 1
+            &&& lead.visits[0].guard.next.active.vm.frame.pc == 9
+            &&& lead.visits[0].read is Some && lead.visits[0].read.unwrap().next == b
+            &&& lead.visits[0].blank is None && lead.visits[0].skip is None
+            &&& v[i+15].heaps == v[i].heaps.push(start.heaps.last())
+            &&& b.active.vm.frame.pc == 83 && b.active.vm.fuel + 26 == start.active.vm.fuel
+            &&& b.active.id == start.active.id && b.active.slots == start.active.slots.update(5, arg(35))
+            &&& b.active.vm.stack == start.active.vm.stack && b.callers == start.callers
+            &&& b.active.vm.frame.base == start.active.vm.frame.base
+            &&& b.active.vm.frame.depth == start.active.vm.frame.depth
+            &&& b.files == start.files
+            &&& field_walk(fs, start.active.id, &start.heaps.last(), s,
+                crate::control::values(start.active.slots), false, 1, crate::control::values(b.active.slots))
+        }),
+    {
+        let id = start.active.id;
+        let guard = FieldGuard::recover_outer(fs, bytes, path, i, last, start);
+        let a = guard.next;
+        assert(a.active.vm.frame.pc == 9 && a.active.slots == start.active.slots);
+        assert(a.heaps == start.heaps && path.v[i+4].heaps == path.v[i].heaps);
+        let read = FieldRead::recover_read(fs, bytes, path, i+4, last, a, s);
+        let b = read.next;
+        assert(b.active.vm.frame.pc == 83);
+        let visit = FieldVisit { guard, read: Some(read), blank: None, skip: None };
+        let lead = FieldLead { heads: seq![start, b], visits: seq![visit] };
+        reveal(FieldVisit::steps);
+        reveal(FieldLead::steps);
+        assert(visit.steps(fs, id, start, b));
+        assert(lead.visit(fs, id, 0));
+        assert(lead.steps(fs, id, start));
+        lead.finish(fs, id, start, s, p, line_limit(s, p));
+        lead.project(fs, id, start, s, p, line_limit(s, p));
+        lead
+    }
     spec fn visit(self, fs: Seq<Function>, id: usize, i: int) -> bool {
         self.visits[i].steps(fs, id, self.heads[i], self.heads[i+1])
     }
