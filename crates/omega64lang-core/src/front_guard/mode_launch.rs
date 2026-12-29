@@ -1257,6 +1257,47 @@ proof fn mode_zero_parse_skip_line(fs: Seq<Function>, bytes: Seq<u8>, path: Driv
     (trace, line)
 }
 
+// Project the same guard turns, exposing the zero-charge PC42 back edge.
+#[verifier::spinoff_prover]
+proof fn mode_zero_parse_skip_guard(fs: Seq<Function>, bytes: Seq<u8>,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath,
+    line: usize, fields: usize, row: usize, k: int, n: nat) -> (out: DrivePath)
+    requires mode_zero_parse_prefix(fs, bytes, w, path),
+        path.v.len() == k+9 && path.v.last().active.vm.frame.pc == 42,
+        field_sites(fs, path.v.last().active.id, line, fields, row),
+        n > 0 && path.v.len()+n <= w.len() && path.v.len()-1+n <= o.len(),
+        guard_turns(fs, bytes, w, o, path.v.len()-1, n),
+    ensures out.follows(path), out.v.len() == path.v.len()+n,
+        mode_zero_parse_prefix(fs, bytes, w, out), ({
+            let a = out.v[k+8];
+            let b = out.v[k+9];
+            &&& a.active.vm.frame.pc == 42 && b.active.vm.frame.pc == 4
+            &&& b.active.vm.fuel == a.active.vm.fuel && b.active.vm.stack == a.active.vm.stack
+            &&& b.active.slots == a.active.slots && b.callers == a.callers
+            &&& b.heaps == a.heaps && b.files == a.files && out.seg[k+9] == out.seg[k+8]
+        }),
+{
+    assert(path.v.last().active.kind(fs) == Kind::End(Some(4))) by {
+        reveal(field_sites);
+        reveal(parse_loop_code);
+    }
+    let out = mode_zero_parse_project_guard(fs, bytes, w, o, path, n);
+    assert(out.v[k+8] == path.v.last());
+    out
+}
+
+// Only the launch and the already recorded line endpoints are needed here.
+#[verifier::spinoff_prover]
+proof fn mode_zero_parse_skip_endpoints(old: Seq<RowPoint>, v: Seq<RowPoint>, cut: ParseLineCalls)
+    requires 121 <= old.len() <= v.len(), v.take(old.len() as int) == old,
+        126 <= cut.line < cut.fields_back < old.len(),
+    ensures v.take(121) == old.take(121), v[120] == old[120],
+        v[cut.line-2] == old[cut.line-2], v[cut.line] == old[cut.line],
+        v[cut.fields_back] == old[cut.fields_back],
+{
+    assert(v.take(121) =~= old.take(121));
+}
+
 // Consume an actual zero-field call on the same mode-zero path. The
 // prefix stops at PC42. The next guard takes eleven turns, plus the
 // break when the updated cursor has reached or passed EOF.
@@ -1323,17 +1364,11 @@ pub(super) proof fn mode_zero_parse_zero_skip(fs: Seq<Function>, bytes: Seq<u8>,
 {
     let old = path.v;
     let k = cut.fields_back;
-    assert(old.last().active.kind(fs) == Kind::End(Some(4))) by {
-        reveal(field_sites);
-        reveal(parse_loop_code);
-    }
     let n = if line_limit(source, p)+1 < source.len() { 12nat } else { 13nat };
-    let extended = mode_zero_parse_project_guard(fs, bytes, w, o, path, n);
+    let extended = mode_zero_parse_skip_guard(fs, bytes, w, o, path, scan.line, scan.fields, row, k, n);
     let v = extended.v;
     mode_zero_parse_skip_calls(fs, old, v, cut, scan.line, scan.fields);
-    assert(v.take(121) =~= old.take(121));
-    assert(v[120] == old[120] && v[cut.line-2] == old[cut.line-2] && v[cut.line] == old[cut.line]);
-    assert(v[k+8] == old.last() && extended.seg[k+8] == path.seg.last());
+    mode_zero_parse_skip_endpoints(old, v, cut);
     let (trace, line) = mode_zero_parse_skip_line(fs, bytes, extended, scan, render, parse, row, source, cut, p);
     (extended, trace, line)
 }
