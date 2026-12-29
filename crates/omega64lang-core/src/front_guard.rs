@@ -46070,6 +46070,13 @@ impl ParseLineCalls {
             head: v[j+2].active, first: v[j+3].active.vm }
     }
 
+    pub open spec fn with_observed_line(self,v:Seq<RowPoint>,run:FieldTrace,line:LineScan) -> FieldTrace {
+        FieldTrace {
+            line, entry: self.field_entry(v), line_visits: line.passes.len(),
+            stop: line.end.slots[1].value, ..run
+        }
+    }
+
     // Source observations for the two child bodies. The actual parent
     // continuations come from the completed VM prefix.
     pub open spec fn child_scan(self,fs:Seq<Function>,v:Seq<RowPoint>,line:usize,fields:usize,
@@ -46077,10 +46084,8 @@ impl ParseLineCalls {
         let i = self.line;
         let m = self.line_back;
         let j = self.fields;
-        let k = self.fields_back;
         let parse = v[i].active.id;
         let h = v[i].heaps.last();
-        let ret = self.parent_receipt(v,run,scan);
         &&& v[i-2].active.id == parse && v[i-2].active.vm.frame.pc == 17
         &&& v[i-2].active.vm.stack.len() == v[i-2].active.vm.frame.base
         &&& v[i-2].active.slots == v[i-1].active.slots && v[i-1].active.slots == v[i].active.slots
@@ -46089,12 +46094,56 @@ impl ParseLineCalls {
         &&& run.line.end.id == line && run.line.end.vm.frame.pc == 21
         &&& v[m-1].heaps.last() == h && v[j+1].heaps.last() == h
         &&& run.entry == self.field_entry(v)
+        &&& self.field_child_scan(fs,v,fields,run,scan)
+    }
+
+    /// The outstanding field-body evidence starts at the actual PC3 and
+    /// ends at PC83 of the same call. Its heap history records field writes.
+    pub open spec fn field_child_scan(self,fs:Seq<Function>,v:Seq<RowPoint>,fields:usize,
+        run:FieldTrace,scan:FieldScan) -> bool {
+        let j = self.fields;
+        let k = self.fields_back;
+        let observed = FieldTrace { entry: self.field_entry(v), ..run };
+        let ret = self.parent_receipt(v,observed,scan);
         &&& run.heap.len() > 0 && run.heap[0] == v[j+2].heaps.last()
         &&& run.heap.last() == v[k].heaps.last()
         &&& v[k-2].active.id == fields && v[k-2].active.vm.frame.pc == 83
-        &&& scan.steps(fs,fields,ret.begin(run),RowPoint {
+        &&& scan.steps(fs,fields,ret.begin(observed),RowPoint {
             active: v[k-2].active, heaps: run.heap, ..ret.entered
         },run)
+    }
+
+    // The field-body certificate reads the field logs and heap history.
+    // Replacing the line scan and binding the actual field entry preserves it.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_walk_bind_line_scan(self,fs:Seq<Function>,v:Seq<RowPoint>,fields:usize,
+        run:FieldTrace,scan:FieldScan,line:LineScan) -> (bound:FieldTrace)
+        requires self.field_child_scan(fs,v,fields,run,scan),
+        ensures bound == self.with_observed_line(v,run,line),
+            self.field_child_scan(fs,v,fields,bound,scan),
+    {
+        let bound = self.with_observed_line(v,run,line);
+        let observed = FieldTrace { entry: self.field_entry(v), ..run };
+        let ret = self.parent_receipt(v,observed,scan);
+        let a = ret.begin(observed);
+        let b = RowPoint { active: v[self.fields_back-2].active, heaps: run.heap, ..ret.entered };
+        reveal(FieldScan::steps);
+        reveal(FieldScan::rounds);
+        assert(scan.steps(fs,fields,a,b,run));
+        assert forall |j:int| #![trigger scan.words[j].steps(fs,fields,scan.at(a,j),bound,j)]
+            #![trigger scan.at(a,j)]
+            0 <= j < scan.words.len() implies
+                scan.words[j].steps(fs,fields,scan.at(a,j),bound,j)
+                && scan.at(a,j).active.vm.frame.pc == 3 by {
+            assert(scan.words[j].steps(fs,fields,scan.at(a,j),run,j));
+            assert(scan.at(a,j).active.vm.frame.pc == 3);
+            reveal(FieldRound::steps);
+        }
+        assert(scan.steps(fs,fields,a,b,bound));
+        let bound_ret = self.parent_receipt(v,bound,scan);
+        assert((FieldTrace { entry: self.field_entry(v), ..bound }) == bound);
+        assert(bound_ret.begin(bound) == a && bound_ret.entered == ret.entered);
+        bound
     }
 
     pub open spec fn actual(self,fs:Seq<Function>,v:Seq<RowPoint>,line:usize,fields:usize,end:int) -> bool {
@@ -46232,6 +46281,7 @@ impl RowTrace {
             &&& setup.states == Seq::new(6,|j:int| v[i+j].active.vm) && setup.old == a.active.slots
             &&& setup.locals(fs,a.active.id,b.active.slots,5)
             &&& b.active.id == a.active.id && b.active.vm.frame.pc == 25 && b.callers == a.callers
+            &&& b.heaps == a.heaps
             &&& b.active.vm.fuel+5 == a.active.vm.fuel
         }),
     {
@@ -46776,12 +46826,12 @@ impl RowTrace {
         line
     }
 
-    // Join an existing loop head to the next one using the child's checked
-    // scan and the numeric instructions at this iteration's real indices.
+    // Join the mode-zero loop heads using the actual line call. The field
+    // body supplies its scan at the existing fields_of call boundaries.
     #[verifier::spinoff_prover]
     pub proof fn ordinary_walk_iteration(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,
         launch:Seq<RowPoint>,v:Seq<RowPoint>,scan:ParseLines,row:usize,s:Seq<u8>,
-        run:FieldTrace,field:FieldScan,n:int,p:int,start:int) -> (line:ParseLine)
+        fields_run:FieldTrace,field:FieldScan,n:int,p:int,start:int) -> (line:ParseLine)
         requires Self::ordinary_prefix(fs,bytes,v), self.ordinary_walk_ready(fs,bytes,v,t),
             Self::ordinary_walk_entry(v,launch,self.points[0].active.id),
             0 <= n <= p < s.len() <= 524288,
@@ -46791,20 +46841,23 @@ impl RowTrace {
             self.parse_line_head(t,n,p,s.len(),start), ({
                 let src = self.points[0].active.slots[0].value;
                 let cut = ParseLineCalls::at(v,120+start+17);
-                let a = v[cut.line-2];
-                let h = a.heaps.last();
                 &&& token_bytes(&self.points[0].heaps.last(),src,s) && self.kept_path(fs,bytes,src,src as nat+1)
-                &&& cut.child_scan(fs,v,scan.line,scan.fields,run,field)
-                &&& run.line.steps(fs,scan.line,&h,src,p,run.line_visits,run.stop)
+                &&& cut.field_child_scan(fs,v,scan.fields,fields_run,field)
             }),
         ensures self.parse_line_scan(fs,scan,line), line.inc == start+11,
-            line.run == run, self.ordinary_walk_guard_events(fs,start), ({
+            self.ordinary_walk_guard_events(fs,start), ({
                 let cut = ParseLineCalls::at(v,120+start+17);
                 let id = self.points[0].active.id;
                 let lf = line_limit(s,p);
                 let next = if lf < s.len() {lf+1} else {lf};
                 let skip = parse_skips_line(s,p);
-                &&& line.store == cut.fields_back-120 && line.ret == cut.parent_receipt(v,run,field)
+                &&& line.run == cut.with_observed_line(v,fields_run,line.run.line)
+                &&& line.run.stop == lf && line.run.line_visits == lf-p+1
+                &&& line.run.line.start == v[cut.line+1].active
+                &&& line.run.line.end == v[cut.line_back-2].active
+                &&& v[cut.line_back-1].resume(fs,v[cut.line_back])
+                &&& v[cut.line_back].active.vm.stack.last() == line.run.line.end.slots[1]
+                &&& line.store == cut.fields_back-120 && line.ret == cut.parent_receipt(v,line.run,field)
                 &&& self.points[line.store].active.vm.stack.last().value
                     == v[cut.fields+2].active.vm.stack.last().value
                 &&& start < line.store && line.store < line.advance+5
@@ -46816,7 +46869,7 @@ impl RowTrace {
                 &&& self.parse_line_head(t,n+1,next,s.len(),line.advance+5)
                 &&& v[cut.line_back].active.vm.fuel+30*(lf-p)+(if lf == s.len() {14int} else {26})
                     == v[cut.line].active.vm.fuel
-                &&& v[cut.fields_back].active.vm.fuel+9+run.field_ticks(p) == v[cut.fields].active.vm.fuel
+                &&& v[cut.fields_back].active.vm.fuel+9+line.run.field_ticks(p) == v[cut.fields].active.vm.fuel
             }),
     {
         reveal(RowTrace::ordinary_walk_ready);
@@ -46833,8 +46886,13 @@ impl RowTrace {
         self.parse_line_guard(fs,bytes,t,start,neg,s.len());
         assert(self.points[i].active.slots[3].value == p);
         self.parse_line_pair(fs,bytes,t,i);
-        self.increment_counter(fs,bytes,t,i,4,1);
+        let guard = self.points[i].active;
+        self.read_table(fs,bytes,t,i,4);
+        self.column_offset(fs,bytes,t,i+1,guard.vm.stack,guard.slots[4],1);
+        self.ordinary(fs,bytes,t,i+3);
         let a = self.points[i+4];
+        assert(a.active.vm.stack == guard.vm.stack && a.active.vm.frame.base == guard.vm.frame.base);
+        assert(a.active.vm.stack.len() == a.active.vm.frame.base);
         assert(a.active.vm.frame.pc == 17 && a.active.slots[3].value == p);
         assert(a.active.slots[4].value == n+1);
         self.parse_line_at(fs,bytes,t,s,i+4);
@@ -46849,11 +46907,29 @@ impl RowTrace {
         assert(self.points[i+6] == v[call] && a == v[call-2]);
         assert(v[call].active.id == id && v[call].active.vm.frame.pc == 19);
         assert(self.points[0] == v[120] && v[call].callers == v[120].callers);
-        Self::ordinary_first_shallow(fs,bytes,v,120);
-        assert(v[end].callers.len() == v[120].callers.len());
         Self::ordinary_walk_calls(fs,bytes,launch,v,id,scan.line,scan.fields,row);
         assert(cut.actual(fs,v,scan.line,scan.fields,end));
         assert(v[cut.line-2] == a);
+        let caller = v[call];
+        let src = self.points[0].active.slots[0].value;
+        let stack = caller.active.vm.stack;
+        assert(caller.heaps == a.heaps && stack.len() >= 2);
+        assert(a.active.slots[0].value == src);
+        assert(stack[stack.len()-2] == a.active.slots[0] && stack.last() == a.active.slots[3]);
+        assert(token_bytes(&caller.heaps.last(),src,s) && stack[stack.len()-2].value == src);
+        assert(stack.last().value == p && caller.active.kind(fs) == Kind::Call(scan.line));
+        let m = cut.line_back;
+        assert(v[m].callers == caller.callers);
+        let line_scan = Self::ordinary_observed_line_scan(fs,bytes,v,call,m,
+            scan.line,scan.fields,row,s);
+        let run = cut.ordinary_walk_bind_line_scan(fs,v,scan.fields,fields_run,field,line_scan);
+        let terminal = cut.fields_back-1;
+        assert(v[terminal].resume(fs,v[cut.fields_back]));
+        assert(matches!(v.index(terminal).active.kind(fs),Kind::Return | Kind::Finish));
+        Self::ordinary_walk_field_setup(fs,bytes,v,m,terminal);
+        assert(v[m].heaps == v[m-1].heaps && v[cut.fields+1].heaps == v[m].heaps);
+        assert(cut.child_scan(fs,v,scan.line,scan.fields,run,field));
+        assert(run.line.steps(fs,scan.line,&a.heaps.last(),src,p,run.line_visits,run.stop));
         let line = self.ordinary_walk_next(fs,bytes,t,v,scan,row,s,cut,run,field,last);
         extent(s,p,s.len() as int,Scan::Line);
         line
