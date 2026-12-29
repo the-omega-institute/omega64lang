@@ -1,26 +1,121 @@
 //! Host boundary for extracting the executable prefix from the verified runtime.
 
+use crate::audit_rules::first_difference;
+#[cfg(not(verus_keep_ghost))]
 use crate::audit_rules::single_annotation;
+#[cfg(not(verus_keep_ghost))]
 use alloc::string::String;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+const START: [u8; 34] = *b"// Generated runtime starts here.\n";
+const END: [u8; 29] = *b"// End of generated runtime.\n";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn marker_at(source: Seq<u8>, marker: Seq<u8>, at: int, limit: int) -> bool {
+    &&& 0 <= at
+    &&& at + marker.len() <= limit <= source.len()
+    &&& source.subrange(at, at + marker.len()) == marker
+}
+
+spec fn first_marker_at(
+    source: Seq<u8>, marker: Seq<u8>, start: int, limit: int, at: int,
+) -> bool {
+    &&& start <= at
+    &&& marker_at(source, marker, at, limit)
+    &&& forall |i: int| start <= i < at ==> !#[trigger] marker_at(source, marker, i, limit)
+}
+
+spec fn marked_region(source: Seq<u8>, begin: int, end: int) -> bool {
+    let open = begin - START@.len();
+    let close = end + END@.len();
+    &&& 0 <= open < begin < end < close <= source.len()
+    &&& first_marker_at(source, START@, 0, source.len() as int, open)
+    &&& first_marker_at(source, END@, begin, source.len() as int, end)
+    &&& open == 0 || source[open - 1] == b'\n'
+    &&& source[end - 1] == b'\n'
+    &&& forall |i: int| 0 <= i ==> !#[trigger] marker_at(source, END@, i, open)
+    &&& forall |i: int| begin <= i ==> !#[trigger] marker_at(source, START@, i, source.len() as int)
+    &&& forall |i: int| close <= i ==> !#[trigger] marker_at(source, END@, i, source.len() as int)
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(found =>
+    requires start <= limit <= source.len(), marker.len() > 0,
+    ensures
+        match found {
+            Some(i) => first_marker_at(source@, marker@, start as int, limit as int, i as int),
+            None => forall |i: int| start <= i ==> !#[trigger] marker_at(source@, marker@, i, limit as int),
+        },
+))]
+fn first_marker(source: &[u8], marker: &[u8], start: usize, limit: usize) -> Option<usize> {
+    if marker.len() > limit - start {
+        return None;
+    }
+    let last = limit - marker.len();
+    let mut at = start;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            start <= at <= last + 1,
+            last + marker.len() == limit,
+            limit <= source.len(), marker.len() > 0,
+            forall |i: int| start <= i < at ==> !#[trigger] marker_at(source@, marker@, i, limit as int),
+        decreases last + 1 - at,
+    ))]
+    while at <= last {
+        let end = at + marker.len();
+        if first_difference(marker, &source[at..end]).is_none() {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures
+        result.is_ok() ==> {
+            let (begin, end) = result.unwrap();
+            marked_region(source@, begin as int, end as int)
+        },
+        result.is_err() ==> forall |begin: int, end: int|
+            !#[trigger] marked_region(source@, begin, end),
+))]
+fn runtime_region(source: &[u8]) -> Result<(usize, usize), &'static str> {
+    let Some(open) = first_marker(source, &START, 0, source.len()) else {
+        return Err("missing runtime start");
+    };
+    let begin = open + START.len();
+    let Some(end) = first_marker(source, &END, begin, source.len()) else {
+        return Err("missing runtime end");
+    };
+    if (open != 0 && source[open - 1] != b'\n')
+        || begin == end
+        || source[end - 1] != b'\n'
+        || first_marker(source, &END, 0, open).is_some()
+        || first_marker(source, &START, begin, source.len()).is_some()
+        || first_marker(source, &END, end + END.len(), source.len()).is_some()
+    {
+        return Err("ambiguous runtime markers");
+    }
+    Ok((begin, end))
+}
 
 /// Reconstruct the standalone Rust runtime prefix from the embedded proof source.
 /// Extraction and the fixed output statement are host boundaries.
-// verus-boundary 9cec3b80410a61395d03378c6e92cc4b0dc0315bf10174b0cff4131f3542f773 读取 Verus 已登记模块的文本，识别单行注解、固定外部打印语句和行守卫。字符串解析及注解提取需独立复核。
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary ba2265a452fe273fdb19024c46786a41e8035fe04c6aa9b9931263a09c606e7d 读取已登记证明模块的文本并调用运行时提取器。
 pub fn proved_prefix() -> Result<String, &'static str> {
     extract_prefix(include_str!("native_proof.rs"))
 }
 
-// verus-boundary f349eaaa0bbad7cc9d55a4b5d13940524414c5a3f05aa69d3690c5398c0ff9d8 解析证明模块的标记和行格式，核对固定打印与守卫。单行注解边界由已证 single_annotation 检查，源码切分仍为外部前提。
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 348d735c992df51f8bad37ec19927354129654aa794c3316ca58eba0c8ee2117 将已证明的区间用于原源码切片。行注解擦除、固定打印与守卫仍由宿主检查。
 fn extract_prefix(proof: &str) -> Result<String, &'static str> {
-    const START: &str = "// Generated runtime starts here.\n";
-    const END: &str = "// End of generated runtime.\n";
-    let (before, rest) = proof.split_once(START).ok_or("missing runtime start")?;
-    let (body, after) = rest.split_once(END).ok_or("missing runtime end")?;
-    if (!before.is_empty() && !before.ends_with('\n')) || !body.ends_with('\n')
-        || before.contains(END) || rest.contains(START) || after.contains(END)
-    {
-        return Err("ambiguous runtime markers");
-    }
+    let (begin, end) = runtime_region(proof.as_bytes())?;
+    // Both bounds are adjacent to ASCII marker lines in the same source.
+    let body = &proof[begin..end];
     let mut prefix =
         String::from("#![allow(unused_mut,unused_variables,unused_assignments,dead_code)]\n");
     let mut lines = body.lines();
@@ -78,7 +173,37 @@ fn extract_prefix(proof: &str) -> Result<String, &'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::extract_prefix;
+    use super::{extract_prefix, runtime_region};
+
+    #[test]
+    fn runtime_region_preserves_original_marker_selection() {
+        let start = "// Generated runtime starts here.\n";
+        let end = "// End of generated runtime.\n";
+        let body = "let label = \"λ\";\n";
+        let source = alloc::format!("正文\n{start}{body}{end}尾注");
+        let (begin, close) = runtime_region(source.as_bytes()).unwrap();
+        assert_eq!(&source[..begin], alloc::format!("正文\n{start}"));
+        assert_eq!(&source[begin..close], body);
+        assert_eq!(&source[close..], alloc::format!("{end}尾注"));
+
+        for (source, reason) in [
+            (alloc::format!("{end}{body}"), "missing runtime start"),
+            (alloc::format!("x{start}{start}{body}"), "missing runtime end"),
+            (alloc::format!("正文{start}{body}{end}"), "ambiguous runtime markers"),
+            (alloc::format!("{start}{start}{body}{end}"), "ambiguous runtime markers"),
+            (alloc::format!("{end}{start}{body}{end}"), "ambiguous runtime markers"),
+            (alloc::format!("{start}{body}{end}{end}"), "ambiguous runtime markers"),
+            (alloc::format!("{start}{end}"), "ambiguous runtime markers"),
+            (alloc::format!("{start}x{end}"), "ambiguous runtime markers"),
+        ] {
+            assert_eq!(runtime_region(source.as_bytes()), Err(reason), "{source:?}");
+        }
+
+        let proof = include_str!("native_proof.rs");
+        let original = proof.split_once(start).unwrap().1.split_once(end).unwrap().0;
+        let (begin, close) = runtime_region(proof.as_bytes()).unwrap();
+        assert_eq!(&proof[begin..close], original);
+    }
 
     #[test]
     fn annotation_erasure_cannot_discard_a_second_statement() {

@@ -21,7 +21,6 @@ pub mod business_bounds;
 pub mod mode_transfer;
 pub mod business_render;
 pub mod business_verdict;
-#[cfg(not(verus_keep_ghost))]
 pub mod business_runtime;
 mod bounds;
 pub mod division_proof;

@@ -1619,7 +1619,16 @@
           "kind": "runtime-input",
           "to": "project:omega-core"
         }
-      ]
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/omega64lang-core/src/lib.rs",
+            "operation": "verify.omega-core"
+          }
+        ]
+      }
     },
     {
       "path": "crates/omega64lang-core/src/business_graph.rs",
