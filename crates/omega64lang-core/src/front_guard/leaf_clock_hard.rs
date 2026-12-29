@@ -177,6 +177,7 @@ proof fn reduction_listed(fs: Seq<Function>, id: usize)
 }
 
 /// One taken body at 81, through the back edge at 107.
+#[verifier::spinoff_prover]
 proof fn reduction_round(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
     requires reduction_code(fs, p.id), p.pc == 81, p.x == Words::Empty,
         p.l.len() == 16, p.l[3] != 0,
@@ -1758,5 +1759,279 @@ pub(super) proof fn trial_dispatch_visit(fs: Seq<Function>, bytes: Seq<u8>, ops:
     p.chain(fs, bytes, 15, call, r.steps);
     p.chain(fs, bytes, 15, call, r.steps + 2);
     q
+}
+
+/// Consume the short branch's Call result at PC147, advance its position,
+/// and take the Else edge to the same PC159 used by the hard branch.
+#[verifier::spinoff_prover]
+pub(super) proof fn trial_save_slots(fs: Seq<Function>, bytes: Seq<u8>, slots: usize, hard: usize,
+    p: Plain, value: u64) -> (q: Plain)
+    requires trial_dispatch_code(fs, p.id, slots, hard),
+        p.pc == 147, p.x == one(value), p.l.len() == 14,
+    ensures goes(fs, bytes, p, 6, q),
+        q == (Plain { pc: 159, x: Words::Empty,
+            l: p.l.update(8, value).update(9, p.l[9].wrapping_add(1)), paid: p.paid + 8, ..p }),
+{
+    reveal(trial_dispatch_code);
+    let saved = store(fs, bytes, p, 8, value, Words::Empty);
+    let bumped = kept_by(fs, bytes, saved, 9, 1, 0, 9);
+    let q = stepped(fs, bytes, bumped);
+    goes_on(fs, bytes, p, 1, saved, 4, bumped);
+    goes_on(fs, bytes, p, 5, bumped, 1, q);
+    q
+}
+
+/// Splice a separately proved 84 Call receipt into the short arm from PC146.
+/// Its exact result is consumed by the parent before taking the Else edge.
+pub(super) proof fn trial_slots_after_call(fs: Seq<Function>, bytes: Seq<u8>, slots: usize, hard: usize,
+    p: Plain, r: Scan) -> (q: Plain)
+    requires trial_dispatch_code(fs, p.id, slots, hard), calls(fs, p, slots),
+        p.pc == 146, p.l.len() == 14, p.x == trial_arguments(p.l, true),
+        p.run(fs, bytes, r.steps) == Turn::Go(gave(p, r.value, Words::Empty, p.paid + r.ticks)),
+    ensures p.run(fs, bytes, r.steps + 6) == Turn::Go(q),
+        q == (Plain { pc: 159, x: Words::Empty,
+            l: p.l.update(8, r.value).update(9, p.l[9].wrapping_add(1)),
+            paid: p.paid + r.ticks + 8, ..p }),
+{
+    let resumed = gave(p, r.value, Words::Empty, p.paid + r.ticks);
+    let q = trial_save_slots(fs, bytes, slots, hard, resumed, r.value);
+    goes_walks(fs, bytes, resumed, 6, q);
+    walks_run(fs, bytes, resumed, 6, q);
+    p.chain(fs, bytes, r.steps, resumed, 6);
+    q
+}
+
+spec fn trial_remainder_slots(l: Seq<u64>) -> Seq<u64> {
+    let r = (l[0] % l[1]) as u64;
+    l.update(5, r).update(0, l[1]).update(1, r)
+}
+
+/// PC165 through the actual loop back-edge. The unchanged divisor was
+/// checked at PC134, and the next divisor is the strictly smaller remainder.
+#[verifier::spinoff_prover]
+proof fn trial_advance(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize) -> (q: Plain)
+    requires proper_scan_code(fs, p.id, neg), p.pc == 165,
+        p.x == Words::Empty, p.l.len() == 14, p.l[1] != 0,
+    ensures goes(fs, bytes, p, 9, q),
+        q == (Plain { pc: 132, l: trial_remainder_slots(p.l), paid: p.paid + 11, ..p }),
+        q.l.len() == 14 && q.l[1] < p.l[1] && q.l[2] == p.l[2] && q.l[8] == p.l[8],
+{
+    reveal(proper_scan_code);
+    let x = load(fs, bytes, p, 0);
+    let y = load(fs, bytes, x, 1);
+    let rem = divide(fs, bytes, y, 4, p.l[0], p.l[1], Words::Empty);
+    let r = (p.l[0] % p.l[1]) as u64;
+    let a = store(fs, bytes, rem, 5, r, Words::Empty);
+    let b = load(fs, bytes, a, 1);
+    let c = store(fs, bytes, b, 0, p.l[1], Words::Empty);
+    let d = load(fs, bytes, c, 5);
+    let e = store(fs, bytes, d, 1, r, Words::Empty);
+    let q = repeat(fs, bytes, e, 132);
+    goes_on(fs, bytes, p, 1, x, 1, y);
+    goes_on(fs, bytes, p, 2, y, 1, rem);
+    goes_on(fs, bytes, p, 3, rem, 1, a);
+    goes_on(fs, bytes, p, 4, a, 1, b);
+    goes_on(fs, bytes, p, 5, b, 1, c);
+    goes_on(fs, bytes, p, 6, c, 1, d);
+    goes_on(fs, bytes, p, 7, d, 1, e);
+    goes_on(fs, bytes, p, 8, e, 1, q);
+    vstd::arithmetic::div_mod::lemma_mod_bound(p.l[0] as int, p.l[1] as int);
+    q
+}
+
+/// PC159 chooses the early break or an exact Euclidean loop update.
+#[verifier::spinoff_prover]
+proof fn trial_after_dispatch(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize) -> (q: Plain)
+    requires proper_scan_code(fs, p.id, neg), p.pc == 159,
+        p.x == Words::Empty, p.l.len() == 14, p.l[1] != 0,
+    ensures ({
+        if p.l[8] == 65280 {
+            &&& goes(fs, bytes, p, 5, q)
+            &&& q == (Plain { pc: 174, paid: p.paid + 7, ..p })
+        } else {
+            &&& goes(fs, bytes, p, 13, q)
+            &&& q == (Plain { pc: 132, l: trial_remainder_slots(p.l), paid: p.paid + 18, ..p })
+            &&& q.l.len() == 14 && q.l[1] < p.l[1] && q.l[2] == p.l[2] && q.l[8] == p.l[8]
+        }
+    }),
+{
+    reveal(proper_scan_code);
+    let done = p.l[8] == 65280;
+    let test = binary_by(fs, bytes, p, 8, 65280, 10);
+    let next = branch(fs, bytes, test, 165, bit(done), Words::Empty);
+    goes_on(fs, bytes, p, 3, test, 1, next);
+    if done {
+        let q = stepped(fs, bytes, next);
+        goes_on(fs, bytes, p, 4, next, 1, q);
+        q
+    } else {
+        let q = trial_advance(fs, bytes, next, neg);
+        goes_on(fs, bytes, p, 4, next, 9, q);
+        q
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn trial_finish(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize) -> (q: Plain)
+    requires proper_scan_code(fs, p.id, neg), p.pc == 174,
+        p.x == Words::Empty, p.l.len() == 14, p.rest is Above,
+    ensures ({
+        let v = p.l[8] & 65280;
+        let cut = moved(p, 3, one(v), p.l, 6);
+        &&& at(fs, cut, 0) == Finish
+        &&& p.run(fs, bytes, 3) == Turn::Go(cut)
+        &&& cut.turn(fs, bytes) == Turn::Go(q)
+        &&& p.run(fs, bytes, 4) == Turn::Go(q)
+        &&& q == leaves(p, v, p.paid + 6)
+    }),
+{
+    reveal(proper_scan_code);
+    let v = p.l[8] & 65280;
+    let cut = binary_by(fs, bytes, p, 8, 65280, 7);
+    let q = leaves(p, v, p.paid + 6);
+    assert(goes(fs, bytes, cut, 1, q)) by { reveal_with_fuel(goes, 2); }
+    goes_walks(fs, bytes, p, 3, cut);
+    walks_run(fs, bytes, p, 3, cut);
+    assert(cut.run(fs, bytes, 1) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 2); }
+    p.chain(fs, bytes, 3, cut, 1);
+    q
+}
+
+/// Continue from PC132 with the hard dispatch selected by the actual count.
+pub(super) closed spec fn trial_hard_loop(sel: u64, x: u64, y: u64) -> Scan
+    decreases y,
+{
+    if y == 0 {
+        Scan { value: sel & 65280, steps: 13, ticks: 16 }
+    } else {
+        let r = trial_hard_receipt(sel, x, y);
+        if r.value == 65280 {
+            Scan { value: 65280, steps: 26 + r.steps, ticks: 34 + r.ticks }
+        } else {
+            trial_hard_loop(r.value, y, (x % y) as u64).after(30 + r.steps, 39 + r.ticks)
+        }
+    }
+}
+
+/// Compose a checked prefix with the actual PC177 finish.
+proof fn trial_finish_after(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, stop: Plain,
+    neg: usize, n: nat, r: Scan) -> (out: (Plain, Plain))
+    requires proper_scan_code(fs, p.id, neg), stop.id == p.id, stop.pc == 174,
+        stop.x == Words::Empty, stop.l.len() == 14, p.rest is Above,
+        p.run(fs, bytes, n) == Turn::Go(stop),
+        stop == (Plain { pc: 174, l: stop.l, paid: p.paid + r.ticks - 6, ..p }),
+        r.steps == n + 4, r.value == stop.l[8] & 65280,
+    ensures ({
+        &&& p.run(fs, bytes, (r.steps - 1) as nat) == Turn::Go(out.0)
+        &&& p.run(fs, bytes, r.steps) == Turn::Go(out.1)
+        &&& at(fs, out.0, 0) == Finish && out.0.turn(fs, bytes) == Turn::Go(out.1)
+        &&& out.1 == leaves(p, r.value, p.paid + r.ticks)
+    }),
+{
+    let q = trial_finish(fs, bytes, stop, neg);
+    let cut = moved(stop, 3, one(r.value), stop.l, 6);
+    p.chain(fs, bytes, n, stop, 3);
+    p.chain(fs, bytes, n, stop, 4);
+    (cut, q)
+}
+
+/// One nonzero hard visit passes through the actual call and dispatch tail.
+#[verifier::spinoff_prover]
+proof fn trial_hard_round(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, ones: usize,
+    slots: usize, hard: usize, p: Plain) -> (q: Plain)
+    requires proper_scan_code(fs, p.id, neg), trial_dispatch_code(fs, p.id, slots, hard),
+        hard_middle_code(fs, hard, neg, ones), p.pc == 132, p.l[2] >= 4,
+        p.x == Words::Empty, p.l.len() == 14, p.l[1] != 0, 0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let r = trial_hard_receipt(p.l[8], p.l[0], p.l[1]);
+        let saved = p.l.update(8, r.value);
+        &&& q.l.len() == 14 && q.l[2] == p.l[2]
+        &&& if r.value == 65280 {
+            &&& p.run(fs, bytes, 22 + r.steps) == Turn::Go(q)
+            &&& q == (Plain { pc: 174, l: saved, paid: p.paid + 28 + r.ticks, ..p })
+        } else {
+            &&& p.run(fs, bytes, 30 + r.steps) == Turn::Go(q)
+            &&& q == (Plain { l: trial_remainder_slots(saved), paid: p.paid + 39 + r.ticks, ..p })
+            &&& q.l[1] < p.l[1] && q.l[0] == p.l[1] && q.l[8] == r.value
+            &&& q.l[1] == p.l[0] % p.l[1]
+        }
+    }),
+{
+    let guard = trial_y_guard(fs, bytes, neg, p);
+    let call = trial_prepare(fs, bytes, slots, hard, guard);
+    goes_on(fs, bytes, p, 8, guard, 7, call);
+    goes_walks(fs, bytes, p, 15, call);
+    walks_run(fs, bytes, p, 15, call);
+    let saved = trial_store_hard(fs, bytes, neg, ones, slots, hard, call);
+    let r = trial_hard_receipt(p.l[8], p.l[0], p.l[1]);
+    p.chain(fs, bytes, 15, call, r.steps + 2);
+    let q = trial_after_dispatch(fs, bytes, saved, neg);
+    let n = if r.value == 65280 { 5nat } else { 13nat };
+    goes_walks(fs, bytes, saved, n, q);
+    walks_run(fs, bytes, saved, n, q);
+    p.chain(fs, bytes, 17 + r.steps, saved, n);
+    q
+}
+
+#[verifier::spinoff_prover]
+proof fn trial_hard_loop_run(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, ones: usize,
+    slots: usize, hard: usize, p: Plain) -> (out: (Plain, Plain))
+    requires proper_scan_code(fs, p.id, neg), trial_dispatch_code(fs, p.id, slots, hard),
+        hard_middle_code(fs, hard, neg, ones), p.pc == 132, p.l[2] >= 4,
+        p.x == Words::Empty, p.l.len() == 14, p.rest is Above, 0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let r = trial_hard_loop(p.l[8], p.l[0], p.l[1]);
+        &&& r.steps > 0
+        &&& p.run(fs, bytes, (r.steps - 1) as nat) == Turn::Go(out.0)
+        &&& at(fs, out.0, 0) == Finish && out.0.turn(fs, bytes) == Turn::Go(out.1)
+        &&& p.run(fs, bytes, r.steps) == Turn::Go(out.1)
+        &&& out.1 == leaves(p, r.value, p.paid + r.ticks)
+    }),
+    decreases p.l[1],
+{
+    reveal(trial_hard_loop);
+    let r = trial_hard_loop(p.l[8], p.l[0], p.l[1]);
+    if p.l[1] == 0 {
+        let stop = trial_y_guard(fs, bytes, neg, p);
+        goes_walks(fs, bytes, p, 9, stop);
+        walks_run(fs, bytes, p, 9, stop);
+        trial_finish_after(fs, bytes, p, stop, neg, 9, r)
+    } else {
+        let next = trial_hard_round(fs, bytes, neg, ones, slots, hard, p);
+        let call = trial_hard_receipt(p.l[8], p.l[0], p.l[1]);
+        if call.value == 65280 {
+            assert(65280u64 & 65280 == 65280) by (bit_vector);
+            trial_finish_after(fs, bytes, p, next, neg, 22 + call.steps, r)
+        } else {
+            let n = 30 + call.steps;
+            let (cut, q) = trial_hard_loop_run(fs, bytes, neg, ones, slots, hard, next);
+            let m = trial_hard_loop(next.l[8], next.l[0], next.l[1]);
+            p.chain(fs, bytes, n, next, (m.steps - 1) as nat);
+            p.chain(fs, bytes, n, next, m.steps);
+            (cut, q)
+        }
+    }
+}
+
+/// A real hard-dispatch loop returns without a successful-trace premise.
+pub(super) proof fn trial_hard_loop_returns(fs: Seq<Function>, bytes: Seq<u8>,
+    ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize,
+    trial: usize, guard: usize, inc: usize, reader: usize, board: usize, p: Plain) -> (out: (Plain, Plain))
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        crate::procedure::valid_program(fs, ops), p.id == trial, p.pc == 132, p.l[2] >= 4,
+        p.x == Words::Empty, p.l.len() == 14, p.rest is Above, 0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let r = trial_hard_loop(p.l[8], p.l[0], p.l[1]);
+        &&& r.steps > 0
+        &&& p.run(fs, bytes, (r.steps - 1) as nat) == Turn::Go(out.0)
+        &&& at(fs, out.0, 0) == Finish && out.0.turn(fs, bytes) == Turn::Go(out.1)
+        &&& p.run(fs, bytes, r.steps) == Turn::Go(out.1)
+        &&& out.1 == leaves(p, r.value, p.paid + r.ticks)
+    }),
+{
+    reveal(clock_graph);
+    reveal(trial_graph);
+    hard_middle_audited(fs, ops, clock, neg, word, trial, guard, inc, reader, board);
+    trial_hard_loop_run(fs, bytes, neg, ones_at(fs, trial), slots_at(fs, trial), hard_at(fs, trial), p)
 }
 }
