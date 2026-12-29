@@ -43342,6 +43342,35 @@ impl RenderParse {
         }
     }
 
+    // Establish the ordered debit inputs without expanding the fuel sum.
+    #[verifier::spinoff_prover]
+    proof fn render_parse_recover_ordered_debits(self,fs:Seq<Function>,whole:Seq<RowPoint>,
+        source:Seq<u8>,mids:Seq<int>)
+        requires 0 < self.writes.points.len(),
+            self.writes.parse_recovery_sites(fs,self.scan,source,0,5),
+            self.recovered_parse_calls(whole).len() == self.scan.visits.len(),
+            mids == Seq::new(self.scan.visits.len(), |i:int| self.recovered_parse_calls(whole)[i].0),
+            forall |i:int| 0 <= i < self.scan.visits.len() ==> #[trigger] self.recovered_parse_visit(fs,whole,i),
+            forall |i:int| 0 <= i < self.scan.visits.len() ==>
+                (#[trigger] self.recovered_parse_calls(whole)[i]).1 == self.scan.visits[i].store,
+        ensures self.writes.parse_call_debits(self.scan,mids),
+    {
+        reveal(RowTrace::parse_call_debits);
+        reveal(RowTrace::parse_recovery_sites);
+        let w = self.writes;
+        let scan = self.scan;
+        assert forall |i:int| 0 <= i < scan.visits.len() implies {
+            let v = #[trigger] scan.visits[i];
+            let previous = if i == 0 { 0 } else { scan.visits[i-1].store };
+            &&& 0 <= previous <= v.inc+6
+            &&& w.parse_visit_debits(v,mids[i])
+        } by {
+            assert(w.parse_recover_site(fs,scan,scan.visits[i],source));
+            assert(self.recovered_parse_calls(whole)[i].1 == scan.visits[i].store);
+            self.render_parse_recover_debit(fs,whole,i);
+        }
+    }
+
     #[verifier::spinoff_prover]
     proof fn render_parse_recover_cost(self,fs:Seq<Function>,bytes:Seq<u8>,whole:Seq<RowPoint>,
         t:u64,row:usize,source:Seq<u8>)
@@ -43351,24 +43380,15 @@ impl RenderParse {
             self.scan.entry.active.vm.fuel == self.writes.fuel_at(0)+2,
         ensures self.recovered_parse_cost(fs,whole),
     {
-        reveal(RowTrace::parse_call_debits);
-        reveal(RowTrace::parse_recovery_sites);
         reveal(RenderParse::recovered_parse_cost);
+        reveal(RenderParse::parse_cost);
         self.render_parse_recover_spans(fs,bytes,whole,t,row,source);
         let w = self.writes;
         let scan = self.scan;
         let cuts = self.recovered_parse_calls(whole);
-        let mids = Seq::new(cuts.len(), |i:int| cuts[i].0);
+        let mids = Seq::new(scan.visits.len(), |i:int| cuts[i].0);
         if forall |i:int| 0 <= i < cuts.len() ==> (#[trigger] cuts[i]).1 == scan.visits[i].store {
-            assert forall |i:int| 0 <= i < scan.visits.len() implies {
-                let v = #[trigger] scan.visits[i];
-                let previous = if i == 0 { 0 } else { scan.visits[i-1].store };
-                &&& 0 <= previous <= v.inc+6
-                &&& w.parse_visit_debits(v,mids[i])
-            } by {
-                assert(w.parse_recover_site(fs,scan,scan.visits[i],source));
-                self.render_parse_recover_debit(fs,whole,i);
-            }
+            self.render_parse_recover_ordered_debits(fs,whole,source,mids);
             w.parse_recover_cost_suffix(fs,bytes,t,scan,mids,0);
         }
     }
