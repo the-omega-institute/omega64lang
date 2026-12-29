@@ -10,6 +10,7 @@ fn number(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq
         i<12,path.v[at].active.kind(fs)==Kind::Op(i),
     ensures state_linked(final(h),path.v[at+1]),
         render::binary_site(fs,bytes,files,path.v[at],i),
+        h_projection(final(h)) == stack_fuel_projection(h_projection(old(h)), path.v[at+1]),
 {
     let ghost q=path.v[at];
     let ghost r=path.v[at+1];
@@ -27,6 +28,7 @@ fn number(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq
     proof {
         render::binary_unique(i,values(a.stack),a.fuel as u64,
             h.stack@,h.fuel,h.fault,values(b.stack),b.fuel as u64,0);
+        assert(old(h).env(h) && h.heap@ == old(h).heap@);
     }
 }
 
@@ -106,7 +108,7 @@ pub(super) fn step(h:&mut H,fs:&[Function],id:usize,pc:usize,local:u64,
         operand(path.v[at].active.kind(fs@),values(path.v[at].active.slots),local),
         !(path.v[at].active.kind(fs@) is Op),!(path.v[at].active.kind(fs@) is Text),
     ensures state_linked(final(h),path.v[at+1]),
-        h_projection(final(h)) == control_projection(h_projection(old(h)), path.v[at+1]),
+        h_projection(final(h)) == stack_fuel_projection(h_projection(old(h)), path.v[at+1]),
 {
     let ghost q=path.v[at];
     let ghost r=path.v[at+1];
@@ -358,8 +360,11 @@ fn advance(h:&mut H,fs:&[Function],bytes:&[u8],row:&Fetch,
         visit(fs@,bytes@,files,path,at),
         path.v[at].record_answer(fs@,path.v[at+1],&path.seg[at],&path.seg[at+1]),
         completed_at(fs@,bytes@,files,path,at,old(h),final(h)),
-        !(path.v[at].active.kind(fs@) is Op) && !(path.v[at].active.kind(fs@) is Text) ==>
-            h_projection(final(h)) == control_projection(h_projection(old(h)), path.v[at+1]),
+        match path.v[at].active.kind(fs@) {
+            Kind::Op(i) => i < 12,
+            Kind::Text { .. } => false,
+            _ => true,
+        } ==> h_projection(final(h)) == stack_fuel_projection(h_projection(old(h)), path.v[at+1]),
 {
     let ghost q = path.v[at];
     let ghost r = path.v[at+1];
@@ -533,7 +538,7 @@ spec fn projection_linked(p: &HStateProjection, q: RowPoint) -> bool {
 
 // Row points carry the new stack and fuel. The other H fields come from
 // the incoming projection, including the buffers the replay does not record.
-spec fn control_projection(p: HStateProjection, next: RowPoint) -> HStateProjection {
+spec fn stack_fuel_projection(p: HStateProjection, next: RowPoint) -> HStateProjection {
     HStateProjection { stack: values(next.active.vm.stack), fuel: next.active.vm.fuel as u64, ..p }
 }
 
@@ -542,8 +547,8 @@ proof fn control_projection_link(fs: Seq<Function>, q: RowPoint, r: RowPoint, p:
         !(q.active.kind(fs) is Op), !(q.active.kind(fs) is Text),
         q.heaps == r.heaps, q.files == r.files,
         render::local_effect(fs, q, r), render::flow::action(fs, q, r),
-    ensures projection_linked(&control_projection(p, r), r), ({
-        let next = control_projection(p, r);
+    ensures projection_linked(&stack_fuel_projection(p, r), r), ({
+        let next = stack_fuel_projection(p, r);
         match q.active.kind(fs) {
             Kind::Local(op) => next.fuel + 1 == p.fuel
                 && crate::control::physical_local(op, p.stack, values(q.active.slots), q.active.vm.fuel)
@@ -554,6 +559,35 @@ proof fn control_projection_link(fs: Seq<Function>, q: RowPoint, r: RowPoint, p:
         }
     }),
 {}
+
+// The word update comes from the emitted instruction. Its provenance and
+// seal/edge receipt come from the same recorded segment transition.
+#[verifier::spinoff_prover]
+proof fn numeric_projection_link(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    path: DrivePath, at: int, i: usize, p: HStateProjection) -> (op: Operation)
+    requires route(fs,bytes,files,path), 0 <= at < path.v.len()-1,
+        i < 12, path.v[at].active.kind(fs) == Kind::Op(i), projection_linked(&p, path.v[at]),
+    ensures ({
+        let next = stack_fuel_projection(p, path.v[at+1]);
+        let n = p.stack.len();
+        &&& projection_linked(&next, path.v[at+1])
+        &&& render::physical_binary(i, p.stack, p.fuel, next.stack, next.fuel, 0)
+        &&& next.fuel + 4 == p.fuel
+        &&& i == 0 ==> next.stack.last() as int
+            == (p.stack[n-2] as int + p.stack[n-1] as int) % 0x10000000000000000
+    }),
+        op is Numeric, op.completed(),
+        operation(path.v[at],Kind::Op(i),bytes,&path.seg[at],
+            snapshot(path.v[at+1],path.seg[at+1]),op),
+{
+    let q = path.v[at];
+    let r = path.v[at+1];
+    render::project(fs,bytes,files,path);
+    assert(visit(fs,bytes,files,path,at));
+    assert(render::binary_move(fs,bytes,files,q,r));
+    assert(q.heaps == r.heaps && q.files == r.files);
+    completed_op(fs,bytes,path,at,i)
+}
 
 proof fn replay_boot_projection(fs: Seq<Function>, root: &ReplayStart, source: Seq<u8>)
     requires source.len() <= 524288, root.initial(fs, source, 500000000),
