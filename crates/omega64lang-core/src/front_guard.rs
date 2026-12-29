@@ -46096,39 +46096,6 @@ impl ParseLineCalls {
         },run)
     }
 
-    // The field-body certificate reads the field logs and heap history.
-    // Replacing the line scan and binding the actual field entry preserves it.
-    #[verifier::spinoff_prover]
-    proof fn ordinary_walk_bind_line_scan(self,fs:Seq<Function>,v:Seq<RowPoint>,fields:usize,
-        run:FieldTrace,scan:FieldScan,line:LineScan) -> (bound:FieldTrace)
-        requires self.field_child_scan(fs,v,fields,run,scan),
-        ensures bound == self.with_observed_line(v,run,line),
-            self.field_child_scan(fs,v,fields,bound,scan),
-    {
-        let bound = self.with_observed_line(v,run,line);
-        let observed = FieldTrace { entry: self.field_entry(v), ..run };
-        let ret = self.parent_receipt(v,observed,scan);
-        let a = ret.begin(observed);
-        let b = RowPoint { active: v[self.fields_back-2].active, heaps: run.heap, ..ret.entered };
-        reveal(FieldScan::steps);
-        reveal(FieldScan::rounds);
-        assert(scan.steps(fs,fields,a,b,run));
-        assert forall |j:int| #![trigger scan.words[j].steps(fs,fields,scan.at(a,j),bound,j)]
-            #![trigger scan.at(a,j)]
-            0 <= j < scan.words.len() implies
-                scan.words[j].steps(fs,fields,scan.at(a,j),bound,j)
-                && scan.at(a,j).active.vm.frame.pc == 3 by {
-            assert(scan.words[j].steps(fs,fields,scan.at(a,j),run,j));
-            assert(scan.at(a,j).active.vm.frame.pc == 3);
-            reveal(FieldRound::steps);
-        }
-        assert(scan.steps(fs,fields,a,b,bound));
-        let bound_ret = self.parent_receipt(v,bound,scan);
-        assert((FieldTrace { entry: self.field_entry(v), ..bound }) == bound);
-        assert(bound_ret.begin(bound) == a && bound_ret.entered == ret.entered);
-        bound
-    }
-
     pub open spec fn actual(self,fs:Seq<Function>,v:Seq<RowPoint>,line:usize,fields:usize,end:int) -> bool {
         let a = v[self.line];
         let b = v[self.line_back];
@@ -77739,6 +77706,41 @@ impl FieldRound {
 pub struct FieldScan {
     pub words: Seq<FieldRound>,
     pub tail: Option<FieldLead>,
+}
+
+impl ParseLineCalls {
+    // The field-body certificate reads the field logs and heap history.
+    // Replacing the line scan and binding the actual field entry preserves it.
+    #[verifier::spinoff_prover]
+    pub(super) proof fn ordinary_walk_bind_line_scan(self,fs:Seq<Function>,v:Seq<RowPoint>,fields:usize,
+        run:FieldTrace,scan:FieldScan,line:LineScan) -> (bound:FieldTrace)
+        requires self.field_child_scan(fs,v,fields,run,scan),
+        ensures bound == self.with_observed_line(v,run,line),
+            self.field_child_scan(fs,v,fields,bound,scan),
+    {
+        let bound = self.with_observed_line(v,run,line);
+        let observed = FieldTrace { entry: self.field_entry(v), ..run };
+        let ret = self.parent_receipt(v,observed,scan);
+        let a = ret.begin(observed);
+        let b = RowPoint { active: v[self.fields_back-2].active, heaps: run.heap, ..ret.entered };
+        reveal(FieldScan::steps);
+        reveal(FieldScan::rounds);
+        assert(scan.steps(fs,fields,a,b,run));
+        assert forall |j:int| #![trigger scan.words[j].steps(fs,fields,scan.at(a,j),bound,j)]
+            #![trigger scan.at(a,j)]
+            0 <= j < scan.words.len() implies
+                scan.words[j].steps(fs,fields,scan.at(a,j),bound,j)
+                && scan.at(a,j).active.vm.frame.pc == 3 by {
+            assert(scan.words[j].steps(fs,fields,scan.at(a,j),run,j));
+            assert(scan.at(a,j).active.vm.frame.pc == 3);
+            reveal(FieldRound::steps);
+        }
+        assert(scan.steps(fs,fields,a,b,bound));
+        let bound_ret = self.parent_receipt(v,bound,scan);
+        assert((FieldTrace { entry: self.field_entry(v), ..bound }) == bound);
+        assert(bound_ret.begin(bound) == a && bound_ret.entered == ret.entered);
+        bound
+    }
 }
 
 impl FieldScan {

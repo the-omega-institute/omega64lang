@@ -508,14 +508,14 @@ proof fn launch_control_edge(fs: Seq<Function>, bytes: Seq<u8>, a: ModeMachine, 
     assert(p.vm_step(fs, bytes, q));
 }
 
-spec fn projected_buffer_kind(k: Kind, bytes: Seq<u8>) -> bool {
+pub(super) open spec fn projected_buffer_kind(k: Kind, bytes: Seq<u8>) -> bool {
     matches!(k, Kind::Op(12 | 13 | 14 | 16)) || match k {
         Kind::Text { start, end } => start <= end <= bytes.len(),
         _ => false,
     }
 }
 
-spec fn projected_buffer_growth(k: Kind) -> nat {
+pub(super) open spec fn projected_buffer_growth(k: Kind) -> nat {
     match k {
         Kind::Text { start, end } => (end - start) as nat,
         Kind::Op(16) => 1,
@@ -885,22 +885,23 @@ pub(super) proof fn mode_zero_parse_project_edge(fs: Seq<Function>, bytes: Seq<u
             let i = v.len()-1;
             let a = w[i];
             let h = &v.last().heaps.last();
-            let code = fs[a.id as int].code@;
-            let k = code[a.vm.frame.pc as int].kind;
-            &&& a.id < fs.len() && a.vm.frame.pc < code.len()
+            &&& a.id < fs.len() && a.vm.frame.pc < fs[a.id as int].code@.len()
             &&& a.heap.kind() == 0 && a.heap.valid() && a.segment.shaped()
             &&& v.last().heaps.len() > 0 && h.valid()
             &&& h.words() == a.heap.words() && crate::mode_heap::covered(h, &a.heap)
             &&& turned(fs, bytes, w, o, i) && o[i] == moved()
-            &&& if buffer_kind(k) {
-                projected_buffer_kind(k, bytes) && h.used() + projected_buffer_growth(k) <= quota()
-            } else { matches!(k, Kind::Local(_) | Kind::Op(0 | 10 | 11) |
-                Kind::Call(_) | Kind::Finish | Kind::If(_) | Kind::Loop | Kind::Break(_)) }
-            &&& k == Kind::Finish ==> ({
-                let saved = a.callers.last();
-                &&& a.callers.len() > 0 && saved.id < fs.len()
-                &&& saved.vm.frame.pc < fs[saved.id as int].code@.len()
-                &&& fs[saved.id as int].code@[saved.vm.frame.pc as int].kind == Kind::Call(a.id)
+            &&& ({
+                let k = fs[a.id as int].code@[a.vm.frame.pc as int].kind;
+                &&& if buffer_kind(k) {
+                    projected_buffer_kind(k, bytes) && h.used() + projected_buffer_growth(k) <= quota()
+                } else { matches!(k, Kind::Local(_) | Kind::Op(0 | 10 | 11) |
+                    Kind::Call(_) | Kind::Finish | Kind::If(_) | Kind::Loop | Kind::Break(_)) }
+                &&& k == Kind::Finish ==> ({
+                    let saved = a.callers.last();
+                    &&& a.callers.len() > 0 && saved.id < fs.len()
+                    &&& saved.vm.frame.pc < fs[saved.id as int].code@.len()
+                    &&& fs[saved.id as int].code@[saved.vm.frame.pc as int].kind == Kind::Call(a.id)
+                })
             })
         }),
     ensures ({
@@ -952,7 +953,13 @@ pub(super) proof fn mode_zero_parse_project_edge(fs: Seq<Function>, bytes: Seq<u
     }) by { if j <= i { assert(y[j] == v[j]); } }
     assert(y.take(v.len() as int) =~= v);
     assert(vm_entry(fs, y));
+    assert(projected_launch(w, y, ys));
+    assert(RowTrace::ordinary_edges(fs, bytes, y, ys));
     reveal(RowTrace::ordinary_operations);
+    assert(RowTrace::ordinary_prefix(fs, bytes, y));
+    assert(y.last() == q && q.heaps.len() > 0);
+    assert(q.heaps.last().valid() && crate::mode_heap::covered(&q.heaps.last(), &b.heap));
+    assert(q.heaps.last().used() <= heaps.last().used() + projected_buffer_growth(k));
     (y, ys)
 }
 }
