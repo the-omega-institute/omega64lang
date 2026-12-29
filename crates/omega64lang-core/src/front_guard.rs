@@ -77362,8 +77362,8 @@ impl ParseLineCalls {
         bound
     }
 
-    // A complete zero-round child certificate needs only the two actual
-    // calls. Its upper bound is the first PC26, even on a partial parse.
+    // The first PC26 suffices. At EOF the parse guard skips both calls.
+    // A final comment can instead start before EOF and end there.
     #[verifier::spinoff_prover]
     pub(super) proof fn ordinary_walk_zero_fields(self, fs: Seq<Function>, bytes: Seq<u8>,
         path: DrivePath, line: usize, fields: usize, row: usize, s: Seq<u8>, p: int)
@@ -77393,8 +77393,14 @@ impl ParseLineCalls {
             let ret = self.parent_receipt(v, run, scan);
             &&& v[f+2].heaps.len() > 0 && v[f+2].active.vm.stack.len() > 0
             &&& run.entry == self.field_entry(v) && run.stop == line_limit(s, p)
+            &&& p <= run.stop <= s.len()
+            &&& run.stop < s.len() ==> s[run.stop as int] == 10
+            &&& (run.stop == p) == (s[p] == 10)
+            &&& run.stop == s.len() ==> p < run.stop && s[p] == 35
             &&& run.line_visits == run.stop-p+1
             &&& run.line.start == v[i+1].active && run.line.end == v[self.line_back-2].active
+            &&& v[self.line_back].active.vm.fuel + line_progress::line_price(s, p)
+                == v[i].active.vm.fuel
             &&& run.log == seq![] && run.ids == seq![] && run.starts == seq![]
             &&& run.outer == seq![] && run.inner == seq![] && run.heap == seq![z]
             &&& run.tail == Some((1nat, crate::control::values(v[k-2].active.slots)))
@@ -77414,6 +77420,7 @@ impl ParseLineCalls {
             &&& v[k].heaps.len() > 0 && v[k].active.vm.stack.len() > 0
             &&& v[k].active.vm.stack.last().value == t && v[k].heaps.last() == z
             &&& v[k].files == v[f].files && t == v[i-2].heaps.last().words().len()
+            &&& content_limit(s, p) == p && parse_skips_line(s, p)
             &&& field_table(&z, src, t, s, p, content_limit(s, p), 0)
             &&& run.field_ticks(p) == if p == run.stop { 7int } else { 26int }
             &&& v[k].active.vm.fuel + 9 + run.field_ticks(p) == v[f].active.vm.fuel
@@ -77447,6 +77454,12 @@ impl ParseLineCalls {
         assert(v[i].active.vm.stack[v[i].active.vm.stack.len()-2] == start.active.slots[0]);
         let observed = RowTrace::ordinary_observed_line_scan(fs, bytes, v, i, m, line, fields, row, s);
         let stop = observed.end.slots[1].value;
+        extent(s, p, s.len() as int, Scan::Line);
+        assert(p <= stop <= s.len() && stop == line_limit(s, p));
+        assert(stop < s.len() ==> s[stop as int] == 10);
+        assert((stop == p) == (s[p] == 10));
+        assert(stop == s.len() ==> p < stop && s[p] == 35);
+        assert(v[m].active.vm.fuel + line_progress::line_price(s, p) == v[i].active.vm.fuel);
         assert(observed.steps(fs, line, &before, src, p, observed.passes.len(), stop));
         observed.finish(fs, line, &before, s, src, p, observed.passes.len(), stop);
         assert(observed.start == v[i+1].active);
@@ -77495,7 +77508,12 @@ impl ParseLineCalls {
         reveal(FieldTrace::field_ticks);
         assert(run.word_ticks(p, 0) == 0 && cursor_at(p, run.log, 0) == p);
         assert(run.field_ticks(p) == if p == stop { 7int } else { 26int });
+        // The content ends at the cursor in both cases. Only the line scan
+        // follows the rest of a comment to the first LF or EOF.
         extent(s, p, stop as int, Scan::Content);
+        assert(content_limit(s, p) == p);
+        reveal(parse_skips_line);
+        assert(parse_skips_line(s, p));
         assert(token_bytes(&z, src, s) && z.words()[t as int]@.len() == 0);
         assert(field_table(&z, src, t, s, p, content_limit(s, p), 0));
         (run, scan)
