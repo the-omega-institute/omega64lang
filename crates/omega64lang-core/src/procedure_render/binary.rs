@@ -102,7 +102,7 @@ spec fn dropped(&self,end:&H)->bool {
     &&& end.fault==if self.fuel<2 {1u8} else if self.stack@.len()==0 {3u8} else {0u8}
     &&& end.stack@==if end.fault==0 {self.stack@.drop_last()} else {self.stack@}
 }
-spec fn read_mode(&self,end:&H)->bool {
+pub(super) open spec fn read_mode(&self,end:&H)->bool {
     &&& self.env(end) && end.heap==self.heap && end.heap@==self.heap@
     &&& end.fuel+(if self.fuel<2 {self.fuel as int} else {2int})==self.fuel
     &&& end.fault==if self.fuel<2 {1u8} else if self.stack@.len()==16384 {2u8} else {0u8}
@@ -542,7 +542,7 @@ spec fn input(h:&H,q:RowPoint)->bool {
     &&& h.mode==3 && h.table==0 && h.fault==0
     &&& same(h,&q.heaps.last(),q.active.vm.stack,q.active.vm.fuel)
 }
-spec fn site(fs:Seq<Function>,bytes:Seq<u8>,files:Output,q:RowPoint,i:usize)->bool {
+pub(super) closed spec fn site(fs:Seq<Function>,bytes:Seq<u8>,files:Output,q:RowPoint,i:usize)->bool {
     let a=q.active;
     let pc=a.vm.frame.pc as int;
     &&& a.id<fs.len() && pc<fs[a.id as int].code@.len()
@@ -553,6 +553,112 @@ spec fn site(fs:Seq<Function>,bytes:Seq<u8>,files:Output,q:RowPoint,i:usize)->bo
         && interval(p.at[pc],fs[a.id as int].code@[pc],bytes,true,p.at[pc+1],files)
         && files.rust.subrange(p.at[pc].out.rust.len() as int,p.at[pc+1].out.rust.len() as int)
            ==b"h.op("@+decimal(i as u64)+b");\n"@
+}
+
+// A successful read of the mode at the indexed root has a unique erased
+// successor. Construct the corresponding logical edge from that state.
+pub(super) open spec fn first_mode_physical_result(h: &H,
+    states: (relay::HStateProjection, relay::HStateProjection)) -> bool {
+    &&& states.0 == relay::h_projection(h)
+    &&& states.1 == relay::read_mode_projection(states.0)
+    &&& forall |after: &H| #[trigger] h.read_mode(after) ==> relay::h_projection(after) == states.1
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn indexed_first_mode(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    first: RowPoint, s: ReplaySegment, h: &H, heap: crate::mode_heap::ModeHeap)
+    -> (out: (Seq<RowPoint>, Seq<crate::front_guard::ModeMachine>,
+        Seq<crate::front_guard::ModeAnswer>, (relay::HStateProjection, relay::HStateProjection)))
+    requires render::indexed(fs, bytes, files),
+        crate::front_guard::vm_prefix(fs, bytes, seq![first]),
+        first.active.id < fs.len(), first.active.kind(fs) == Kind::Op(27),
+        1 < fs[first.active.id as int].code@.len() <= usize::MAX,
+        first.active.vm.frame == (crate::control::ReplayFrame { pc: 0, base: 0, depth: 1 }),
+        first.active.vm.stack.len() == 0 && first.callers.len() == 0,
+        h.mode == 0 && h.fault == 0 && h.stack@.len() == 0,
+        h.fuel == first.active.vm.fuel && h.fuel >= 2,
+        first.heaps.len() > 0 && first.heaps.last().valid(),
+        heap.kind() == 0 && heap.words() == first.heaps.last().words(),
+        s.shaped(),
+    ensures ({
+        let (v, w, o, states) = out;
+        &&& site(fs, bytes, files, first, 27)
+        &&& v.len() == 2 && v[0] == first
+        &&& v[1].active.vm.frame == (crate::control::ReplayFrame { pc: 1, ..first.active.vm.frame })
+        &&& v[1].active.vm.stack == seq![ReplayWord { value: 0, origin: None }]
+        &&& v[1].active.vm.fuel + 2 == first.active.vm.fuel
+        &&& v[1].active.id == first.active.id && v[1].active.slots == first.active.slots
+        &&& v[1].callers == first.callers && v[1].heaps == first.heaps && v[1].files == first.files
+        &&& crate::front_guard::vm_prefix(fs, bytes, v)
+        &&& crate::front_guard::RowTrace::ordinary_edges(fs, bytes, v, seq![s, s])
+        &&& crate::front_guard::ordinary_first_turn(fs, bytes, w, o)
+        &&& w.len() == 2 && o.len() == 1
+        &&& o[0].told is Moved && o[0].fault is None
+        &&& w[0] == (crate::front_guard::ModeMachine { id: first.active.id, vm: first.active.vm,
+            slots: first.active.slots, heap, segment: s, files: first.files, callers: Seq::empty() })
+        &&& w[1] == (crate::front_guard::ModeMachine { vm: v[1].active.vm, ..w[0] })
+        &&& first_mode_physical_result(h, states)
+        &&& states.0.mode == h.mode && states.0.stack == h.stack@ && states.0.fuel == h.fuel
+        &&& states.1.mode == h.mode && states.1.fault == 0
+        &&& states.1.stack == values(v[1].active.vm.stack) && states.1.fuel == v[1].active.vm.fuel
+    }),
+{
+    let id = first.active.id;
+    let code = fs[id as int].code@;
+    let a = first.active;
+    assert(procedure::valid_function(fs, PRIMITIVES@, id as int));
+    assert(code[0].depth == 0);
+    render::entry_visible(fs, bytes, files, a);
+    let p = choose |p: Positions| #[trigger] p.located(fs, bytes, id, files) && p.at[0].live;
+    render::flow::emitted(p, fs, bytes, files, id, 0);
+    assert(interval(p.at[0], code[0], bytes, true, p.at[1], files));
+    assert(statement::rust_line(code[0], bytes, true) == b"h.op("@ + decimal(27u64) + b");\n"@);
+    assert(site(fs, bytes, files, first, 27));
+
+    let states = relay::read_mode_projection_result(h);
+    let k = Kind::Op(27);
+    let stack = seq![ReplayWord { value: states.1.stack.last(), origin: None }];
+    let ready = ReplayState { stack, fuel: states.1.fuel as usize, ..a.vm };
+    let vm = ReplayState { frame: crate::control::ReplayFrame { pc: 1, ..a.vm.frame }, ..ready };
+    let next = RowPoint { active: crate::front_guard::RowFrame { vm, ..a }, ..first };
+    let v = seq![first, next];
+    let before = crate::front_guard::DataBoundary { vm: a.vm, heap: first.heaps.last(),
+        segment: s, slots: a.slots, files: first.files };
+    let after = crate::front_guard::DataBoundary { vm, ..before };
+    let op = Operation::Intrinsic(Ok(()));
+    let dispatch: procedure::DispatchStatus = (Ok(ReplayProgress::Moved), None);
+    crate::audit_rules::mode_row();
+    assert(states.1.stack == seq![0u64]);
+    assert(states.1.fuel <= usize::MAX && ready.fuel + 2 == a.vm.fuel);
+    assert(a.vm.stack.take(0) =~= a.vm.stack);
+    assert(stack =~= a.vm.stack.push(ReplayWord { value: 0, origin: None }));
+    assert(values(stack) =~= states.1.stack);
+    assert(procedure::intrinsic_result(k, 0, 0, a.vm.stack, a.slots, a.vm.fuel,
+        stack, a.slots, ready.fuel, Ok(())));
+    assert(before.applied(k, 0, bytes, after, op));
+    assert(before.control(k, code.len() as usize, after, op, Some(dispatch)));
+    assert(procedure::data_effect(k, PRIMITIVES@, 0, a.vm.stack, a.vm.fuel, stack, ready.fuel));
+    assert(procedure::result_stack(k, a.vm.stack, stack));
+    assert(first.data_done(fs, bytes, next, ready));
+    assert(procedure::step_result::<()>(fs, id as int, ready, vm, Ok(ReplayProgress::Moved)));
+    assert(first.vm_step(fs, bytes, next));
+    assert(before.matches_point(first, s) && after.matches_point(next, s));
+    assert(crate::front_guard::RowTrace::ordinary_operation(fs, bytes, first, next, s, s));
+    let seg = seq![s, s];
+    assert forall |j: int| 0 <= j < v.len() - 1 implies #[trigger] v[j].vm_step(fs, bytes, v[j + 1]) by {
+        assert(j == 0);
+    }
+    assert forall |j: int| 0 <= j < v.len() - 1 implies
+        #[trigger] crate::front_guard::RowTrace::ordinary_operation(fs, bytes, v[j], v[j + 1], seg[j], seg[j + 1]) by {
+        assert(j == 0);
+    }
+    assert(crate::front_guard::vm_prefix(fs, bytes, v));
+    assert(crate::front_guard::RowTrace::ordinary_edges(fs, bytes, v, seg));
+    assert(first_mode_physical_result(h, states));
+    let (w, o) = crate::front_guard::ordinary_first_mode_round(
+        fs, bytes, first, next, heap, before, after,
+    );
+    (v, w, o, states)
 }
 
 // The first append belongs to the child entered by main PC20. Carry that

@@ -1087,34 +1087,53 @@ impl Arguments<'_> {
 proof fn ordinary_indexed_entry<'a, E, C: FnOnce(&'a [u8]) -> Result<(), E>>(
     args: &Arguments, h: &H, fs: Seq<crate::procedure::Function>, bytes: Seq<u8>,
     rust: Seq<u8>, split: usize, nodes: Seq<u8>, check: C,
-    root: crate::procedure::ReplayStart, r: ReplayHeap,
-) -> (first: crate::front_guard::RowPoint)
+    root: crate::procedure::ReplayStart,
+) -> (out: (Seq<crate::front_guard::RowPoint>, Seq<crate::front_guard::ModeMachine>,
+    Seq<crate::front_guard::ModeAnswer>, (HStateProjection, HStateProjection)))
     requires args.started(h), h.mode == 0 && h.fault == 0,
         super::super::runtime_checked(rust, split, check),
         super::super::encoded(fs, bytes, rust.skip(split as int), nodes),
         super::super::indexed(fs, bytes, super::super::Output { rust: rust.skip(split as int), nodes }),
         root.initial(fs, args.source@, 500_000_000), fs.len() <= usize::MAX,
-        r.valid() && r.words().len() == 6,
-        crate::front_guard::token_bytes(&r, 1, args.source@),
-        crate::front_guard::token_bytes(&r, 2, args.extra@),
-        r.words()[3]@.len() == 0 && r.words()[4]@.len() == 0 && r.words()[5]@.len() == 0,
-        r.used() == args.source@.len() + args.extra@.len(),
+        fs[root.id as int].code@[0].kind == crate::procedure::Kind::Op(27),
     ensures ({
         let files = super::super::Output { rust: rust.skip(split as int), nodes };
+        let (v, w, o, states) = out;
         let main = root.id;
+        let heap = w[0].heap;
+        let r = crate::mode_transfer::rebased(&heap);
+        let first = v[0];
         &&& h.ordinary_loaded(args.source@, args.extra@)
         &&& super::super::has_positions(fs, bytes, files, main)
         &&& files.rust.skip(files.rust.len() - super::super::entry(fs.len()).len())
             == b"fn main(){run(f"@ + crate::business_render::decimal(main as u64) + b");}\n"@
         &&& fs[main as int].args == 0 && first.active.id == main
+        &&& binary::site(fs, bytes, files, first, 27)
         &&& first == (crate::front_guard::RowPoint { heaps: seq![r], ..root.first_point(fs) })
-        &&& crate::front_guard::vm_prefix(fs, bytes, seq![first])
+        &&& v.len() == 2 && crate::front_guard::vm_prefix(fs, bytes, v)
+        &&& crate::front_guard::RowTrace::ordinary_edges(fs, bytes, v, seq![root.segment, root.segment])
         &&& super::super::entry_prefix(fs, bytes, files, main, first.active.vm)
         &&& crate::control::values(first.active.vm.stack) == h.stack@ && first.active.vm.fuel == h.fuel
         &&& first.files == h.files.view()
         &&& h.memory as int + 8 * r.used() == 256000000
+        &&& heap.valid() && heap.balanced() && heap.kind() == 0
+        &&& heap.words() == r.words() && heap.free() == h.memory
         &&& forall |i: int| 0 <= i < r.words().len() ==>
             #[trigger] h.view_cells(i as u64) == r.words()[i]@
+        &&& crate::front_guard::ordinary_first_turn(fs, bytes, w, o)
+        &&& w.len() == 2 && o.len() == 1
+        &&& o[0].told is Moved && o[0].fault is None
+        &&& w[0] == (crate::front_guard::ModeMachine { id: first.active.id, vm: first.active.vm,
+            slots: first.active.slots, heap, segment: root.segment, files: first.files, callers: Seq::empty() })
+        &&& w[1] == (crate::front_guard::ModeMachine { vm: v[1].active.vm, ..w[0] })
+        &&& v[1].active.vm.frame == (crate::control::ReplayFrame { pc: 1, ..first.active.vm.frame })
+        &&& v[1].active.vm.stack == seq![crate::control::ReplayWord { value: 0, origin: None }]
+        &&& v[1].active.vm.fuel == 499999995
+        &&& v[1].active.id == main && v[1].active.slots == first.active.slots
+        &&& v[1].callers == first.callers && v[1].heaps == first.heaps && v[1].files == first.files
+        &&& states.0.mode == 0 && states.0.stack.len() == 0 && states.0.fuel == 499999997
+        &&& states.1.mode == 0 && states.1.stack == seq![0u64] && states.1.fuel == v[1].active.vm.fuel
+        &&& binary::first_mode_physical_result(h, states)
     }),
 {
     let files = super::super::Output { rust: rust.skip(split as int), nodes };
@@ -1122,29 +1141,33 @@ proof fn ordinary_indexed_entry<'a, E, C: FnOnce(&'a [u8]) -> Result<(), E>>(
     assert(args.valid() && args.second());
     assert(!args.src_error && !args.aux_error);
     assert(h.ordinary_loaded(args.source@, args.extra@));
+    assert(h.heap@[0]@.len() == 0 && h.memory <= usize::MAX);
+    let heap = crate::mode_heap::ordinary_entry_heap(h.heap, h.memory as usize);
+    crate::mode_transfer::rebase(&heap);
+    let r = crate::mode_transfer::rebased(&heap);
     super::super::indexed_root(fs, bytes, files, root.id);
+    assert(crate::procedure::valid_function(fs, crate::procedure::PRIMITIVES@, root.id as int));
+    assert(crate::procedure::valid_row(fs, crate::procedure::PRIMITIVES@, root.id as int, 0));
+    assert(1 < fs[root.id as int].code@.len());
     assert(fs[root.id as int].args == 0);
     let first = crate::front_guard::RowPoint { heaps: seq![r], ..root.first_point(fs) };
+    assert(crate::front_guard::vm_prefix(fs, bytes, seq![first]));
+    assert(first.files == h.files.view());
     assert(first.active.vm.stack.len() == 0 && h.stack@.len() == 0);
     assert(crate::control::values(first.active.vm.stack) =~= h.stack@);
     super::super::entry_prefix_proof(fs, bytes, files, root.id, first.active.vm);
     assert forall |i: int| 0 <= i < r.words().len() implies
         #[trigger] h.view_cells(i as u64) == r.words()[i]@ by {
-        if i == 1 || i == 2 {
-            assert(h.view_cells(i as u64) == h.heap@[i]@);
-            let s = if i == 1 { args.source@ } else { args.extra@ };
-            assert(crate::front_guard::token_bytes(&r, i as u64, s));
-            assert_seqs_equal!(h.heap@[i]@, r.words()[i]@, j => {
-                assert(h.heap@[i]@[j] == s[j] as u64);
-                assert(r.words()[i]@[j] == s[j] as u64);
-            });
-        } else {
-            assert(r.words()[i]@.len() == 0);
-            assert(h.view_cells(i as u64).len() == 0);
+        if i == 4 || i == 5 {
+            assert(h.bytes@[i - 4]@.len() == 0 && r.words()[i]@.len() == 0);
             assert(h.view_cells(i as u64) =~= r.words()[i]@);
+        } else {
+            assert(h.heap@[i] == r.words()[i]);
         }
     }
-    first
+    let out = binary::indexed_first_mode(fs, bytes, files, first, root.segment, h, heap);
+    assert(out.1[0].heap == heap);
+    out
 }
 }
 

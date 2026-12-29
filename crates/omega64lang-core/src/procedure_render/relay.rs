@@ -535,7 +535,7 @@ pub closed spec fn root_projection(root: &ReplayStart, source: Seq<u8>) -> HStat
     }
 }
 
-pub(super) closed spec fn h_projection(h: &H) -> HStateProjection {
+pub(in super::super) closed spec fn h_projection(h: &H) -> HStateProjection {
     HStateProjection {
         mode: h.mode, table: h.table, fault: h.fault,
         heap: Seq::new(h.heap@.len(), |i: int| h.heap@[i]@),
@@ -543,6 +543,40 @@ pub(super) closed spec fn h_projection(h: &H) -> HStateProjection {
         files: h.files.view(), budget: h.budget,
         bytes: (h.bytes@[0]@, h.bytes@[1]@), pending: h.pending@, name: h.name@,
     }
+}
+
+// The successful branch of H::read_mode, expressed on erased state.
+pub(in super::super) open spec fn read_mode_projection(p: HStateProjection) -> HStateProjection {
+    HStateProjection { stack: p.stack.push(p.mode), fuel: (p.fuel - 2) as u64, ..p }
+}
+
+pub(super) proof fn read_mode_projection_agrees(before: &H, after: &H)
+    requires before.fault == 0, before.fuel >= 2, before.stack@.len() < 16384,
+        before.read_mode(after),
+    ensures h_projection(after) == read_mode_projection(h_projection(before)),
+{
+    let p = h_projection(before);
+    let q = h_projection(after);
+    assert(before.env(after) && before.heap@ == after.heap@);
+    vstd::assert_seqs_equal!(q.heap, p.heap, i => {
+        assert(after.heap@[i] == before.heap@[i]);
+    });
+}
+
+pub(super) proof fn read_mode_projection_result(before: &H) -> (out: (HStateProjection, HStateProjection))
+    requires before.fault == 0, before.fuel >= 2, before.stack@.len() < 16384,
+    ensures out.0 == h_projection(before),
+        out.0.stack == before.stack@ && out.0.mode == before.mode && out.0.fault == before.fault
+            && out.0.fuel == before.fuel,
+        out.1 == read_mode_projection(out.0),
+        forall |after: &H| #[trigger] before.read_mode(after) ==> h_projection(after) == out.1,
+{
+    let p = h_projection(before);
+    let next = read_mode_projection(p);
+    assert forall |after: &H| #[trigger] before.read_mode(after) implies h_projection(after) == next by {
+        read_mode_projection_agrees(before, after);
+    }
+    (p, next)
 }
 
 // Handle 1 is a word buffer in both ordinary launch and self replay.
