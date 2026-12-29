@@ -2000,31 +2000,36 @@ proof fn render_first_read_span(fs: Seq<Function>, bytes: Seq<u8>, y: Seq<RowPoi
 proof fn render_first_read_steps(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
     seg: Seq<ReplaySegment>, p: int)
     requires vm_prefix(fs, bytes, v), RowTrace::ordinary_edges(fs, bytes, v, seg),
-        0 <= p && p+4 < v.len(), ({
+        0 <= p && p+4 < v.len(), v[p].active.slots.len() == 12, ({
             let h = v[p];
             let t = h.active.slots[4].value;
             &&& render_row_args_code(fs, h.active.id) && h.active.vm.frame.pc == 31
-            &&& h.active.slots.len() == 12 && h.active.slots[9] == arg(0)
+            &&& h.active.slots[9] == arg(0)
             &&& h.heaps.len() > 0 && h.heaps.last().valid() && 0 < t < h.heaps.last().words().len()
         }),
-    ensures ({
-        let h = v[p];
-        let read = v[p+2];
-        let len = v[p+3];
-        let next = v[p+4];
-        let word = h.active.slots[4];
-        let cells = h.heaps.last().words()[word.value as int]@;
-        &&& read.active.vm.frame.pc == 33 && read.active.kind(fs) == Kind::Local(Local::Get(4))
-        &&& read.active.vm.stack == h.active.vm.stack.push(arg(0))
-        &&& len.active.vm.frame.pc == 34 && len.active.vm.stack == read.active.vm.stack.push(word)
-        &&& len.active.kind(fs) == Kind::Op(13) && len.active.slots[4] == word && len.heaps == h.heaps
-        &&& next.active.vm.frame.pc == 35 && next.active.vm.stack == read.active.vm.stack.push(arg(cells.len() as u64))
-        &&& next.heaps == h.heaps.push(h.heaps.last()) && next.active.slots == h.active.slots
-        &&& next.callers == h.callers && next.active.id == h.active.id
-        &&& next.files == h.files && seg[p+4] == seg[p]
-        &&& read.active.vm.fuel+2 == h.active.vm.fuel && len.active.vm.fuel+1 == read.active.vm.fuel
-        &&& next.active.vm.fuel+3 == len.active.vm.fuel
-    }),
+    ensures v[p+2].active.vm.frame.pc == 33,
+        v[p+2].active.kind(fs) == Kind::Local(Local::Get(4)),
+        v[p+2].active.vm.stack == v[p].active.vm.stack.push(arg(0)),
+        v[p+3].active.vm.frame.pc == 34,
+        v[p+3].active.vm.stack == v[p+2].active.vm.stack.push(v[p].active.slots[4]),
+        v[p+3].active.kind(fs) == Kind::Op(13),
+        v[p+3].active.slots[4] == v[p].active.slots[4],
+        v[p+3].heaps == v[p].heaps,
+        v[p+4].active.vm.frame.pc == 35,
+        ({
+            let t = v[p].active.slots[4].value as int;
+            let cells = v[p].heaps.last().words()[t]@;
+            v[p+4].active.vm.stack == v[p+2].active.vm.stack.push(arg(cells.len() as u64))
+        }),
+        v[p+4].heaps == v[p].heaps.push(v[p].heaps.last()),
+        v[p+4].active.slots == v[p].active.slots,
+        v[p+4].callers == v[p].callers,
+        v[p+4].active.id == v[p].active.id,
+        v[p+4].files == v[p].files,
+        seg[p+4] == seg[p],
+        v[p+2].active.vm.fuel+2 == v[p].active.vm.fuel,
+        v[p+3].active.vm.fuel+1 == v[p+2].active.vm.fuel,
+        v[p+4].active.vm.fuel+3 == v[p+3].active.vm.fuel,
 {
     reveal(render_row_args_code);
     reveal(string_local);
@@ -2034,24 +2039,115 @@ proof fn render_first_read_steps(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPo
     assert(v[p].active.kind(fs) == Kind::Loop);
     RowTrace::launch_vm_step(fs, bytes, v, p);
     assert(string_dispatch(fs, r, v[p], v[p+1]));
+    assert(v[p+1].active.vm.stack =~= h.active.vm.stack);
+    assert(v[p+1].active.vm.fuel+1 == h.active.vm.fuel);
+    assert(v[p+1].files == h.files);
     assert(v[p+1].active.kind(fs) == Kind::Local(Local::Get(9)));
     RowTrace::launch_vm_step(fs, bytes, v, p+1);
     v[p+1].launch_vm_data(fs, bytes, v[p+2]);
     assert(v[p+2].active.vm.stack == h.active.vm.stack.push(arg(0)));
     assert(v[p+2].active.slots == h.active.slots && v[p+2].heaps == h.heaps);
+    assert(v[p+2].active.vm.fuel+1 == v[p+1].active.vm.fuel);
+    assert(v[p+2].files == h.files);
     assert(v[p+2].active.kind(fs) == Kind::Local(Local::Get(4)));
     RowTrace::launch_vm_step(fs, bytes, v, p+2);
     v[p+2].launch_vm_data(fs, bytes, v[p+3]);
     assert(v[p+3].active.vm.stack == v[p+2].active.vm.stack.push(word));
     assert(v[p+3].active.slots == h.active.slots && v[p+3].heaps == h.heaps);
+    assert(v[p+3].active.vm.fuel+1 == v[p+2].active.vm.fuel);
+    assert(v[p+3].files == h.files);
     assert(v[p+3].active.kind(fs) == Kind::Op(13));
+    // The length receipt covers the stack and heap. The same VM edge
+    // supplies file preservation, since the instruction is not a save.
+    RowTrace::launch_vm_step(fs, bytes, v, p+3);
+    assert(v[p+4].files == v[p+3].files);
     RowTrace::ordinary_length(fs, bytes, v, p+3);
     v[p+3].rule_guard_length(fs, v[p+4], v[p+3].dispatch_input(fs, v[p+4]));
     assert(v[p+3].active.vm.stack.drop_last() =~= v[p+2].active.vm.stack);
+    assert(v[p+3].active.vm.stack.last() == word);
     assert(RowTrace::ordinary_operation(fs, bytes, v[p], v[p+1], seg[p], seg[p+1]));
     assert(RowTrace::ordinary_operation(fs, bytes, v[p+1], v[p+2], seg[p+1], seg[p+2]));
     assert(RowTrace::ordinary_operation(fs, bytes, v[p+2], v[p+3], seg[p+2], seg[p+3]));
     assert(RowTrace::ordinary_operation(fs, bytes, v[p+3], v[p+4], seg[p+3], seg[p+4]));
+    assert(seg[p] == seg[p+1] && seg[p+1] == seg[p+2]);
+    assert(seg[p+2] == seg[p+3] && seg[p+3] == seg[p+4]);
+}
+
+// Join only the two prefix relations and the facts carried by the loop
+// head. The intervening quantified trace and mode-machine turns stay in
+// the caller, outside the proof of the four edges and the final debit.
+#[verifier::spinoff_prover]
+proof fn render_first_read_finish(fs: Seq<Function>, bytes: Seq<u8>,
+    path: DrivePath, head: DrivePath, out: DrivePath)
+    requires head.follows(path), path.v.len() < head.v.len(),
+        out.follows(head), out.v.len() == head.v.len()+4,
+        vm_prefix(fs, bytes, out.v), RowTrace::ordinary_edges(fs, bytes, out.v, out.seg),
+        path.v.len() >= 124, head.v.last().active.slots.len() == 12, ({
+            let v = path.v;
+            let i = v.len()-1;
+            let a = v.last();
+            let h = head.v.last();
+            let t = h.active.slots[4].value as int;
+            &&& v[0].active.vm.fuel+3 == 500_000_000
+            &&& v[118].call(fs, v[119]) && v[i-2].resume(fs, v[i-1])
+            &&& v[119].active.id == v[i-3].active.id && v[i-3].active.vm.frame.pc == 50
+            &&& v[i-2].active.vm.frame.pc == 51 && v[i-1].active.vm.frame.pc == 3
+            &&& RowTrace::ordinary_shallower(v, 119).index_of_first(true) == Some(i-1-119)
+            &&& h.active.id == v[118].active.id && h.callers == v[118].callers
+            &&& h.active.vm.frame.base == v[118].active.vm.frame.base
+            &&& h.active.vm.frame.depth == v[118].active.vm.frame.depth
+            &&& h.active.slots[4] == a.active.slots[4] && a.active.slots[4] == v[i-3].active.slots[2]
+            &&& h.active.slots[9] == arg(0) && h.active.vm.frame.pc == 31
+            &&& h.heaps.len() > 0 && h.heaps.last().valid() && 0 < t < h.heaps.last().words().len()
+            &&& h.heaps.last().words()[t] == a.heaps.last().words()[t]
+            &&& render_row_args_code(fs, h.active.id)
+        }),
+    ensures out.follows(path), ({
+            let v = out.v;
+            let i = path.v.len()-1;
+            let p = head.v.len()-1;
+            let a = path.v.last();
+            let h = v[p];
+            let read = v[p+2];
+            let len = v[p+3];
+            let next = v[p+4];
+            let word = a.active.slots[4];
+            let t = word.value as int;
+            let cells = a.heaps.last().words()[t]@;
+            &&& v[118].call(fs, v[119]) && v[i-2].resume(fs, v[i-1])
+            &&& v[119].active.id == v[i-3].active.id && v[i-3].active.vm.frame.pc == 50
+            &&& v[i-2].active.vm.frame.pc == 51 && v[i-1].active.vm.frame.pc == 3
+            &&& RowTrace::ordinary_shallower(v, 119).index_of_first(true) == Some(i-1-119)
+            &&& h.active.id == v[118].active.id && h.callers == v[118].callers
+            &&& h.active.vm.frame.base == v[118].active.vm.frame.base
+            &&& h.active.vm.frame.depth == v[118].active.vm.frame.depth
+            &&& h.active.slots[4] == v[i-3].active.slots[2] && h.active.slots[9] == arg(0)
+            &&& h.active.vm.frame.pc == 31 && read.active.vm.frame.pc == 33
+            &&& read.active.kind(fs) == Kind::Local(Local::Get(4))
+            &&& read.active.vm.stack == h.active.vm.stack.push(arg(0))
+            &&& len.active.vm.frame.pc == 34 && len.active.vm.stack == read.active.vm.stack.push(word)
+            &&& len.active.kind(fs) == Kind::Op(13) && len.active.slots[4] == word
+            &&& len.heaps == h.heaps && len.heaps.last().words()[t]@ == cells
+            &&& next.active.vm.frame.pc == 35 && next.active.vm.stack == read.active.vm.stack.push(arg(cells.len() as u64))
+            &&& next.heaps == h.heaps.push(h.heaps.last()) && next.active.slots == h.active.slots
+            &&& next.callers == h.callers && next.active.id == h.active.id
+            &&& next.files == h.files && out.seg[p+4] == out.seg[p]
+            &&& read.active.vm.fuel+2 == h.active.vm.fuel && len.active.vm.fuel+1 == read.active.vm.fuel
+            &&& next.active.vm.fuel+3 == len.active.vm.fuel
+            &&& next.active.vm.fuel+vm_spent(fs, v, (p+4) as nat)+3 == 500_000_000
+        }),
+{
+    let v = out.v;
+    let i = path.v.len()-1;
+    let p = head.v.len()-1;
+    assert(v.take(path.v.len() as int) =~= path.v);
+    assert(out.seg.take(path.seg.len() as int) =~= path.seg);
+    keep_first_return(path.v, v, 119, i-1);
+    assert(v[0] == path.v[0] && v[118] == path.v[118] && v[119] == path.v[119]);
+    assert(v[i-3] == path.v[i-3] && v[i-2] == path.v[i-2] && v[i-1] == path.v[i-1]);
+    assert(v[p] == head.v.last());
+    render_first_read_steps(fs, bytes, v, out.seg, p);
+    vm_project(fs, bytes, v, (p+4) as nat);
 }
 
 // The caller supplies the intervening projection through the first loop
@@ -2140,17 +2236,9 @@ pub(super) proof fn mode_zero_render_first_read(fs: Seq<Function>, bytes: Seq<u8
     render_first_read_frame(fs, bytes, y, i, p);
 
     let out = mode_zero_parse_project_guard(fs, bytes, w, o, head, 4);
-    let v = out.v;
-    assert(v.take(path.v.len() as int) =~= path.v);
-    assert(out.seg.take(path.seg.len() as int) =~= path.seg);
-    keep_first_return(path.v, v, 119, i-1);
-    assert(v[0] == path.v[0] && v[118] == path.v[118] && v[119] == path.v[119]);
-    assert(v[i-3] == path.v[i-3] && v[i-2] == path.v[i-2] && v[i-1] == path.v[i-1]);
-    assert(v[p] == y[p]);
-    render_first_read_steps(fs, bytes, v, out.seg, p);
-    vm_project(fs, bytes, v, (p+4) as nat);
-    assert(path.v.take(121)[0] == v[0]);
-    assert(v[0].active.vm.fuel+3 == 500_000_000);
+    assert(path.v.take(121)[0] == path.v[0]);
+    assert(path.v[0].active.vm.fuel+3 == 500_000_000);
+    render_first_read_finish(fs, bytes, path, head, out);
     out
 }
 }
