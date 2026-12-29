@@ -47744,6 +47744,50 @@ impl RowTrace {
         (i+17,visit)
     }
 
+    // Discharge the chronological concatenation separately from VM and byte semantics.
+    #[verifier::spinoff_prover]
+    proof fn observed_line_prepend(fs:Seq<Function>, id:usize, h:&ReplayHeap,
+        a:RowFrame, visit:LineVisit, tail:LineScan) -> (scan:LineScan)
+        requires a.id == id && a.vm.frame.pc == 0 && a.vm.frame.base == a.vm.stack.len(),
+            a.slots.len() == 2 && tail.start.slots.len() == 2 && tail.end.slots.len() == 2,
+            visit.observed(fs,id,h,a,tail.start),
+            tail.steps(fs,id,h,a.slots[0].value,tail.start.slots[1].value as int,
+                tail.passes.len(),tail.end.slots[1].value),
+        ensures scan.start == a && scan.end == tail.end,
+            scan.steps(fs,id,h,a.slots[0].value,a.slots[1].value as int,
+                scan.passes.len(),scan.end.slots[1].value),
+    {
+        reveal(LineScan::steps);
+        let scan = LineScan { start:a, end:tail.end,
+            heads:seq![a]+tail.heads, passes:seq![visit]+tail.passes };
+        let visits = scan.passes.len();
+        assert(visits == tail.passes.len()+1);
+        assert(scan.heads[0] == a && scan.heads.last() == scan.end);
+        assert(scan.heads.len() == visits+1 && scan.end.vm.frame.pc != 0);
+        let src = a.slots[0].value;
+        let cursor = a.slots[1].value as int;
+        let stop = scan.end.slots[1].value;
+        assert forall |k:int| #![trigger scan.heads[k]] #![trigger scan.visit(fs,id,h,k)]
+            0 <= k < visits implies scan.heads[k].vm.frame.pc == 0 && scan.visit(fs,id,h,k) by {
+            if k == 0 {
+                assert(scan.heads[1] == tail.start);
+            } else {
+                let j = k-1;
+                assert(0 <= j < tail.passes.len());
+                assert(tail.visit(fs,id,h,j));
+                assert(tail.heads[j].vm.frame.pc == 0);
+                assert(scan.heads[k] == tail.heads[j] && scan.heads[k+1] == tail.heads[j+1]);
+                assert(scan.passes[k] == tail.passes[j]);
+            }
+        }
+        assert(scan.start.id == id && scan.start.vm.frame.base == scan.start.vm.stack.len());
+        assert(scan.start.slots.len() == 2 && scan.start.slots[0].value == src
+            && scan.start.slots[1].value == cursor);
+        assert(visits > 0 && scan.end.slots[1].value == stop);
+        assert(scan.steps(fs,id,h,src,cursor,visits,stop));
+        scan
+    }
+
     // Assemble the visits up to this child frame's first exit.
     #[verifier::spinoff_prover]
     proof fn observed_line_suffix(fs:Seq<Function>, bytes:Seq<u8>, v:Seq<RowPoint>,
@@ -47766,6 +47810,7 @@ impl RowTrace {
             let a = v[i];
             &&& i < last && scan.start == a.active && scan.end == v[last-1].active
             &&& scan.end.id == a.active.id && scan.end.vm.frame.pc == 21
+            &&& scan.end.slots.len() == 2
             &&& scan.steps(fs,a.active.id,&a.heaps.last(),a.active.slots[0].value,
                 a.active.slots[1].value as int,scan.passes.len(),scan.end.slots[1].value)
             &&& parse_local(fs,a.active.id,scan.end.vm,v[last].active.vm,
@@ -47812,18 +47857,7 @@ impl RowTrace {
                 !matches!(x.active.kind(fs),Kind::Return | Kind::Finish)
         }) by { assert(v[i].callers.len() <= v[k].callers.len()); }
         let tail = Self::observed_line_suffix(fs,bytes,v,j,last,source);
-        let scan = LineScan { start:a.active, end:tail.end,
-            heads:seq![a.active]+tail.heads, passes:seq![visit]+tail.passes };
-        assert(scan.heads.last() == tail.heads.last());
-        assert forall |k:int| 0 <= k < scan.passes.len() implies
-            scan.heads[k].vm.frame.pc == 0 && #[trigger] scan.visit(fs,id,h,k) by {
-            if k == 0 {
-                assert(scan.heads[1] == tail.start);
-            } else {
-                assert(tail.visit(fs,id,h,k-1));
-            }
-        }
-        scan
+        Self::observed_line_prepend(fs,id,h,a.active,visit,tail)
     }
 
     /// Project the actual line_end call in a successful VM prefix. A DrivePath
