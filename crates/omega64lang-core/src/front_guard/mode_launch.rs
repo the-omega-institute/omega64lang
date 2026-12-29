@@ -36,6 +36,49 @@ pub(super) open spec fn turned(fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMac
     i + 1 < w.len() && i < o.len() && mode_turn(fs, bytes, w[i], w[i + 1], o[i])
 }
 
+pub(crate) closed spec fn ordinary_first_turn(fs: Seq<Function>, bytes: Seq<u8>,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>) -> bool {
+    w.len() == 2 && o.len() == 1 && turned(fs, bytes, w, o, 0) && o[0] == moved()
+}
+
+// Both states come from the root and the output of the first indexed Op27.
+// No earlier replay turn is needed to construct its answer.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_first_mode_round(fs: Seq<Function>, bytes: Seq<u8>,
+    first: RowPoint, next: RowPoint, heap: ModeHeap, u: DataBoundary, v: DataBoundary)
+    -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>))
+    requires first.active.id < fs.len(),
+        1 < fs[first.active.id as int].code@.len() <= usize::MAX,
+        fs[first.active.id as int].code@[0].kind == Kind::Op(27),
+        fs[first.active.id as int].code@[0].depth == 0,
+        first.active.vm.frame == (crate::control::ReplayFrame { pc: 0, base: 0, depth: 1 }),
+        first.callers.len() == 0 && first.active.vm.stack.len() == 0,
+        next.active.vm.frame.base == 0 && next.active.vm.stack.len() == 1,
+        first.heaps.len() > 0 && first.heaps.last().valid(),
+        heap.kind() == 0 && heap.words() == first.heaps.last().words(),
+        next.active.id == first.active.id && next.callers == first.callers,
+        u.matches_point(first, u.segment),
+        v == (DataBoundary { vm: next.active.vm, ..u }),
+        u.applied(Kind::Op(27), 0, bytes, v, Operation::Intrinsic(Ok(()))),
+        u.control(Kind::Op(27), fs[first.active.id as int].code@.len() as usize,
+            v, Operation::Intrinsic(Ok(())), Some((Ok(ReplayProgress::Moved), None))),
+    ensures out.0.len() == 2 && out.1.len() == 1 && ordinary_first_turn(fs, bytes, out.0, out.1),
+        out.0[0] == (ModeMachine { id: first.active.id, vm: first.active.vm, slots: first.active.slots,
+            heap, segment: u.segment, files: first.files, callers: Seq::empty() }),
+        out.0[1] == (ModeMachine { vm: next.active.vm, ..out.0[0] }),
+        out.1[0] == (ModeAnswer { told: Answer::Moved, fault: None }),
+{
+    let a = ModeMachine { id: first.active.id, vm: first.active.vm, slots: first.active.slots,
+        heap, segment: u.segment, files: first.files, callers: Seq::empty() };
+    let b = ModeMachine { vm: next.active.vm, ..a };
+    let h = first.heaps.last();
+    assert(u == a.on(h).b && v == b.on(h).b);
+    assert(answer((Ok(ReplayProgress::Moved), None), b.vm) == Answer::Moved);
+    assert(mode_read(fs, bytes, 0, a.on(h), b.on(h), Answer::Moved));
+    assert(mode_turn(fs, bytes, a, b, moved()));
+    (seq![a, b], seq![moved()])
+}
+
 /// The host makes the next round after each that moved. As in mode_block,
 /// nothing is said about any answer.
 pub(super) open spec fn launching(fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, o: Seq<ModeAnswer>)

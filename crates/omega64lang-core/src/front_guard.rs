@@ -80558,6 +80558,10 @@ mod leaf_buffers;
 
 #[cfg(verus_keep_ghost)]
 mod mode_launch;
+#[cfg(verus_keep_ghost)]
+pub(crate) use mode_launch::{ordinary_first_mode_round, ordinary_first_turn};
+#[cfg(verus_keep_ghost)]
+pub(crate) use replay_link::{ModeAnswer, ModeMachine};
 mod leaf_rows_code;
 pub use leaf_rows_code::{check_rows, RowWriters};
 #[cfg(verus_keep_ghost)]

@@ -789,6 +789,28 @@ pub proof fn covered_step(kind: Kind, bytes: Seq<u8>, r: &ReplayHeap, r2: &Repla
 
 #[cfg(verus_keep_ghost)]
 verus! {
+/// The native ordinary entry already has these six buffers. Give those
+/// same words their initial proof counters.
+pub(crate) proof fn ordinary_entry_heap(buffers: Vec<Vec<u64>>, free: usize) -> (h: ModeHeap)
+    requires buffers@.len() == 6,
+        buffers@[0]@.len() == 0 && buffers@[3]@.len() == 0
+            && buffers@[4]@.len() == 0 && buffers@[5]@.len() == 0,
+        free + 8 * (buffers@[1]@.len() + buffers@[2]@.len()) == 256_000_000,
+    ensures h.kind() == 0 && h.valid() && h.balanced(),
+        h.words() == buffers@ && h.free() == free,
+        h.active() == buffers@[1]@.len() + buffers@[2]@.len() <= 32_000_000,
+{
+    byte_units();
+    let n = buffers@[1]@.len() + buffers@[2]@.len();
+    assert(cell_sum(buffers@, 6) == n) by { reveal_with_fuel(cell_sum, 7); }
+    assert(held(0, buffers@, 6) == 8 * n) by { reveal_with_fuel(held, 7); }
+    assert forall |k: int, i: int| 0 <= k < 6 && streamed(0, k) && 0 <= i < buffers@[k]@.len()
+        implies #[trigger] buffers@[k]@[i] <= 255 by {
+        assert(k == 4 || k == 5);
+    }
+    ModeHeap { mode: 0, buffers, left: free, live: n as usize, peak: n as usize }
+}
+
 impl ModeHeap {
     pub closed spec fn store(&self) -> Vec<Vec<u64>> { self.buffers }
 
