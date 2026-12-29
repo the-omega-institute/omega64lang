@@ -78886,6 +78886,8 @@ mod leaf_clock_100_code;
 #[cfg(verus_keep_ghost)]
 mod leaf_clock_hard;
 #[cfg(verus_keep_ghost)]
+mod leaf_clock_slots;
+#[cfg(verus_keep_ghost)]
 mod leaf_clock_mixed;
 #[cfg(verus_keep_ghost)]
 mod leaf_clock_mixed_code;
