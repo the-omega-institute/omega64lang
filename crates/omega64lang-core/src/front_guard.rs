@@ -77362,6 +77362,257 @@ impl ParseLineCalls {
         bound
     }
 
+    // A complete zero-round child certificate needs only the two actual
+    // calls. Its upper bound is the first PC26, even on a partial parse.
+    #[verifier::spinoff_prover]
+    pub(super) proof fn ordinary_walk_zero_fields(self, fs: Seq<Function>, bytes: Seq<u8>,
+        path: DrivePath, line: usize, fields: usize, row: usize, s: Seq<u8>, p: int)
+        -> (out: (FieldTrace, FieldScan))
+        requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+            self == ParseLineCalls::at(path.v, self.line),
+            self.actual(fs, path.v, line, fields, self.fields_back),
+            field_sites(fs, path.v[self.line].active.id, line, fields, row),
+            0 <= p < s.len() <= 524288, p == line_limit(s, p) || s[p] == 35,
+            ({
+                let start = path.v[self.line-2];
+                let a = start.active;
+                &&& a.id == path.v[self.line].active.id && a.vm.frame.pc == 17
+                &&& a.vm.stack.len() == a.vm.frame.base && a.slots.len() == 8
+                &&& start.heaps.len() > 0 && token_bytes(&start.heaps.last(), a.slots[0].value, s)
+                &&& a.slots[3].value == p
+            }),
+        ensures ({
+            let (run, scan) = out;
+            let v = path.v;
+            let i = self.line;
+            let f = self.fields;
+            let k = self.fields_back;
+            let src = v[i-2].active.slots[0].value;
+            let t = v[f+2].active.vm.stack.last().value;
+            let z = v[f+2].heaps.last();
+            let ret = self.parent_receipt(v, run, scan);
+            &&& v[f+2].heaps.len() > 0 && v[f+2].active.vm.stack.len() > 0
+            &&& run.entry == self.field_entry(v) && run.stop == line_limit(s, p)
+            &&& run.line_visits == run.stop-p+1
+            &&& run.line.start == v[i+1].active && run.line.end == v[self.line_back-2].active
+            &&& run.log == seq![] && run.ids == seq![] && run.starts == seq![]
+            &&& run.outer == seq![] && run.inner == seq![] && run.heap == seq![z]
+            &&& run.tail == Some((1nat, crate::control::values(v[k-2].active.slots)))
+            &&& run.finish() == p && run.outer_visits() == 1
+            &&& scan.words == seq![] && scan.tail is Some
+            &&& scan.tail.unwrap().heads == seq![ret.begin(run),
+                RowPoint { heaps: run.heap, ..v[k-2] }]
+            &&& self.field_child_scan(fs, v, fields, run, scan)
+            &&& self.child_scan(fs, v, line, fields, run, scan)
+            &&& front_execution(fs, line, fields, s, p, src, t, &v[i-2].heaps.last(), run)
+            &&& ret.observed(fs, v[i].active.id, line, fields, crate::control::values(v[i].active.slots),
+                run, v[k].active.vm, v[k].active.slots, &v[i-2].heaps.last())
+            &&& ret.load == v[k-2].active && ret.exit.active == v[k-1].active
+            &&& ret.resumed.active == v[k].active && ret.resumed.callers == v[f].callers
+            &&& v[k-2].active.vm.frame.pc == 83 && v[k-1].active.vm.frame.pc == 84
+            &&& v[k-1].resume(fs, v[k]) && v[k].active.vm.frame.pc == 26
+            &&& v[k].heaps.len() > 0 && v[k].active.vm.stack.len() > 0
+            &&& v[k].active.vm.stack.last().value == t && v[k].heaps.last() == z
+            &&& v[k].files == v[f].files && t == v[i-2].heaps.last().words().len()
+            &&& field_table(&z, src, t, s, p, content_limit(s, p), 0)
+            &&& run.field_ticks(p) == if p == run.stop { 7int } else { 26int }
+            &&& v[k].active.vm.fuel + 9 + run.field_ticks(p) == v[f].active.vm.fuel
+        }),
+    {
+        let v = path.v;
+        let i = self.line;
+        let m = self.line_back;
+        let f = self.fields;
+        let k = self.fields_back;
+        let start = v[i-2];
+        let parse = v[i].active.id;
+        let src = start.active.slots[0].value;
+        let before = start.heaps.last();
+        let frame = crate::control::values(start.active.slots);
+        reveal(field_sites);
+        reveal(RowTrace::ordinary_operations);
+        assert(RowTrace::ordinary_prefix(fs, bytes, v));
+        field_progress::parse_calls(fs, parse, line, fields, row);
+        assert(dispatch(fs[parse as int].code@, frame, 0, 0, false, line, fields, row));
+        let terminal = k-1;
+        assert(matches!(v.index(terminal).active.kind(fs), Kind::Return | Kind::Finish));
+        RowTrace::parse_recover_line_local(fs, bytes, v, i-2, k-1);
+        assert(v[i-1].active.vm.frame.pc == 18);
+        RowTrace::parse_recover_line_local(fs, bytes, v, i-1, k-1);
+        assert(v[i].active.slots == start.active.slots && v[i].heaps == start.heaps);
+        assert(v[i].active.vm.stack == start.active.vm.stack.push(start.active.slots[0])
+            .push(start.active.slots[3]));
+        assert(v[i].active.vm.frame.base == start.active.vm.frame.base);
+        assert(v[i].active.vm.stack.last() == start.active.slots[3]);
+        assert(v[i].active.vm.stack[v[i].active.vm.stack.len()-2] == start.active.slots[0]);
+        let observed = RowTrace::ordinary_observed_line_scan(fs, bytes, v, i, m, line, fields, row, s);
+        let stop = observed.end.slots[1].value;
+        assert(observed.steps(fs, line, &before, src, p, observed.passes.len(), stop));
+        observed.finish(fs, line, &before, s, src, p, observed.passes.len(), stop);
+        assert(observed.start == v[i+1].active);
+        assert(observed.start.vm.stack == start.active.vm.stack);
+        assert(v[m].active.vm.stack == v[m-1].active.vm.stack);
+        assert(v[m-1].active.vm.stack == observed.end.vm.stack.push(observed.end.slots[1]));
+        assert(v[m].active.vm.stack == start.active.vm.stack.push(observed.end.slots[1]));
+        assert(v[m].active.vm.frame.base == start.active.vm.frame.base);
+        let setup = RowTrace::ordinary_walk_field_setup(fs, bytes, v, m, k-1);
+        assert(setup == self.field_setup(v) && setup.old == start.active.slots);
+        assert(setup.prefix(fs, parse, frame, stop, v[f].active.slots, 5));
+        setup.replay(fs, parse, line, fields, row, frame, stop, v[f].active.slots, 5);
+        assert(v[f].active.vm.stack == start.active.vm.stack
+            + seq![start.active.slots[0], start.active.slots[3], observed.end.slots[1], arg(1)]);
+        assert(v[f+1].active.vm.frame.base == start.active.vm.stack.len());
+        assert(v[f+1].active.slots[0] == start.active.slots[0]);
+        assert(v[f+1].active.slots[1] == start.active.slots[3]);
+        assert(v[f+1].active.slots[2] == observed.end.slots[1] && v[f+1].active.slots[3] == arg(1));
+        assert(v[f].heaps == v[m].heaps && v[m].heaps == v[m-1].heaps);
+        assert(v[f+1].heaps.last() == before && v[f].heaps.last() == before);
+        let lead = self.ordinary_walk_zero_lead(fs, bytes, path, line, fields, row, s, p);
+        let z = v[f+2].heaps.last();
+        let t = v[f+2].active.vm.stack.last().value;
+        let scan = FieldScan { words: seq![], tail: Some(lead) };
+        let run = FieldTrace {
+            line: observed, line_visits: observed.passes.len(), stop, entry: self.field_entry(v),
+            heap: seq![z], log: seq![], ids: seq![], starts: seq![], outer: seq![], inner: seq![],
+            tail: Some((lead.visits.len(), crate::control::values(v[k-2].active.slots))),
+        };
+        let ret = self.parent_receipt(v, run, scan);
+        let a = ret.begin(run);
+        let b = RowPoint { active: ret.load, heaps: run.heap, ..ret.entered };
+        assert((FieldTrace { entry: self.field_entry(v), ..run }) == run);
+        assert(a == lead.heads[0] && b == lead.heads.last());
+        reveal(FieldScan::rounds);
+        reveal(FieldScan::steps);
+        assert(scan.rounds(fs, fields, a, run));
+        assert(scan.steps(fs, fields, a, b, run));
+        assert(self.field_child_scan(fs, v, fields, run, scan));
+        assert(self.child_scan(fs, v, line, fields, run, scan));
+        RowTrace::ordinary_walk_bind_field(fs, bytes, v, self, line, fields, row, k, run, scan);
+        assert(run.entry.steps(fs, fields, &before, &z, t));
+        ret.resume_table(fs, parse, line, fields, row, frame, run, t,
+            v[k].active.vm, v[k].active.slots, &before, s, src, p);
+        assert(run.finish() == p);
+        reveal(FieldTrace::field_ticks);
+        assert(run.word_ticks(p, 0) == 0 && cursor_at(p, run.log, 0) == p);
+        assert(run.field_ticks(p) == if p == stop { 7int } else { 26int });
+        extent(s, p, stop as int, Scan::Content);
+        assert(token_bytes(&z, src, s) && z.words()[t as int]@.len() == 0);
+        assert(field_table(&z, src, t, s, p, content_limit(s, p), 0));
+        (run, scan)
+    }
+
+    // Both exits use the actual allocation. The comment consumes an Op14
+    // edge, so its raw history has one more snapshot than the local lead.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_walk_zero_lead(self, fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+        line: usize, fields: usize, row: usize, s: Seq<u8>, p: int) -> (lead: FieldLead)
+        requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+            self == ParseLineCalls::at(path.v, self.line),
+            self.actual(fs, path.v, line, fields, self.fields_back),
+            field_sites(fs, path.v[self.line].active.id, line, fields, row),
+            ({
+                let caller = path.v[self.fields];
+                let slots = path.v[self.fields+1].active.slots;
+                let lf = line_limit(s, p);
+                &&& caller.heaps.len() > 0 && slots.len() == 7
+                &&& token_bytes(&caller.heaps.last(), slots[0].value, s)
+                &&& 0 <= p <= lf <= s.len() && (p == lf || s[p] == 35)
+                &&& slots[1].value == p && slots[2].value == lf && slots[3].value == 1
+            }),
+        ensures ({
+            let v = path.v;
+            let j = self.fields+1;
+            let k = self.fields_back;
+            let h = v[j].heaps.last();
+            let z = v[j+1].heaps.last();
+            let t = v[j+1].active.vm.stack.last().value;
+            let a = RowPoint { heaps: seq![z], ..v[j+3] };
+            let b = RowPoint { heaps: seq![z], ..v[k-2] };
+            &&& v[j].heaps == v[self.fields].heaps && v[j+1].heaps.len() > 0
+            &&& v[j+1].active.vm.stack.len() > 0 && t == h.words().len()
+            &&& self.field_entry(v).steps(fs, fields, &h, &z, t)
+            &&& z.valid() && z.words()[t as int]@.len() == 0
+            &&& token_bytes(&z, v[j].active.slots[0].value, s)
+            &&& a.active.vm.frame.pc == 3 && a.callers == v[j].callers && a.files == v[j].files
+            &&& lead.steps(fs, fields, a) && lead.heads == seq![a, b] && lead.visits.len() == 1
+            &&& b.active.vm.frame.pc == 83 && b.callers == a.callers && b.files == a.files
+            &&& b.active.slots[1].value == p && b.active.slots[4].value == t
+            &&& v[k-1].active.vm.frame.pc == 84 && v[k-1].resume(fs, v[k])
+            &&& v[k].heaps.len() > 0 && v[k].active.vm.stack.len() > 0
+            &&& v[k].heaps.last() == z && v[k].files == v[self.fields].files
+            &&& v[k].active.vm.stack.last().value == t
+            &&& if p == line_limit(s, p) {
+                &&& k-2 == j+8 && v[k].heaps == v[j+1].heaps
+                &&& b.active.vm.fuel + 7 == a.active.vm.fuel
+            } else {
+                &&& k-2 == j+18 && v[k].heaps == v[j+1].heaps.push(z)
+                &&& b.active.slots[5] == arg(35) && b.active.vm.fuel + 26 == a.active.vm.fuel
+            }
+        }),
+    {
+        let v = path.v;
+        let j = self.fields+1;
+        let k = self.fields_back;
+        let entered = v[j];
+        let caller = v[self.fields];
+        let lf = line_limit(s, p);
+        reveal(RowTrace::ordinary_operations);
+        assert(RowTrace::ordinary_prefix(fs, bytes, v));
+        field_progress::parse_calls(fs, v[self.line].active.id, line, fields, row);
+        reveal(scan_steps);
+        reveal(table_sites);
+        RowTrace::launch_vm_step(fs, bytes, v, self.fields);
+        RowTrace::launch_vm_step(fs, bytes, v, j);
+        assert(entered.active.kind(fs) == Kind::Op(12));
+        entered.launch_vm_data(fs, bytes, v[j+1]);
+        assert(v[j+1].heaps.len() > 0 && v[j+1].active.vm.stack.len() > 0);
+        let h = entered.heaps.last();
+        let z = v[j+1].heaps.last();
+        let t = v[j+1].active.vm.stack.last().value;
+        let src = entered.active.slots[0].value;
+        let a = RowPoint { heaps: seq![z], ..v[j+3] };
+        RowTrace::parse_recover_line_local(fs, bytes, v, j+1, k-1);
+        RowTrace::parse_recover_line_control(fs, bytes, v, j+2, k-1);
+        assert(v[j+1].vm_step(fs, bytes, v[j+2]));
+        assert(v[j+2].vm_step(fs, bytes, v[j+3]));
+        assert(v[j+3].heaps == v[j+1].heaps && a.files == caller.files);
+        if p == lf {
+            let lead = self.ordinary_walk_field_limit(fs, bytes, path, line, fields, row, k, s, p);
+            assert(token_bytes(&z, src, s));
+            // The lead exposes the local heap. Recover the corresponding
+            // raw history from the guard's consecutive edges.
+            assert(v[k].heaps == v[j+1].heaps) by {
+                FieldGuard::recover_outer(fs, bytes, path, j+3, k-1, a);
+                RowTrace::launch_vm_step(fs, bytes, v, k-2);
+                assert(v[k-2].heaps == v[j+3].heaps);
+            }
+            lead
+        } else {
+            reveal(ParseLineCalls::at);
+            let back = RowTrace::ordinary_walk_call_return(fs, bytes, v, self.fields, k);
+            assert(back == k);
+            RowTrace::ordinary_walk_field_entry(fs, bytes, v, self, line, fields, row, k);
+            self.field_entry(v).replay(fs, fields, &h, &z, t);
+            assert(z.words()[src as int] == h.words()[src as int]);
+            assert(token_bytes(&z, src, s));
+            assert(a.active == (RowFrame { vm: self.field_entry(v).first, ..self.field_entry(v).head }));
+            assert(crate::control::values(a.active.slots) =~= entry_locals(src, p, lf, t));
+            let lead = FieldLead::recover_comment(fs, bytes, path, j+3, k-1, a, s, p);
+            let b = lead.heads.last();
+            assert(b == (RowPoint { heaps: seq![z], ..v[j+18] }));
+            RowTrace::parse_recover_line_local(fs, bytes, v, j+18, k-1);
+            assert(v[j+19].active.vm.frame.pc == 84 && v[j+19].active.kind(fs) == Kind::Finish);
+            assert(v[j+19].callers.len() == caller.callers.len()+1);
+            assert(j+19 == k-1);
+            RowTrace::launch_vm_step(fs, bytes, v, k-2);
+            RowTrace::launch_vm_step(fs, bytes, v, k-1);
+            assert(v[k].heaps == v[j+1].heaps.push(z) && v[k].files == caller.files);
+            assert(v[k-1].active.vm.stack == b.active.vm.stack.push(b.active.slots[4]));
+            assert(v[k].active.vm.stack == v[k-1].active.vm.stack);
+            lead
+        }
+    }
+
     // The empty line reaches the load of the table without reading a byte.
     // Bind the lead to the allocation and to the first return of this call.
     #[verifier::spinoff_prover]
