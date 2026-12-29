@@ -45188,6 +45188,13 @@ impl RenderParse {
         ensures scan.ordinary_parse_at(v), scan.render_input(fs,render,parse,source),
             RenderParse::ordinary_parse_result(v,parse),
             v[119].heaps.last().added(&v[120].heaps.last(),seq![]),
+            ({
+                let n = v[0].heaps.last().words().len() as int;
+                &&& v[115].active.id == main && v[115].active.vm.frame.pc == 22
+                &&& v[115].active.kind(fs) == Kind::Call(render)
+                &&& v[115].active.vm.stack == seq![arg(1),arg(n as u64),arg((n+1) as u64),arg((n+35) as u64)]
+                &&& v[115].call(fs,v[116])
+            }),
             scan.line == line && scan.fields == fields && scan.visits.len() == 0,
     {
         let scan = ParseLines { request: v[115], render: v[116], caller: v[118],

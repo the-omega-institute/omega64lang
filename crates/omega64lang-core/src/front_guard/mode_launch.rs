@@ -6,6 +6,7 @@ use super::*;
 use alloc::boxed::Box;
 use super::plain::*;
 use super::replay_link::*;
+use crate::control::values;
 use crate::mode_heap::ModeHeap;
 use crate::mode_transfer::{quota, rebase, rebased};
 use crate::procedure::{Operation, ReplayStart, REPLAY_MODE};
@@ -816,9 +817,11 @@ proof fn launch_project_prefix(fs: Seq<Function>, bytes: Seq<u8>, source: Seq<u8
 pub(super) proof fn mode_zero_parse_entry(fs: Seq<Function>, bytes: Seq<u8>, source: Seq<u8>, table: Seq<u8>,
     root: ReplayStart, h: ModeHeap, r: ReplayHeap, w: Seq<ModeMachine>, o: Seq<ModeAnswer>,
     main: usize, names: usize, render: usize, parse: usize, parent: usize, pc: int,
-    line: usize, fields: usize, row: usize) -> (out: (Seq<RowPoint>, RowTrace, ParseLines))
+    line: usize, fields: usize, row: usize, files: crate::procedure_render::Output)
+    -> (out: (Seq<RowPoint>, RowTrace, ParseLines))
     requires 120 < w.len(), 120 <= o.len(),
         root.initial(fs, source, 500_000_000), loaded(0, source, table, &r, &h),
+        crate::procedure_render::indexed(fs, bytes, files),
         source.len() <= 524288, table.len() <= 524288,
         main_render_code(fs, bytes, main, names, render), render_rows(fs, parse, render, parent, pc),
         field_sites(fs, parse, line, fields, row),
@@ -838,6 +841,13 @@ pub(super) proof fn mode_zero_parse_entry(fs: Seq<Function>, bytes: Seq<u8>, sou
         &&& v[120].heaps.last().used() <= r.used() + 9*120
         &&& v[8].active.id == main && v[8].active.vm.frame.pc == 18
         &&& scan.ordinary_parse_at(v) && scan.render_input(fs, render, parse, source)
+        &&& v[0] == (RowPoint { heaps: seq![rebased(&h)], ..root.first_point(fs) })
+        &&& v[115].active.id == main && v[115].active.vm.frame.pc == 22
+        &&& v[115].active.kind(fs) == Kind::Call(render)
+        &&& v[115].active.vm.stack == seq![arg(1), arg(6), arg(7), arg(41)]
+        &&& v[115].call(fs, v[116])
+        &&& crate::procedure_render::entry_done(fs, bytes, files, v[115], v[116])
+        &&& values(v[116].active.slots).take(4) == seq![1u64, 6u64, 7u64, 41u64]
         &&& RenderParse::ordinary_parse_result(v, parse)
         &&& v[119].active.vm.fuel + 200 == 500_000_000
         &&& v[120].active.vm.fuel + 202 == 500_000_000
@@ -850,6 +860,7 @@ pub(super) proof fn mode_zero_parse_entry(fs: Seq<Function>, bytes: Seq<u8>, sou
     reveal(RowTrace::ordinary_operations);
     assert(RowTrace::ordinary_prefix(fs, bytes, v));
     assert(v[0] == w[0].launch_point(v[0].heaps));
+    assert(v[0] == (RowPoint { heaps: seq![rebased(&h)], ..root.first_point(fs) }));
     assert(v[0].active.vm.fuel + 3 == 500_000_000);
     let a = v[0].heaps.last();
     assert(projected_launch(w, v, seg));
@@ -868,6 +879,9 @@ pub(super) proof fn mode_zero_parse_entry(fs: Seq<Function>, bytes: Seq<u8>, sou
     }
     let scan = RenderParse::ordinary_parse_entry(fs, bytes, v, main, names, render, parse, parent,
         pc, line, fields, row, source);
+    reveal(main_render_code);
+    assert(values(v[115].active.vm.stack) =~= seq![1u64, 6u64, 7u64, 41u64]);
+    crate::procedure_render::indexed_ordinary_main_call(fs, bytes, files, v, main, render);
     assert(v[120].active.vm.stack == seq![arg(42)]);
     vm_project(fs, bytes, v, 120);
     (v, vm_trace(fs, v, 120), scan)
