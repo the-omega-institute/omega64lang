@@ -2316,7 +2316,7 @@ proof fn trial_slots_loop_returns(fs: Seq<Function>, bytes: Seq<u8>, neg: usize,
 
 /// Run the remainder phase using the call targets selected by the audited source.
 #[verifier::spinoff_prover]
-pub(super) proof fn trial_slots_graph_returns(fs: Seq<Function>, bytes: Seq<u8>,
+proof fn trial_slots_graph_returns(fs: Seq<Function>, bytes: Seq<u8>,
     ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
     guard: usize, inc: usize, reader: usize, board: usize, p: Plain) -> (out: (Plain, Plain, nat))
     requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
@@ -2869,6 +2869,35 @@ pub(super) closed spec fn short_trial_budget(a: u64, b: u64, count: u64) -> int 
     trial_start_cost(a, b, count) + first.ticks + short_round_budget(0, count as nat)
 }
 
+/// Each short restoring visit pays for one div_used call and its caller edges.
+proof fn short_trial_sweep_bound(sel: u64, a: u64, b: u64)
+    ensures trial_sweep(sel, a, b, true).0.ticks <= 10 + 260 * crate::native_k5::divisions(a, b),
+    decreases b,
+{
+    if b != 0 {
+        let n = crate::division_proof::trial_word(a, b, 0);
+        let d = n.wrapping_sub(b);
+        assert(proof_used_ticks(n, b, d) <= 190);
+        let r = trial_first_receipt(sel, a, b, true);
+        let rem = (a % b) as u64;
+        if r.value != 65280 {
+            short_trial_sweep_bound(r.value, b, rem);
+        } else {
+            remainder_length(b, rem);
+        }
+    }
+}
+
+proof fn short_trial_budget_bound(a: u64, b: u64, count: u64)
+    requires count < 4, crate::native_k5::divisions(a, b) == count,
+    ensures short_trial_budget(a, b, count) <= 16644,
+{
+    short_trial_sweep_bound(trial_start_mask(a, b, count), a, b);
+    assert(short_round_budget(0, count as nat) <= 15834) by {
+        reveal_with_fuel(short_round_budget, 5);
+    }
+}
+
 /// Follow the actual count dispatch from the initialized trial frame.
 #[verifier::spinoff_prover]
 proof fn trial_body_returns(fs: Seq<Function>, bytes: Seq<u8>,
@@ -2926,6 +2955,43 @@ proof fn trial_body_returns(fs: Seq<Function>, bytes: Seq<u8>,
     (cut, q, before + remaining)
 }
 
+/// Set up the paid child frame and identify the exact first instruction.
+#[verifier::spinoff_prover]
+proof fn trial_real_entry(fs: Seq<Function>, bytes: Seq<u8>, clock: usize, neg: usize,
+    word: usize, trial: usize, guard: usize, inc: usize, reader: usize, board: usize,
+    p: Plain, x: Words, a: u64, b: u64, count: u64) -> (entry: Plain)
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        calls(fs, p, trial),
+        p.x == Words::Put(count, Box::new(Words::Put(b, Box::new(Words::Put(a, Box::new(x)))))),
+    ensures ({
+        let l = seq![a, b, count, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        &&& entry == inner(p, trial, x, 0, Words::Empty, l, 3)
+        &&& entry.l.len() == 14
+        &&& forall |i: int| 3 <= i < 14 ==> #[trigger] entry.l[i] == 0
+        &&& 0 <= entry.depth && entry.depth + trial < 128
+        &&& p.turn(fs, bytes) == Turn::Go(entry)
+        &&& p.run(fs, bytes, 1) == Turn::Go(entry)
+        &&& fs[trial as int].code@[177].kind == Finish
+    }),
+{
+    reveal(clock_graph);
+    reveal(trial_graph);
+    reveal(trial_start_code);
+    reveal(proper_scan_code);
+    let args = seq![a, b, count];
+    let l = seq![a, b, count, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert(top(p.x, 3) == Some((args, x))) by {
+        reveal_with_fuel(top, 4);
+        assert(top(p.x, 3)->Some_0.0 =~= args);
+    }
+    let entry = enter(fs, bytes, p, x, trial, args, l);
+    assert(entry.depth + trial <= p.depth + p.id);
+    goes_walks(fs, bytes, p, 1, entry);
+    walks_run(fs, bytes, p, 1, entry);
+    assert(p.turn(fs, bytes) == Turn::Go(entry)) by { reveal_with_fuel(goes, 2); }
+    entry
+}
+
 /// The original clock_trials frame reaches its first return with its caller saved.
 #[verifier::spinoff_prover]
 pub(super) proof fn trial_call_returns(fs: Seq<Function>, bytes: Seq<u8>,
@@ -2948,30 +3014,21 @@ pub(super) proof fn trial_call_returns(fs: Seq<Function>, bytes: Seq<u8>,
         &&& q.x is Put && q == gave(p, q.x->Put_0, x, q.paid)
         &&& count < 4 && crate::native_k5::divisions(a, b) == count
             ==> q.paid - p.paid <= 3 + short_trial_budget(a, b, count)
+                && q.paid - p.paid <= 16647
     }),
 {
-    reveal(clock_graph);
-    reveal(trial_graph);
-    reveal(trial_start_code);
-    reveal(proper_scan_code);
-    let args = seq![a, b, count];
-    let l = seq![a, b, count, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    assert(top(p.x, 3) == Some((args, x))) by {
-        reveal_with_fuel(top, 4);
-        assert(top(p.x, 3)->Some_0.0 =~= args);
-    }
-    let entry = enter(fs, bytes, p, x, trial, args, l);
-    assert(entry.depth + trial <= p.depth + p.id);
+    let entry = trial_real_entry(fs, bytes, clock, neg, word, trial, guard, inc, reader, board,
+        p, x, a, b, count);
     let shadow = Plain { rest: super::fence::stopping_parent(entry.rest, 0, trial, 177), ..entry };
     let (shadow_cut, end, steps) =
         trial_body_returns(fs, bytes, ops, clock, neg, word, trial, guard, inc, reader, board, shadow);
     let (cut, q) = super::fence::first_return_from_shadow(fs, bytes, entry, 177, steps, end);
     assert(shadow_cut == (Plain { rest: super::fence::stopping_parent(cut.rest, 0, trial, 177), ..cut }));
-    goes_walks(fs, bytes, p, 1, entry);
-    walks_run(fs, bytes, p, 1, entry);
-    assert(p.turn(fs, bytes) == Turn::Go(entry)) by { reveal_with_fuel(goes, 2); }
     p.chain(fs, bytes, 1, entry, (steps - 1) as nat);
     p.chain(fs, bytes, 1, entry, steps);
+    if count < 4 && crate::native_k5::divisions(a, b) == count {
+        short_trial_budget_bound(a, b, count);
+    }
     (cut, q, 1 + steps)
 }
 
@@ -2997,6 +3054,7 @@ pub(super) proof fn trial_call_fuel(fs: Seq<Function>, bytes: Seq<u8>,
         &&& q.x is Put && q == gave(p, q.x->Put_0, x, q.paid)
         &&& count < 4 && crate::native_k5::divisions(a, b) == count
             ==> q.paid - p.paid <= 3 + short_trial_budget(a, b, count)
+                && q.paid - p.paid <= 16647
         &&& match unpaid {
             None => q.paid <= total && super::replay_link::mode_surely(fs, bytes, total, m, p, n),
             Some((k, before, after)) => {
