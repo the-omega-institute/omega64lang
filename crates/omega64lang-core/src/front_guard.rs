@@ -44504,6 +44504,69 @@ impl RenderLoop {
         ensures Self::ordinary_save_debits(run,init,fs,v,source,count),
     {}
 
+    // The writer entry has already been located. Keep the publish and
+    // receiver facts in a separate context from the parser and render walk.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_save_writer_result(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,i:int,
+        source:Seq<u8>,cells:Seq<u64>,runtime:Seq<u8>,
+        nodes:Seq<crate::business_graph::RawNode>,obs:Seq<crate::business_graph::Observation>,
+        views:Seq<Layout>,paid:int)
+        requires vm_prefix(fs,bytes,v), v[0].files.rust.is_none(),
+            crate::business_input::bound_rows(source,cells,nodes,obs,views), ({
+                let w = v[i];
+                let z = w.heaps.last();
+                let l = w.active.slots;
+                let rust = runtime + crate::business_render::statement_body(
+                    crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
+                &&& 0 <= i && i+10 < v.len()
+                &&& w.active.vm.fuel+paid == v[0].active.vm.fuel
+                &&& publish_code(fs,w.active.id) && w.active.vm.frame.pc == 0
+                &&& w.active.vm.frame.base == 0 && w.active.vm.stack.len() == 0
+                &&& w.heaps.len() > 0 && z.valid() && l.len() == 4
+                &&& 0 < l[0].value < l[2].value < l[1].value < z.words().len()
+                &&& z.words()[l[0].value as int]@ == ascii_column(main_prefix())
+                &&& z.words()[l[1].value as int]@ == ascii_column(RUST_EXTENSION@)
+                &&& z.words()[l[2].value as int]@ == ascii_column(rust)
+            }),
+        ensures ({
+            let rust = runtime + crate::business_render::statement_body(
+                crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
+            let j = i+10;
+            let a = v[j];
+            let s = a.active.vm.stack;
+            let h = a.heaps.last();
+            &&& 0 <= j < v.len()
+            &&& a.active.kind(fs) == Kind::Op(24) && a.active.vm.frame.pc == 10 && s.len() == 2
+            &&& h.words()[s[0].value as int]@ == ascii_column(crate::procedure::RUST_NAME@)
+            &&& h.words()[s[1].value as int]@ == ascii_column(rust)
+            &&& a.active.vm.fuel+paid+15 == v[0].active.vm.fuel
+            &&& Self::ordinary_program(source,rust,runtime,nodes,obs)
+            &&& matches!(v.last().active.kind(fs), Kind::Finish | Kind::Return) ==> {
+                let file = v.last().files.rust;
+                &&& file == Some(rust) && file_source(fs,v,j,false,file.unwrap())
+                &&& forall |k:int| 0 <= k <= j ==> (#[trigger] v[k].files.rust).is_none()
+                &&& forall |k:int,b:Seq<u8>| #[trigger] file_source(fs,v,k,false,b) ==> k == j && b == rust
+                &&& Self::ordinary_agreement(source,file.unwrap(),runtime,nodes,obs)
+            }
+            &&& j+1 < v.len() ==> {
+                &&& file_source(fs,v,j,false,rust)
+                &&& v[j+1].active.vm.frame.pc == 11 && v[j+1].active.vm.stack.len() == 0
+                &&& v[j+1].active.vm.fuel+paid+18 == v[0].active.vm.fuel
+                &&& v[j+1].files.nodes == a.files.nodes
+                &&& forall |k:int| j < k < v.len() ==> (#[trigger] v[k].files.rust) == Some(rust)
+            }
+        }),
+    {
+        let rust = runtime + crate::business_render::statement_body(
+            crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
+        RowTrace::ordinary_save_from_writer(fs,bytes,v,i,rust);
+        Self::ordinary_saved_program(source,cells,nodes,obs,views,runtime,rust);
+        if matches!(v.last().active.kind(fs), Kind::Finish | Kind::Return) {
+            Self::ordinary_returned_file(fs,bytes,v,i+10,rust);
+            Self::ordinary_agree(source,rust,runtime,nodes,obs);
+        }
+    }
+
     /// Follow the preloaded ordinary path to the save instruction. The
     /// VM prefix supplies both calls and the first rows allocation.
     /// The row proof uses the observed mode-zero operations on this VM prefix.
@@ -44613,15 +44676,9 @@ impl RenderLoop {
         assert(Self::ordinary_table(v) == cells) by { reveal(RenderLoop::ordinary_table); }
         crate::business_input::project_unique(source,cells,nodes,obs,views);
         let i = Self::ordinary_start(run,init)+207*nodes.len()+28;
-        let rust = runtime + crate::business_render::statement_body(
-            crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
-        RowTrace::ordinary_save_from_writer(fs,bytes,v,i,rust);
+        let paid = run.parse_cost()+346int*nodes.len()+init.machine_cost()+301;
+        Self::ordinary_save_writer_result(fs,bytes,v,i,source,cells,runtime,nodes,obs,views,paid);
         Self::ordinary_save_charge(run,init,fs,v,source,nodes.len());
-        Self::ordinary_saved_program(source,cells,nodes,obs,views,runtime,rust);
-        if matches!(v.last().active.kind(fs), Kind::Finish | Kind::Return) {
-            Self::ordinary_returned_file(fs,bytes,v,i+10,rust);
-            Self::ordinary_agree(source,rust,runtime,nodes,obs);
-        }
     }
 }
 
