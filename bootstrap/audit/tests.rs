@@ -2889,3 +2889,32 @@ fn runtime_method_requires_order_and_immediate_stops_in_the_model() {
         assert_eq!(check(&moved).unwrap_err(), "misplaced runtime stop");
     }
 }
+
+#[test]
+fn source_binding_checks_run_against_canonical_constructor() {
+    let binary = include_str!("../../crates/omega64lang-core/src/procedure_render/binary.rs");
+    let canonical_run = super::project_run(binary).unwrap();
+    let edited = binary.replacen("\nmode: 0,\n", "\nmode: 1,\n", 1);
+    assert_ne!(edited, binary);
+    let alternate_run = super::project_run(&edited).unwrap();
+    assert_eq!(alternate_run, canonical_run.replacen("\nmode: 0,\n", "\nmode: 1,\n", 1));
+    assert_ne!(alternate_run, canonical_run);
+
+    let numbers = bootstrap_numbers();
+    let state = super::STATE;
+    let [stack, charge, fresh, text, io, read, handle, cells, append, formatting, packing, saving, method, arm] =
+        super::runtime_methods().unwrap();
+    let tail = runtime_tail();
+    let accepted = format!("{numbers}{state}impl H{{\n{stack}{charge}{fresh}{text}{io}{read}{handle}{cells}{append}{formatting}{packing}{saving}{method}{arm}{tail}");
+    super::check_runtime(accepted.as_bytes()).unwrap();
+    let start = accepted.len() - canonical_run.len();
+    assert_eq!(&accepted[start..], canonical_run);
+
+    let mut substituted = accepted[..start].to_owned();
+    substituted.push_str(&alternate_run);
+    let first = super::first_difference(accepted.as_bytes(), substituted.as_bytes()).unwrap();
+    let line = 1 + accepted.as_bytes()[..first].iter().filter(|&&byte| byte == b'\n').count();
+    let error = super::check_runtime(substituted.as_bytes()).unwrap_err();
+    assert_eq!(error, format!("program.rs H::run: line {line}, byte {first}: expected 0x30, got 0x31"));
+    println!("{error}");
+}
