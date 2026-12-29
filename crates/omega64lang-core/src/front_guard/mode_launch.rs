@@ -997,6 +997,7 @@ pub(super) proof fn mode_zero_parse_project_edge(fs: Seq<Function>, bytes: Seq<u
         let z = y.last().heaps.last();
         &&& y == v.push(y.last()) && ys == seg.push(b.segment)
         &&& y.len() == v.len()+1 && y.take(v.len() as int) == v
+        &&& ys.take(seg.len() as int) == seg
         &&& projected_launch(w, y, ys)
         &&& RowTrace::ordinary_prefix(fs, bytes, y) && RowTrace::ordinary_edges(fs, bytes, y, ys)
         &&& z.valid() && b.heap.valid() && b.heap.kind() == 0 && b.segment.shaped()
@@ -1048,6 +1049,7 @@ pub(super) proof fn mode_zero_parse_project_edge(fs: Seq<Function>, bytes: Seq<u
         &&& z.heaps.len() > 0 && crate::mode_heap::same_contents(&z.heaps.last(), &w[j].heap)
     }) by { if j <= i { assert(y[j] == v[j]); } }
     assert(y.take(v.len() as int) =~= v);
+    assert(ys.take(seg.len() as int) =~= seg);
     assert(vm_entry(fs, y));
     assert(projected_launch(w, y, ys));
     assert(RowTrace::ordinary_edges(fs, bytes, y, ys));
@@ -1076,8 +1078,8 @@ pub(super) open spec fn mode_zero_parse_prefix(fs: Seq<Function>, bytes: Seq<u8>
 pub(super) open spec fn guard_turns(fs: Seq<Function>, bytes: Seq<u8>,
     w: Seq<ModeMachine>, o: Seq<ModeAnswer>, first: int, n: nat) -> bool {
     forall |i: int| first <= i < first+n ==> {
-        let a = w[i];
-        &&& #[trigger] turned(fs, bytes, w, o, i) && o[i] == moved()
+        let a = #[trigger] w[i];
+        &&& turned(fs, bytes, w, o, i) && o[i] == moved()
         &&& a.id < fs.len() && a.vm.frame.pc < fs[a.id as int].code@.len()
         &&& projected_parse_kind(fs, bytes, a)
         &&& projected_buffer_growth(fs[a.id as int].code@[a.vm.frame.pc as int].kind) == 0
@@ -1104,8 +1106,14 @@ proof fn mode_zero_parse_project_guard(fs: Seq<Function>, bytes: Seq<u8>,
         }),
     decreases n,
 {
-    if n == 0 { return path; }
+    if n == 0 {
+        assert(path.v.take(path.v.len() as int) =~= path.v);
+        assert(path.seg.take(path.seg.len() as int) =~= path.seg);
+        return path;
+    }
     let i = path.v.len()-1;
+    let a = w[i];
+    assert(a.id < fs.len() && a.vm.frame.pc < fs[a.id as int].code@.len());
     assert(turned(fs, bytes, w, o, i) && o[i] == moved());
     let (v, seg) = mode_zero_parse_project_edge(fs, bytes, w, o, path.v, path.seg);
     let next = DrivePath { v, seg, ..path };
@@ -1116,6 +1124,21 @@ proof fn mode_zero_parse_project_guard(fs: Seq<Function>, bytes: Seq<u8>,
     assert(out.seg.take(path.seg.len() as int) =~= path.seg);
     assert(out.v[i+1] == v.last() && out.seg[i+1] == seg.last());
     out
+}
+
+// A witnessed shallower point makes the index used by ParseLineCalls::at
+// defined. The recorded index then identifies the first such point.
+proof fn observed_first_return(v: Seq<RowPoint>, entry: int, back: int)
+    requires 0 <= entry < back < v.len(),
+        v[back].callers.len() < v[entry].callers.len(),
+        entry + RowTrace::ordinary_shallower(v, entry).index_of_first(true).unwrap() == back,
+    ensures RowTrace::ordinary_shallower(v, entry).index_of_first(true) == Some(back-entry),
+{
+    reveal(RowTrace::ordinary_shallower);
+    let depths = RowTrace::ordinary_shallower(v, entry);
+    assert(depths[back-entry]);
+    depths.index_of_first_ensures(true);
+    assert(depths.index_of_first(true) is Some);
 }
 
 // Appending turns cannot change an earlier child's first return.
@@ -1204,14 +1227,21 @@ pub(super) proof fn mode_zero_parse_zero_skip(fs: Seq<Function>, bytes: Seq<u8>,
     reveal(RowTrace::ordinary_operations);
     reveal(ParseLineCalls::at);
     let old = path.v;
+    let line_entry = cut.line+1;
+    let fields_entry = cut.fields+1;
+    let k = cut.fields_back;
+    assert(old[line_entry].callers == old[cut.line].callers.push(old[cut.line].active));
+    assert(old[fields_entry].callers == old[cut.fields].callers.push(old[cut.fields].active));
+    observed_first_return(old, line_entry, cut.line_back);
+    observed_first_return(old, fields_entry, k);
+
     let n = if line_limit(source, p)+1 < source.len() { 12nat } else { 13nat };
     let extended = mode_zero_parse_project_guard(fs, bytes, w, o, path, n);
     let v = extended.v;
-    let k = cut.fields_back;
     assert(old.last() == old[k+8] && old.last().active.kind(fs) == Kind::End(Some(4)));
     assert(v.take(121) =~= old.take(121));
-    keep_first_return(old, v, cut.line+1, cut.line_back);
-    keep_first_return(old, v, cut.fields+1, k);
+    keep_first_return(old, v, line_entry, cut.line_back);
+    keep_first_return(old, v, fields_entry, k);
     assert(cut == ParseLineCalls::at(v, cut.line));
     assert(cut.field_setup(v).states =~= cut.field_setup(old).states);
     assert(cut.actual(fs, v, scan.line, scan.fields, k));
@@ -1335,15 +1365,20 @@ pub(super) proof fn mode_zero_parse_empty(fs: Seq<Function>, bytes: Seq<u8>,
     let id = a.active.id;
     let code = fs[id as int].code@;
     let text = row_code::NO_ROWS@;
+    let kind = code[47].kind;
     assert(a == w[i].launch_point(a.heaps));
-    if let Kind::Text { start, end } = code[47].kind {
+    if let Kind::Text { start, end } = kind {
         assert(end-start == text.len() && bytes.subrange(start as int, end as int) == text);
     }
+    assert(projected_parse_kind(fs, bytes, w[i]));
+    assert(projected_buffer_growth(kind) == text.len());
     let (v, seg) = mode_zero_parse_project_edge(fs, bytes, w, o, path.v, path.seg);
     let out = DrivePath { v, seg, ..path };
     let q = v.last();
     let j = i+1;
-    assert(out.follows(path) && mode_zero_parse_prefix(fs, bytes, w, out));
+    assert(out.follows(path));
+    assert(q.heaps.last().used() <= a.heaps.last().used() + text.len() <= quota());
+    assert(mode_zero_parse_prefix(fs, bytes, w, out));
     assert(v[i] == a && v[j] == q);
     assert(v[0] == path.v[0]);
     RowTrace::launch_vm_step(fs, bytes, v, i);
