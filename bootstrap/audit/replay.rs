@@ -9542,6 +9542,7 @@ mod call_regressions {
     fn parse_cost_partitions_the_recorded_child_calls() {
         let fs = source::parse(COMPILER.as_bytes()).unwrap();
         let parse = front_id(&fs, "fn parse ");
+        let render = front_id(&fs, "fn render ");
         let line_end = front_id(&fs, "fn line_end ");
         let fields = front_id(&fs, "fn fields_of ");
         assert_eq!(fs[parse].code[19].kind, Kind::Call(line_end));
@@ -9555,7 +9556,15 @@ mod call_regressions {
             (b"#\nplus 0 0 0", &[56, 314][..], &[26, 1523][..]),
             (b"plus 0 0 0\n#", &[326, 44][..], &[1523, 26][..]),
         ] {
-            let (vm, _, error) = ordinary_render(traced_interpreter(&fs, TICK_LIMIT), COMPILER, src);
+            let tail_comment = src == b"plus 0 0 0\n#";
+            let mut input = traced_interpreter(&fs, TICK_LIMIT);
+            if tail_comment {
+                let trace = input.stats.selector.as_mut().unwrap();
+                trace.parent = render;
+                trace.parent_frame_start = 116;
+                trace.cuts = vec![3, 4, 31, 32, 33, 34, 35];
+            }
+            let (vm, _, error) = ordinary_render(input, COMPILER, src);
             assert!(error.ends_with("unexpected self output name"), "{error}");
             let steps = &vm.stats.selector.as_ref().unwrap().steps;
             let entry = steps.iter().position(|s| s.id == parse && s.frame.pc == 0).unwrap();
@@ -9593,7 +9602,97 @@ mod call_regressions {
             assert_eq!(n, expected_line.len(), "{src:?}");
             other_ticks += steps[exit].ticks - gap_start;
             assert_eq!(steps[exit].ticks - steps[entry].ticks, line_ticks + field_ticks + other_ticks);
+            if tail_comment {
+                check_tail_comment_render(&vm, src, entry, exit, &error);
+            }
         }
+    }
+
+    // Use the same run as the child-cost checks, including the failing save.
+    fn check_tail_comment_render(
+        vm: &Interpreter<'_>, src: &[u8], entry: usize, exit: usize, error: &str,
+    ) {
+        use omega64lang_core::control::Local;
+
+        let fs = vm.functions;
+        let render = front_id(fs, "fn render ");
+        let parse = front_id(fs, "fn parse ");
+        let publish = front_id(fs, "fn publish ");
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        assert_eq!(vm.stats.physical, [
+            (4, 0, 0, None), (13, 0, 0, None), (26, 1, 0, Some(4)),
+            (30, 1, 0, None), (38, 1, 0, None), (4, 1, 11, None),
+            (13, 1, 11, None), (26, 2, 11, Some(0)), (38, 2, 11, None),
+            (4, 2, 13, None), (43, 2, 13, None),
+        ]);
+        assert_eq!(vm.stats.parse_args.len(), 1);
+        let table = literal(vm.stats.parse_args[0].table);
+        assert_eq!(table, literal(42));
+        let rows = &vm.heap.buffers()[table.value as usize];
+        assert_eq!(rows.len(), 11);
+        assert_eq!(rows[10], 1);
+        assert!(bound_parse(src, rows));
+
+        let call = &steps[entry - 1];
+        let parent = call.frame_start;
+        assert_eq!((parent, entry, call.id, call.frame.pc), (116, 119, render, 2));
+        assert_eq!(fs[steps[parent - 1].id].code[steps[parent - 1].frame.pc].kind, Kind::Call(render));
+        assert_eq!(fs[render].code[2].kind, Kind::Call(parse));
+        let child = ReplayFrame { pc: 0, depth: 3, base: 0 };
+        let (resume, returned) = checked_selector_frame(fs, steps, entry, parse, child, 197).unwrap();
+        assert_eq!(first_shallower(steps, entry + 1), Some(resume));
+        assert_eq!(resume, exit + 2);
+        assert_eq!(steps[exit].frame_start, entry);
+        assert_eq!(fs[parse].code[50].kind, Kind::Local(Local::Get(2)));
+        assert_eq!(steps[exit + 1].frame.pc, 51);
+        assert_eq!(fs[parse].code[51].kind, Kind::Finish);
+        let done = call.after.unwrap();
+        assert_eq!((done.end, done.next, done.ticks), (resume, Some(3), returned));
+
+        let cut = |i: usize| steps[i].cut.as_ref().unwrap().stack.as_slice();
+        let store = &steps[resume];
+        assert_eq!((store.id, store.frame_start, store.frame, store.ticks),
+            (render, parent, ReplayFrame { pc: 3, ..call.frame }, returned));
+        assert_eq!(fs[render].code[3].kind, Kind::Local(Local::Set(4)));
+        assert_eq!(cut(resume), [table]);
+        let stored = store.after.unwrap();
+        assert_eq!((stored.end, stored.next, stored.ticks), (resume + 1, Some(4), returned + 1));
+        assert!(cut(resume + 1).is_empty());
+
+        let head = steps.iter().position(|s| {
+            s.id == render && s.frame_start == parent && s.frame.pc == 31
+        }).unwrap();
+        assert!(head > resume + 1);
+        assert_eq!(fs[render].code[31].kind, Kind::Loop);
+        assert_eq!(fs[render].code[32].kind, Kind::Local(Local::Get(9)));
+        assert_eq!(fs[render].code[33].kind, Kind::Local(Local::Get(4)));
+        assert_eq!(fs[render].code[34].kind, Kind::Op(13));
+        for (offset, ticks) in [0, 1, 2, 3, 6].into_iter().enumerate() {
+            let s = &steps[head + offset];
+            assert_eq!((s.id, s.frame_start, s.frame, s.ticks),
+                (render, parent, ReplayFrame { pc: 31 + offset, ..call.frame }, steps[head].ticks + ticks));
+            if offset != 0 {
+                let after = steps[head + offset - 1].after.unwrap();
+                assert_eq!((after.end, after.next, after.ticks), (head + offset, Some(s.frame.pc), s.ticks));
+            }
+        }
+        assert!(cut(head).is_empty() && cut(head + 1).is_empty());
+        assert_eq!(cut(head + 2), [literal(0)]);
+        assert_eq!(cut(head + 3), [literal(0), table]);
+        assert_eq!(cut(head + 4), [literal(0), literal(rows.len() as u64)]);
+
+        let failed = steps.last().unwrap();
+        let writer = &steps[failed.frame_start - 1];
+        assert_eq!((writer.id, writer.frame_start), (render, parent));
+        assert_eq!(fs[render].code[writer.frame.pc].kind, Kind::Call(publish));
+        assert_eq!((failed.id, failed.frame.pc), (publish, 10));
+        assert_eq!(fs[publish].code[10].kind, Kind::Op(24));
+        assert!(writer.after.is_none() && failed.after.is_none());
+        let name = (vm.heap.buffers().len() - 1) as u64;
+        assert_eq!(vm.bytes(name).unwrap(), b"program.mm0");
+        assert_eq!(error, format!("fn {publish}, source byte {}: unexpected self output name",
+            fs[publish].code[10].pos));
+        assert!(vm.files.rust.is_some() && vm.files.nodes.is_some());
     }
 
     fn saved_render(code: &str, src: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u64>) {

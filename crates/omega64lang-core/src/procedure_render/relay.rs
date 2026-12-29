@@ -535,7 +535,7 @@ pub closed spec fn root_projection(root: &ReplayStart, source: Seq<u8>) -> HStat
     }
 }
 
-spec fn h_projection(h: &H) -> HStateProjection {
+pub(in super::super) closed spec fn h_projection(h: &H) -> HStateProjection {
     HStateProjection {
         mode: h.mode, table: h.table, fault: h.fault,
         heap: Seq::new(h.heap@.len(), |i: int| h.heap@[i]@),
@@ -543,6 +543,105 @@ spec fn h_projection(h: &H) -> HStateProjection {
         files: h.files.view(), budget: h.budget,
         bytes: (h.bytes@[0]@, h.bytes@[1]@), pending: h.pending@, name: h.name@,
     }
+}
+
+pub(in super::super) open spec fn ordinary_entry_projection(h: &H,
+    source: Seq<u8>, table: Seq<u8>, p: HStateProjection) -> bool {
+    &&& p == h_projection(h)
+    &&& p.mode == 0 && p.table == 0 && p.fault == 0
+    &&& p.stack.len() == 0 && p.files == (procedure::ReplayFiles { rust: None, nodes: None })
+    &&& p.bytes.0.len() == 0 && p.bytes.1.len() == 0 && p.pending.len() == 0 && p.name.len() == 0
+    &&& p.fuel == 499_999_997 && p.budget == 50_331_648
+    &&& source.len() <= 524288 && table.len() <= 524288
+    &&& p.memory as int + 8 * (source.len() + table.len()) == 256_000_000
+    &&& p.heap.len() == 6 && p.heap[0].len() == 0
+    &&& p.heap[1] == Seq::new(source.len(), |i: int| source[i] as u64)
+    &&& p.heap[2] == Seq::new(table.len(), |i: int| table[i] as u64)
+    &&& p.heap[3].len() == 0 && p.heap[4].len() == 0 && p.heap[5].len() == 0
+}
+
+pub(in super::super) proof fn project_ordinary_entry(h: &H,
+    source: Seq<u8>, table: Seq<u8>, p: HStateProjection)
+    requires h.ordinary_loaded(source, table), p == h_projection(h),
+    ensures ordinary_entry_projection(h, source, table, p),
+{
+    assert(p.heap[1] == h.heap@[1]@ && p.heap[2] == h.heap@[2]@);
+}
+
+// The successful branch of H::read_mode, expressed on erased state.
+pub(in super::super) open spec fn read_mode_projection(p: HStateProjection) -> HStateProjection {
+    HStateProjection { stack: p.stack.push(p.mode), fuel: (p.fuel - 2) as u64, ..p }
+}
+
+pub(super) proof fn read_mode_projection_agrees(before: &H, after: &H)
+    requires before.fault == 0, before.fuel >= 2, before.stack@.len() < 16384,
+        before.read_mode(after),
+    ensures h_projection(after) == read_mode_projection(h_projection(before)),
+{
+    let p = h_projection(before);
+    let q = h_projection(after);
+    assert(before.env(after) && before.heap@ == after.heap@);
+    vstd::assert_seqs_equal!(q.heap, p.heap, i => {
+        assert(after.heap@[i] == before.heap@[i]);
+    });
+}
+
+pub(super) proof fn read_mode_projection_result(before: &H) -> (out: (HStateProjection, HStateProjection))
+    requires before.fault == 0, before.fuel >= 2, before.stack@.len() < 16384,
+    ensures out.0 == h_projection(before),
+        out.0.stack == before.stack@ && out.0.mode == before.mode && out.0.fault == before.fault
+            && out.0.fuel == before.fuel,
+        out.1 == read_mode_projection(out.0),
+        forall |after: &H| #[trigger] before.read_mode(after) ==> h_projection(after) == out.1,
+{
+    let p = h_projection(before);
+    let next = read_mode_projection(p);
+    assert forall |after: &H| #[trigger] before.read_mode(after) implies h_projection(after) == next by {
+        read_mode_projection_agrees(before, after);
+    }
+    (p, next)
+}
+
+// Handle 1 is a word buffer in both ordinary launch and self replay.
+// Its successful Len determines the erased successor from the input alone.
+pub(super) open spec fn source_len_projection(p: HStateProjection) -> HStateProjection {
+    HStateProjection {
+        stack: p.stack.drop_last().push(p.heap[1].len() as u64),
+        fuel: (p.fuel - 3) as u64,
+        ..p
+    }
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn source_len_projection_matches(before: &H, after: &H)
+    requires before.fault == 0, 0 < before.stack@.len(),
+        before.stack@.last() == 1, 1 < before.heap@.len(),
+        before.ordinary_len_read(after)
+            || (before.ready() && before.ran(after, 13) && after.fault == 0),
+    ensures h_projection(after) == source_len_projection(h_projection(before)),
+        after.stack@ == before.stack@.drop_last().push(before.heap@[1]@.len() as u64),
+        after.fuel as int + 3 == before.fuel,
+{
+    let p = h_projection(before);
+    let q = h_projection(after);
+    if before.ordinary_len_read(after) {
+        assert(before.view_cells(1) == before.heap@[1]@);
+    } else {
+        let stack = before.stack@;
+        assert(arity(13u64) == 1);
+        assert(stack.take(stack.len() - 1) =~= stack.drop_last());
+    }
+    assert(before.env(after) && after.heap@ == before.heap@);
+    assert(q.heap =~= p.heap) by {
+        assert forall |i: int| 0 <= i < p.heap.len() implies
+            #[trigger] q.heap[i] == p.heap[i] by {
+            assert(after.heap@[i] == before.heap@[i]);
+        }
+    }
+    assert(p.heap[1] == before.heap@[1]@);
+    assert(after.fault == before.fault && after.fuel as int + 3 == before.fuel);
+    assert(after.stack@ == before.stack@.drop_last().push(before.heap@[1]@.len() as u64));
+    assert(q == source_len_projection(p));
 }
 
 pub closed spec fn boot_projection_loaded(p: &HStateProjection, source: Seq<u8>) -> bool {
@@ -581,7 +680,7 @@ proof fn h_projection_linked(h: &H, q: RowPoint)
 
 // Row points carry the new stack and fuel. The other H fields come from
 // the incoming projection, including the buffers the replay does not record.
-spec fn stack_fuel_projection(p: HStateProjection, next: RowPoint) -> HStateProjection {
+pub(super) open spec fn stack_fuel_projection(p: HStateProjection, next: RowPoint) -> HStateProjection {
     HStateProjection { stack: values(next.active.vm.stack), fuel: next.active.vm.fuel as u64, ..p }
 }
 
