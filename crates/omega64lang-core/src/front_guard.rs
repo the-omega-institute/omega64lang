@@ -44481,6 +44481,34 @@ impl RenderLoop {
         }
     }
 
+    proof fn ordinary_frame_visits(fs:Seq<Function>,v:Seq<RowPoint>,line:usize,fields:usize,
+        walk:Seq<ParseLine>,rows:Seq<ParseVisits>)
+        ensures Self::ordinary_frames(fs,v,line,fields,walk,rows).0.visits == rows,
+    {
+        reveal(RenderLoop::ordinary_frames);
+        reveal(RenderParse::ordinary_make_parse);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_save_table(source:Seq<u8>,cells:Seq<u64>,
+        nodes:Seq<crate::business_graph::RawNode>,obs:Seq<crate::business_graph::Observation>,
+        views:Seq<Layout>,v:Seq<RowPoint>,w:nat)
+        requires
+            120+w < v.len(),
+            w == RowTrace::ordinary_span(v,120,2),
+            v[120].active.vm.stack.len() > 0,
+            v[120+w as int].heaps.len() > 0,
+            0 < v[120].active.vm.stack.last().value < v[120+w as int].heaps.last().words().len(),
+            cells == v[120+w as int].heaps.last().words()[v[120].active.vm.stack.last().value as int]@,
+            crate::business_input::bound_rows(source,cells,nodes,obs,views),
+        ensures Self::ordinary_table(v) == cells,
+            crate::business_input::binding(source,cells),
+            crate::business_input::projection(source,cells) == (nodes,obs,views),
+    {
+        reveal(RenderLoop::ordinary_table);
+        crate::business_input::project_unique(source,cells,nodes,obs,views);
+    }
+
     /// The ordinary Rust writer pays the parse partition from its own
     /// trace, both before save and after its successful three-tick edge.
     pub open spec fn ordinary_save_debits(run:RenderParse,init:RenderRuntime,fs:Seq<Function>,
@@ -44669,12 +44697,11 @@ impl RenderLoop {
         crate::business_input::bound_lines(source,cells,nodes,obs,views);
         Self::ordinary_make_frames(fs,bytes,v,parse,render,row,source,cells,runtime,nodes.len(),line,fields,walk,rows);
         let (run,init) = Self::ordinary_frames(fs,v,line,fields,walk,rows);
-        assert(run.visits == rows) by { reveal(RenderLoop::ordinary_frames); reveal(RenderParse::ordinary_make_parse); }
+        Self::ordinary_frame_visits(fs,v,line,fields,walk,rows);
         Self::ordinary_save_to_writer(fs,bytes,main,names,ordered,render,machine,parse,parent,pc,row,
             source,cells,nodes,obs,views,runtime,run,init,v);
         run.bind_ordinary_parse_debits(fs,bytes,v,parse,row,render,source,cells,nodes,obs,views);
-        assert(Self::ordinary_table(v) == cells) by { reveal(RenderLoop::ordinary_table); }
-        crate::business_input::project_unique(source,cells,nodes,obs,views);
+        Self::ordinary_save_table(source,cells,nodes,obs,views,v,run.writes.ready.len());
         let i = Self::ordinary_start(run,init)+207*nodes.len()+28;
         let paid = run.parse_cost()+346int*nodes.len()+init.machine_cost()+301;
         Self::ordinary_save_writer_result(fs,bytes,v,i,source,cells,runtime,nodes,obs,views,paid);
