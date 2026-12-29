@@ -535,7 +535,7 @@ pub closed spec fn root_projection(root: &ReplayStart, source: Seq<u8>) -> HStat
     }
 }
 
-spec fn h_projection(h: &H) -> HStateProjection {
+pub(super) closed spec fn h_projection(h: &H) -> HStateProjection {
     HStateProjection {
         mode: h.mode, table: h.table, fault: h.fault,
         heap: Seq::new(h.heap@.len(), |i: int| h.heap@[i]@),
@@ -543,6 +543,48 @@ spec fn h_projection(h: &H) -> HStateProjection {
         files: h.files.view(), budget: h.budget,
         bytes: (h.bytes@[0]@, h.bytes@[1]@), pending: h.pending@, name: h.name@,
     }
+}
+
+// Handle 1 is a word buffer in both ordinary launch and self replay.
+// Its successful Len determines the erased successor from the input alone.
+pub(super) open spec fn source_len_projection(p: HStateProjection) -> HStateProjection {
+    HStateProjection {
+        stack: p.stack.drop_last().push(p.heap[1].len() as u64),
+        fuel: (p.fuel - 3) as u64,
+        ..p
+    }
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn source_len_projection_matches(before: &H, after: &H)
+    requires before.fault == 0, 0 < before.stack@.len(),
+        before.stack@.last() == 1, 1 < before.heap@.len(),
+        before.ordinary_len_read(after)
+            || (before.ready() && before.ran(after, 13) && after.fault == 0),
+    ensures h_projection(after) == source_len_projection(h_projection(before)),
+        after.stack@ == before.stack@.drop_last().push(before.heap@[1]@.len() as u64),
+        after.fuel as int + 3 == before.fuel,
+{
+    let p = h_projection(before);
+    let q = h_projection(after);
+    if before.ordinary_len_read(after) {
+        assert(before.view_cells(1) == before.heap@[1]@);
+    } else {
+        let stack = before.stack@;
+        assert(arity(13u64) == 1);
+        assert(stack.take(stack.len() - 1) =~= stack.drop_last());
+    }
+    assert(before.env(after) && after.heap@ == before.heap@);
+    assert(q.heap =~= p.heap) by {
+        assert forall |i: int| 0 <= i < p.heap.len() implies
+            #[trigger] q.heap[i] == p.heap[i] by {
+            assert(after.heap@[i] == before.heap@[i]);
+        }
+    }
+    assert(p.heap[1] == before.heap@[1]@);
+    assert(after.fault == before.fault && after.fuel as int + 3 == before.fuel);
+    assert(after.stack@ == before.stack@.drop_last().push(before.heap@[1]@.len() as u64));
+    assert(q == source_len_projection(p));
 }
 
 pub closed spec fn boot_projection_loaded(p: &HStateProjection, source: Seq<u8>) -> bool {

@@ -593,6 +593,7 @@ proof fn ordinary_parse_len_edge(fs: Seq<Function>, bytes: Seq<u8>, files: Outpu
         before.fuel == q.active.vm.fuel && before.files.view() == q.files,
     ensures q.vm_step(fs, bytes, next),
         site(fs, bytes, files, q, 13),
+        relay::h_projection(after) == relay::source_len_projection(relay::h_projection(before)),
         crate::front_guard::RowTrace::ordinary_operation(fs, bytes, q, next, seg, seg),
         next.active.id == q.active.id && next.active.slots == q.active.slots,
         next.active.vm.frame == (crate::control::ReplayFrame { pc: 8, ..q.active.vm.frame }),
@@ -615,7 +616,8 @@ proof fn ordinary_parse_len_edge(fs: Seq<Function>, bytes: Seq<u8>, files: Outpu
         heaps: q.heaps.push(m), ..q };
 
     assert(before.stack@.len() == a.vm.stack.len() && before.stack@.last() == 1);
-    assert(before.view_cells(1) == m.words()[1]@);
+    assert(1 < before.heap@.len());
+    relay::source_len_projection_matches(before, after);
     assert(after.stack@ == before.stack@.drop_last().push(word.value));
     assert(after.fuel <= a.vm.fuel <= usize::MAX);
     assert forall |i: int| 0 <= i < stack.len() implies
