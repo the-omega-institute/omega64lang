@@ -150,6 +150,22 @@ spec fn three_rounds(prefix: u64) -> nat
     if prefix == 0 { 0 } else { 1 + three_rounds(prefix / 2) }
 }
 
+/// The sparse scan pays for a final zero test and at most one round per prefix bit.
+proof fn three_scan_bound(sel: u64, prefix: u64, bits: u64)
+    requires bits <= 63, prefix >> bits == 0,
+    ensures 0 <= slots_three_scan(sel, prefix).1 <= 10 + 44 * (bits as int),
+    decreases bits,
+{
+    slots_three_step(sel, prefix);
+    if prefix != 0 {
+        assert(bits > 0) by { assert(prefix >> 0 == prefix) by (bit_vector); }
+        let remaining = (bits - 1) as u64;
+        assert((prefix >> 1) >> remaining == prefix >> bits) by (bit_vector)
+            requires bits == remaining + 1, bits <= 63;
+        three_scan_bound(sel | slots_three_mask(prefix), prefix >> 1, remaining);
+    }
+}
+
 #[verifier::spinoff_prover]
 proof fn three_sparse(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, p: Plain) -> (q: Plain)
     requires slots_three_code(fs, p.id, neg), p.pc == 20, p.l.len() == 19, p.x == Words::Empty,
@@ -323,6 +339,18 @@ pub(super) closed spec fn slots_three_receipt(sel: u64, a: u64) -> Scan {
     let t = if sparse { slots_three_scan(sel, p).1 } else { run_ticks(p) };
     let hit = a >> 63 == 0;
     Scan { value: s | three_zero(a), steps: (32 + when(hit, 5)) as nat + n, ticks: 57 + when(hit, 7) + t }
+}
+
+pub(super) proof fn slots_three_receipt_bound(sel: u64, a: u64)
+    ensures 0 <= slots_three_receipt(sel, a).ticks <= 2846,
+{
+    let prefix = a >> 1;
+    if slots_three_sparse(prefix) {
+        assert(prefix >> 63 == 0) by (bit_vector) requires prefix == a >> 1;
+        three_scan_bound(sel, prefix, 63);
+    } else {
+        assert(0 <= run_ticks(prefix) <= 65);
+    }
 }
 
 #[verifier::spinoff_prover]
@@ -527,6 +555,12 @@ proof fn power_high_tail(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, p: Plain
 pub(super) closed spec fn slots_power_receipt(sel: u64, a: u64, b: u64) -> Scan {
     Scan { value: slots_power(sel, a, b), steps: 10 + power_body_steps(a, b),
         ticks: 4 + power_ticks(a, b) }
+}
+
+pub(super) proof fn slots_power_receipt_bound(sel: u64, a: u64, b: u64)
+    ensures 0 <= slots_power_receipt(sel, a, b).ticks <= 141,
+{
+    assert(0 <= power_ticks(a, b) <= 137);
 }
 
 #[verifier::spinoff_prover]
