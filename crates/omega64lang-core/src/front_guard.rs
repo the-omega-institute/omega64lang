@@ -43360,6 +43360,118 @@ impl RenderParse {
         }
     }
 
+    /// Actual line calls, field calls, and the remaining parser steps
+    /// through the last recorded Get. The last component includes the
+    /// two ticks before the first point of the parser slice.
+    pub open spec fn ordinary_parse_debits(self, whole:Seq<RowPoint>) -> (int,int,int) {
+        let cuts = self.recovered_parse_calls(whole);
+        let mids = Seq::new(cuts.len(), |i:int| cuts[i].0);
+        (self.scan.scan_totals(0).1,self.scan.field_call_ticks(0),
+            2+self.writes.parse_gap_ticks(self.scan,mids,0))
+    }
+
+    /// The quoted field body and line visits are bound to the actual
+    /// call/return intervals in the very same publication trace.
+    pub open spec fn ordinary_parse_debits_bound(self,fs:Seq<Function>,whole:Seq<RowPoint>,
+        source:Seq<u8>) -> bool {
+        let scan = self.scan;
+        let w = self.writes;
+        let cuts = self.recovered_parse_calls(whole);
+        let (line,field,parent) = self.ordinary_parse_debits(whole);
+        let eof = crate::business_bounds::final_eof_visit(source);
+        &&& self.recovered_parse_cost(fs,whole) && cuts.len() == scan.visits.len()
+        &&& line == 30*(source.len()+eof) - 4*crate::business_bounds::source_line_count(source) - 12*eof
+        &&& parent >= 2 && self.parse_cost() == line+field+parent
+        &&& forall |i:int| 0 <= i < scan.visits.len() ==> {
+            let v = scan.visits[i];
+            let (mid,end) = #[trigger] cuts[i];
+            let a = v.inc+6;
+            let cursor = w.points[a].active.slots[3].value as int;
+            let line_call = v.ret.line_call;
+            &&& end == v.store
+            &&& w.points[a].active.vm.fuel - w.points[mid].active.vm.fuel
+                == line_call.caller.active.vm.fuel - line_call.resumed.active.vm.fuel
+            &&& w.points[mid+5].active.vm.fuel - w.points[end].active.vm.fuel
+                == 9+v.run.field_ticks(cursor)
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn bind_ordinary_parse_debits(self,fs:Seq<Function>,bytes:Seq<u8>,whole:Seq<RowPoint>,
+        parse:usize,row:usize,render:usize,source:Seq<u8>,cells:Seq<u64>,
+        nodes:Seq<crate::business_graph::RawNode>,obs:Seq<crate::business_graph::Observation>,
+        views:Seq<Layout>)
+        requires vm_prefix(fs,bytes,whole), 120 < whole.len(), Self::ordinary_parse_result(whole,parse),
+            RowTrace::field_return_code(fs,parse),
+            self.ordinary_parse_suffix(fs,whole,parse,row,source,cells),
+            self.parsing(fs,bytes,render,whole[120].active.vm.stack.last().value,row,source,cells),
+            crate::business_input::bound_rows(source,cells,nodes,obs,views),
+        ensures self.ordinary_parse_debits_bound(fs,whole,source),
+    {
+        self.join_field_returns(fs,bytes,whole,row,render,source,cells,nodes,obs,views);
+        self.bind_ordinary_child_debits(fs,whole);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn bind_ordinary_child_debits(self,fs:Seq<Function>,whole:Seq<RowPoint>)
+        requires self.recovered_parse_cost(fs,whole),
+            forall |i:int| 0 <= i < self.scan.visits.len() ==> #[trigger] self.recorded_line_caller(i),
+            forall |i:int| 0 <= i < self.scan.visits.len() ==>
+                (#[trigger] self.recovered_parse_calls(whole)[i]).1 == self.scan.visits[i].store,
+            forall |i:int| 0 <= i < self.scan.visits.len() ==> #[trigger] self.scan.field_call_priced(i),
+        ensures forall |i:int| 0 <= i < self.scan.visits.len() ==> {
+            let v = self.scan.visits[i];
+            let w = self.writes;
+            let (mid,end) = #[trigger] self.recovered_parse_calls(whole)[i];
+            let a = v.inc+6;
+            let cursor = w.points[a].active.slots[3].value as int;
+            let line_call = v.ret.line_call;
+            &&& end == v.store
+            &&& w.fuel_at(a) - w.fuel_at(mid)
+                == line_call.caller.active.vm.fuel - line_call.resumed.active.vm.fuel
+            &&& w.fuel_at(mid+5) - w.fuel_at(end) == 9+v.run.field_ticks(cursor)
+        },
+    {
+        reveal(RenderParse::recovered_parse_cost);
+        reveal(RowTrace::parse_visit_debits);
+        reveal(ParseLines::field_call_priced);
+        reveal(RenderParse::recorded_line_caller);
+        let cuts = self.recovered_parse_calls(whole);
+        let w = self.writes;
+        assert forall |i:int| 0 <= i < self.scan.visits.len() implies ({
+            let v = self.scan.visits[i];
+            let (mid,end) = #[trigger] cuts[i];
+            let a = v.inc+6;
+            let cursor = w.points[a].active.slots[3].value as int;
+            let line_call = v.ret.line_call;
+            &&& end == v.store
+            &&& w.fuel_at(a) - w.fuel_at(mid)
+                == line_call.caller.active.vm.fuel - line_call.resumed.active.vm.fuel
+            &&& w.fuel_at(mid+5) - w.fuel_at(end) == 9+v.run.field_ticks(cursor)
+        }) by {
+            self.render_parse_recover_debit(fs,whole,i);
+            assert(self.scan.field_call_priced(i));
+            assert(self.recorded_line_caller(i));
+        }
+    }
+
+    pub closed spec fn recorded_line_caller(self,i:int) -> bool {
+        let v = self.scan.visits[i];
+        self.writes.points[v.inc+6] == v.ret.line_call.caller
+    }
+
+    proof fn bind_recorded_line_callers(self,fs:Seq<Function>,source:Seq<u8>)
+        requires self.writes.parse_recovery_sites(fs,self.scan,source,0,5),
+        ensures forall |i:int| 0 <= i < self.scan.visits.len() ==> #[trigger] self.recorded_line_caller(i),
+    {
+        reveal(RowTrace::parse_recovery_sites);
+        reveal(RowTrace::parse_recover_site);
+        reveal(RowTrace::parse_line_scan);
+        reveal(RenderParse::recorded_line_caller);
+        assert forall |i:int| 0 <= i < self.scan.visits.len() implies #[trigger] self.recorded_line_caller(i)
+        by { assert(self.writes.parse_recover_site(fs,self.scan,self.scan.visits[i],source)); }
+    }
+
     /// Recover the field endpoint and consume the exact parser fuel
     /// partition using the original ordinary parse certificate.
     #[verifier::spinoff_prover]
@@ -43381,6 +43493,8 @@ impl RenderParse {
             &&& forall |i:int| 0 <= i < scan.visits.len() ==> (#[trigger] cuts[i]).1 == scan.visits[i].store
             &&& self.recovered_parse_cost(fs,whole)
             &&& scan.complete_scan(source)
+            &&& forall |i:int| 0 <= i < scan.visits.len() ==> #[trigger] scan.field_call_priced(i)
+            &&& forall |i:int| 0 <= i < scan.visits.len() ==> #[trigger] self.recorded_line_caller(i)
             &&& w.parse_gap_ticks(scan,mids,0) >= 0
             &&& self.parse_cost() == scan.scan_totals(0).1 + scan.field_call_ticks(0)
                 + 2 + w.parse_gap_ticks(scan,mids,0)
@@ -43394,6 +43508,7 @@ impl RenderParse {
         reveal(RenderParse::parsing);
         self.field_return_parse_depth(fs,bytes,t,row,source);
         self.render_parse_table(fs,bytes,render,t,row,source,cells,nodes,obs,views);
+        self.bind_recorded_line_callers(fs,source);
         assert(w.points[0] == whole[120] && scan.entry == whole[119]);
         self.render_parse_recover_cost(fs,bytes,whole,t,row,source);
         self.bind_field_return_indices(fs,bytes,whole,t);
@@ -44253,6 +44368,7 @@ impl RenderLoop {
             init.ordinary_runtime_suffix(fs,bytes,v,run,render,runtime),
             Self::ordinary_observations(v,Self::ordinary_start(run,init),nodes.len()),
         ensures run.scan.render_input(fs,render,parse,source), init.first(),
+            run.parsing(fs,bytes,render,v[120].active.vm.stack.last().value,row,source,cells),
             forall |k:int| 0 <= k < run.visits.len() ==>
                 #[trigger] run.writes.row_view_inputs(fs,row,run.visits[k],nodes[k],views,k,cells[11*k+10]),
             0 < nodes.len() && run.parse_cost() >= 0,
@@ -44317,6 +44433,29 @@ impl RenderLoop {
         }
     }
 
+    /// The ordinary Rust writer pays the parse partition from its own
+    /// trace, both before save and after its successful three-tick edge.
+    pub open spec fn ordinary_save_debits(run:RenderParse,init:RenderRuntime,fs:Seq<Function>,
+        v:Seq<RowPoint>,source:Seq<u8>,count:nat) -> bool {
+        let j = Self::ordinary_start(run,init)+207*count+38;
+        let (line,field,parent) = run.ordinary_parse_debits(v);
+        let paid = line+field+parent+346int*count+init.machine_cost()+316;
+        &&& run.ordinary_parse_debits_bound(fs,v,source)
+        &&& 0 <= j < v.len() && v[j].active.vm.fuel+paid == v[0].active.vm.fuel
+        &&& j+1 < v.len() ==> v[j+1].active.vm.fuel+paid+3 == v[0].active.vm.fuel
+    }
+
+    proof fn ordinary_save_charge(run:RenderParse,init:RenderRuntime,fs:Seq<Function>,
+        v:Seq<RowPoint>,source:Seq<u8>,count:nat)
+        requires run.ordinary_parse_debits_bound(fs,v,source), ({
+            let j = Self::ordinary_start(run,init)+207*count+38;
+            let paid = run.parse_cost()+346int*count+init.machine_cost()+316;
+            &&& 0 <= j < v.len() && v[j].active.vm.fuel+paid == v[0].active.vm.fuel
+            &&& j+1 < v.len() ==> v[j+1].active.vm.fuel+paid+3 == v[0].active.vm.fuel
+        }),
+        ensures Self::ordinary_save_debits(run,init,fs,v,source,count),
+    {}
+
     /// Follow the preloaded ordinary path to the save instruction. The
     /// VM prefix supplies both calls and the first rows allocation.
     /// The row proof uses the observed mode-zero operations on this VM prefix.
@@ -44339,6 +44478,7 @@ impl RenderLoop {
             render_rust_operand_code(fs,bytes,render), render_publish_code(fs,bytes,render),
             render_genesis_code(fs,bytes,render), render_rows(fs,parse,render,parent,pc),
             lookup_index(fs,bytes,parse),
+            RowTrace::field_return_code(fs,parse),
             crate::business_input::source_graph(source,nodes,obs,views),
             Self::ordinary_frame_observations(fs,v,parse,row,source,
                 crate::business_input::source_table(source,nodes,obs,views),runtime,nodes.len(),line,fields,walk,rows),
@@ -44361,6 +44501,7 @@ impl RenderLoop {
             &&& run.writes.ready.len() == RowTrace::ordinary_span(v,120,2)
             &&& init.machine.ready.len() == RowTrace::ordinary_span(v,144+run.writes.ready.len() as int,1)
             &&& run.scan.render_input(fs,render,parse,source) && init.first()
+            &&& Self::ordinary_save_debits(run,init,fs,v,source,nodes.len())
             &&& 0 < nodes.len() && run.parse_cost() >= 0
             &&& v[115].active.vm.fuel+189 == v[0].active.vm.fuel && ({
                 let n = v[0].heaps.last().words().len() as int;
@@ -44420,12 +44561,14 @@ impl RenderLoop {
         assert(run.visits == rows) by { reveal(RenderLoop::ordinary_frames); reveal(RenderParse::ordinary_make_parse); }
         Self::ordinary_save_to_writer(fs,bytes,main,names,ordered,render,machine,parse,parent,pc,row,
             source,cells,nodes,obs,views,runtime,run,init,v);
+        run.bind_ordinary_parse_debits(fs,bytes,v,parse,row,render,source,cells,nodes,obs,views);
         assert(Self::ordinary_table(v) == cells) by { reveal(RenderLoop::ordinary_table); }
         crate::business_input::project_unique(source,cells,nodes,obs,views);
         let i = Self::ordinary_start(run,init)+207*nodes.len()+28;
         let rust = runtime + crate::business_render::statement_body(
             crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
         RowTrace::ordinary_save_from_writer(fs,bytes,v,i,rust);
+        Self::ordinary_save_charge(run,init,fs,v,source,nodes.len());
         Self::ordinary_saved_program(source,cells,nodes,obs,views,runtime,rust);
         if matches!(v.last().active.kind(fs), Kind::Finish | Kind::Return) {
             Self::ordinary_returned_file(fs,bytes,v,i+10,rust);
