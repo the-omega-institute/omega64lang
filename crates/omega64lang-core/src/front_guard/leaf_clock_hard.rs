@@ -1987,6 +1987,7 @@ proof fn trial_hard_loop_run(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, ones
         let r = trial_hard_loop(p.l[8], p.l[0], p.l[1]);
         &&& r.steps > 0
         &&& p.run(fs, bytes, (r.steps - 1) as nat) == Turn::Go(out.0)
+        &&& out.0.id == p.id && out.0.pc == 177
         &&& at(fs, out.0, 0) == Finish && out.0.turn(fs, bytes) == Turn::Go(out.1)
         &&& p.run(fs, bytes, r.steps) == Turn::Go(out.1)
         &&& out.1 == leaves(p, r.value, p.paid + r.ticks)
@@ -2028,6 +2029,7 @@ pub(super) proof fn trial_hard_loop_returns(fs: Seq<Function>, bytes: Seq<u8>,
         let r = trial_hard_loop(p.l[8], p.l[0], p.l[1]);
         &&& r.steps > 0
         &&& p.run(fs, bytes, (r.steps - 1) as nat) == Turn::Go(out.0)
+        &&& out.0.id == p.id && out.0.pc == 177
         &&& at(fs, out.0, 0) == Finish && out.0.turn(fs, bytes) == Turn::Go(out.1)
         &&& p.run(fs, bytes, r.steps) == Turn::Go(out.1)
         &&& out.1 == leaves(p, r.value, p.paid + r.ticks)
@@ -2814,16 +2816,15 @@ proof fn trial_call_prefix(fs: Seq<Function>, bytes: Seq<u8>, trial: usize, neg:
     q
 }
 
-/// Start at the selected call of clock_trials and follow the actual small-count path.
+/// Start at the selected call of clock_trials and follow the actual count dispatch.
 #[verifier::spinoff_prover]
-pub(super) proof fn trial_small_count_call_returns(fs: Seq<Function>, bytes: Seq<u8>,
+pub(super) proof fn trial_call_returns(fs: Seq<Function>, bytes: Seq<u8>,
     ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
     guard: usize, inc: usize, reader: usize, board: usize,
     p: Plain, x: Words, a: u64, b: u64, count: u64) -> (out: (Plain, Plain, nat))
     requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
         crate::procedure::valid_program(fs, ops), calls(fs, p, trial),
         p.x == Words::Put(count, Box::new(Words::Put(b, Box::new(Words::Put(a, Box::new(x)))))),
-        count < 4,
     ensures ({
         let (cut, q, steps) = out;
         &&& steps > 0 && p.run(fs, bytes, (steps - 1) as nat) == Turn::Go(cut)
@@ -2837,7 +2838,7 @@ pub(super) proof fn trial_small_count_call_returns(fs: Seq<Function>, bytes: Seq
     reveal(clock_graph);
     reveal(trial_graph);
     let end = trial_call_prefix(fs, bytes, trial, neg, used_at(fs, trial), p, x, a, b, count);
-    let (first, stop) = trial_sweep(trial_start_mask(a, b, count), a, b, true);
+    let (first, stop) = trial_sweep(trial_start_mask(a, b, count), a, b, count < 4);
     let before = 1 + trial_setup_steps(a, b, count) + first.steps;
     if stop {
         let q = returned(fs, bytes, end, 65280);
@@ -2848,8 +2849,15 @@ pub(super) proof fn trial_small_count_call_returns(fs: Seq<Function>, bytes: Seq
     }
 
     assert(end.depth + trial <= p.depth + p.id);
-    let (cut, q, remaining) =
-        trial_slots_graph_returns(fs, bytes, ops, clock, neg, word, trial, guard, inc, reader, board, end);
+    let (cut, q, remaining) = if count < 4 {
+        trial_slots_graph_returns(fs, bytes, ops, clock, neg, word, trial, guard, inc, reader, board, end)
+    } else {
+        let (cut, q) =
+            trial_hard_loop_returns(fs, bytes, ops, clock, neg, word, trial, guard, inc, reader, board, end);
+        let r = trial_hard_loop(first.value, a, b);
+        assert(q.x is Put && q == leaves(end, q.x->Put_0, q.paid));
+        (cut, q, r.steps)
+    };
     p.chain(fs, bytes, before, end, (remaining - 1) as nat);
     p.chain(fs, bytes, before, end, remaining);
     (cut, q, before + remaining)
