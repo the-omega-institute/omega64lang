@@ -2252,6 +2252,79 @@ fn main | : `program.rs` `saved` save `program.nodes` 1 save 0 0 plus relay plus
     }
 
     #[test]
+    fn joint_audit_rejects_a_run_receipt_from_another_record() {
+        use omega64lang_core::procedure_render::{RuntimeAuditError, RuntimeRun};
+
+        let compiler = concat!(
+            include_str!("../predicates.o64"),
+            include_str!("../words.o64"),
+            include_str!("../self.o64"),
+            include_str!("../compile.o64"),
+        );
+        let binary = include_str!("../../crates/omega64lang-core/src/procedure_render/binary.rs");
+        let canonical = super::project_run_text(binary).unwrap();
+        let changed_model = binary.replacen("\nmode: 0,\n", "\nmode: 1,\n", 1);
+        let alternate = super::project_run_text(&changed_model).unwrap();
+        let first = canonical.find("\nmode: 0,\n").unwrap() + "\nmode: ".len();
+        assert_eq!(alternate, canonical.replacen("\nmode: 0,\n", "\nmode: 1,\n", 1));
+        assert_eq!(canonical.len(), alternate.len());
+
+        // This test supplies the tail at the joint auditor's host boundary.
+        // The production include and full runtime are covered by the host tests.
+        let prelude = "impl H{\n";
+        let tails = [canonical.as_bytes(), alternate.as_bytes()];
+        let limit = super::super::ARTIFACT_LIMIT;
+        let budget = super::super::replay::TICK_LIMIT;
+        assert!(compiler.contains("rust runtime drop"));
+        for (record, tail) in [canonical.as_str(), alternate.as_str()].into_iter().enumerate() {
+            let prefix = format!("{prelude}{tail}");
+            let compiler = compiler.replacen("rust runtime drop", &format!("rust @{prefix}@ cat"), 1);
+            let input = format!("{compiler}fn main | : 1 compile_self ;\n");
+            let input = input.as_bytes();
+            let functions = source::parse(input).unwrap();
+            let (user, nodes) = source::render(&functions, input, limit).unwrap();
+            let rust = [prefix.as_bytes(), user.as_slice()].concat();
+            let split = prefix.len();
+
+            for (receipt, tail) in tails.into_iter().enumerate() {
+                let result = procedure_render::audit_with_runtime(
+                    &functions, input, limit, &rust, split, &nodes, budget,
+                    &mut StopObserver::default(),
+                    |actual_prefix| {
+                        assert_eq!(actual_prefix, prefix.as_bytes());
+                        Ok::<_, ()>(RuntimeRun { line: 2, start: prelude.len(), bytes: tail.to_vec() })
+                    },
+                );
+                match result {
+                    Ok((root, _)) if record == receipt => {
+                        assert_eq!(root.files.rust.as_deref(), Some(rust.as_slice()));
+                        assert_eq!(root.files.nodes.as_deref(), Some(nodes.as_slice()));
+                    }
+                    Err(RuntimeAuditError::Run(run, offset)) if record != receipt => {
+                        assert_eq!(run.start, prelude.len());
+                        assert_eq!(run.bytes.as_slice(), tail);
+                        assert_eq!(offset, first);
+                    }
+                    _ => panic!("unexpected joint audit result for record {record}, receipt {receipt}"),
+                }
+            }
+
+            let mut foreign_rust = rust.clone();
+            foreign_rust[prelude.len() + first] = tails[1 - record][first];
+            let result = procedure_render::audit_with_runtime(
+                &functions, input, limit, &foreign_rust, split, &nodes, budget,
+                &mut StopObserver::default(),
+                |_| -> Result<RuntimeRun, ()> { panic!("host callback ran before core rejection") },
+            );
+            let Err(RuntimeAuditError::Core(AuditError::Files(saved))) = result else {
+                panic!("expected saved-file rejection for record {record}");
+            };
+            assert_eq!(saved.rust.as_deref(), Some(rust.as_slice()));
+            assert_eq!(saved.nodes.as_deref(), Some(nodes.as_slice()));
+        }
+    }
+
+    #[test]
     fn save_failure_preserves_the_paid_prefix() {
         use omega64lang_core::procedure::SaveFault::{Duplicate, Name, NonByte};
         use DataFault::{Handle, Host, Take};
