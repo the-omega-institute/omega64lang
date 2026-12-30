@@ -18,7 +18,7 @@ mod tests;
 #[path = "audit/meter.rs"]
 mod meter;
 
-use omega64lang_core::audit_rules::{compare_next, first_difference};
+use omega64lang_core::audit_rules::{compare_next, first_difference, scan_runtime_markers, RUNTIME_MARKERS};
 use omega64lang_core::procedure::ARTIFACT_LIMIT;
 use omega64lang_core::procedure_render::RuntimeRun;
 use std::fs::File;
@@ -478,7 +478,7 @@ fn check_stops(methods: &str, calls: &[&str]) -> Result<(), String> {
 }
 
 // Recognize the generator's standalone boundary lines, not arbitrary Rust.
-// verus-boundary ce3d5acb4d53493aae80cfe1f46e7c7860dfa8e050706586616f528819b01424 保留前序宿主投影和比较，将同次 run 缓冲和原坐标交还核心做末段比较。
+// verus-boundary 4fac6da3888a3d985751c4fb1177813ff76f278bae1ff31ba9a163535b8c3bf4 保留前序宿主投影和比较，将同次 run 缓冲和原坐标交还核心做末段比较。
 fn prepare_runtime(prefix: &[u8]) -> Result<RuntimeRun, String> {
     // The bootstrap shares the numeric methods up to the business-only row wrapper.
     let proved = omega64lang_core::business_runtime::proved_prefix()?;
@@ -489,32 +489,19 @@ fn prepare_runtime(prefix: &[u8]) -> Result<RuntimeRun, String> {
     compare_at("program.rs numeric", numeric, prefix, 1, &mut at, end.min(prefix.len()))?;
 
     let invalid = |offset| format!("program.rs: byte {offset}: missing or ambiguous runtime method boundaries");
-    let labels: [&[u8]; 19] = [
-        b"impl H{\n", b"fn tick(", b"fn p(", b"fn take(", b"fn charge(",
-        b"fn fresh(", b"fn text(", b"fn io_check(", b"fn read_into(", b"fn handle(", b"fn stream_slot(", b"fn append(", b"fn cut_data(",
-        b"fn pack(", b"fn filename(", b"fn save_file(", b"fn binary(", b"fn op(", b"fn publish(",
-    ];
-    // With a missing publish, diagnose a truncated op at EOF before rejecting the boundary.
-    let mut positions = [(0, prefix.len()); 19];
-    let mut next = 0;
-    let mut offset = 0;
-    for (row, line) in prefix.split_inclusive(|&b| b == b'\n').enumerate() {
-        if let Some(i) = labels.iter().position(|label| line.starts_with(label)) {
-            if i != next { return Err(invalid(offset)); }
-            positions[i] = (row + 1, offset);
-            next += 1;
-        }
-        offset += line.len();
-    }
-    if next < labels.len() - 1 { return Err(invalid(offset)); }
+    let marks = scan_runtime_markers(prefix).map_err(invalid)?;
+    // EOF is the comparison boundary when publish is absent.
+    let positions = std::array::from_fn(|idx| {
+        marks.get(idx).map_or((0, prefix.len()), |mark| (mark.line, mark.start))
+    });
     let [stack, fee, allocation, literal, status, input, lookup, cells, copying, formatting, packing, save, binary, arm] = runtime_methods()?;
     let [owner, tick, _, _, charge, fresh, text, io, read, handle, stream, append, cut, pack, filename, _, start, op, publish] = positions;
-    if tick.1 != owner.1 + labels[0].len() { return Err(invalid(tick.1)); }
+    if tick.1 != owner.1 + RUNTIME_MARKERS[0].len() { return Err(invalid(tick.1)); }
     if owner.1 < end { return Err(invalid(owner.1)); }
     compare_at("program.rs H::state", STATE.as_bytes(), prefix,
         proved[..end].lines().count() + 1, &mut at, owner.1)?;
     // The ordered line scan matched impl H{\n and tick starts immediately after it.
-    at += labels[0].len();
+    at += RUNTIME_MARKERS[0].len();
     for (subject, text, line, next) in [
         ("program.rs H::tick/p/take", stack, tick.0, charge.1),
         ("program.rs H::charge", fee, charge.0, fresh.1),
