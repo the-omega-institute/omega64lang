@@ -186,3 +186,41 @@ fn compare_receiver_rows_and_faults() {
         }
     }
 }
+
+#[test]
+fn six_state_controller_matches_the_reference_instruction_words() {
+    use omega64lang_core::business_graph::check_observations;
+    use omega64lang_core::business_input::{read_inputs, NAMES};
+
+    // WordNetwork/Simulation.lean and Tape.lean at TrureTuring 97f650907fa0162a9dc1b63fa9c98b0c7eeb052c.
+    // One row per state, in scanned-symbol order: blank, zero, one, separator.
+    let instructions = [
+        [(0, 7), (0, 6), (0, 5), (1, 8)],
+        [(4, 10), (1, 10), (0, 10), (1, 8)],
+        [(2, 7), (4, 5), (2, 5), (4, 7)],
+        [(4, 8), (3, 10), (1, 9), (3, 8)],
+        [(2, 5), (5, 10), (5, 5), (4, 11)],
+        [(0, 13), (4, 10), (3, 5), (0, 10)],
+    ];
+    let (nodes, goals) = read_inputs(
+        include_bytes!("../six-state-controller.o64"),
+        include_bytes!("../six-state-controller.goal"),
+        &NAMES.map(str::as_bytes),
+    )
+    .unwrap();
+
+    assert_eq!(nodes.len(), 6 * 4 * 28);
+    assert_eq!(check_observations(&nodes, &goals), Ok(()));
+    for (state, row) in instructions.into_iter().enumerate() {
+        for (symbol, (next, opcode)) in row.into_iter().enumerate() {
+            let first = 28 * (4 * state + symbol);
+            assert_eq!((nodes[first].refs, nodes[first].x), (0, state as u64));
+            assert_eq!((nodes[first + 1].refs, nodes[first + 1].x), (0, symbol as u64));
+            assert_eq!(
+                (goals[first + 21].out, goals[first + 27].out),
+                (next, opcode),
+                "state {state}, symbol {symbol}"
+            );
+        }
+    }
+}

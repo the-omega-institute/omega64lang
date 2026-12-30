@@ -3338,6 +3338,30 @@
           "to": "test:omega-certificate"
         }
       ]
+    },
+    {
+      "path": "tests/six-state-controller.goal",
+      "owner": "omega-certificate",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        }
+      ]
+    },
+    {
+      "path": "tests/six-state-controller.o64",
+      "owner": "omega-certificate",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        }
+      ]
     }
   ],
   "project_edges": [
