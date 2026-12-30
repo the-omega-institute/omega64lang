@@ -55,8 +55,16 @@ pub fn first_difference(expected: &[u8], actual: &[u8]) -> Option<usize> {
     ensures
         result.is_ok() ==> result.unwrap() == end
             && actual@.subrange(start as int, end as int) == expected@,
-        result.is_err() ==> result.unwrap_err() <= expected.len()
-            && result.unwrap_err() <= end - start,
+        result.is_err() ==> {
+            let first = result.unwrap_err() as int;
+            &&& 0 <= first <= expected.len() && first <= end - start
+            &&& forall |i: int| 0 <= i < first ==> #[trigger] expected@[i] == actual@[start + i]
+            &&& if first < expected.len() && first < end - start {
+                expected@[first] != actual@[start + first]
+            } else {
+                expected.len() != end - start
+            }
+        },
 ))]
 pub fn compare_next(
     actual: &[u8], start: usize, end: usize, expected: &[u8],
