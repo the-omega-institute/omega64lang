@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -695,4 +697,157 @@ pub fn single_annotation(bytes: &[u8], open: u8, close: u8) -> bool {
         i += 1;
     }
     depth == 0
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RuntimeMark {
+    pub line: usize,
+    pub start: usize,
+}
+
+pub const RUNTIME_MARKERS: [&str; 19] = [
+    "impl H{\n", "fn tick(", "fn p(", "fn take(", "fn charge(",
+    "fn fresh(", "fn text(", "fn io_check(", "fn read_into(", "fn handle(",
+    "fn stream_slot(", "fn append(", "fn cut_data(", "fn pack(",
+    "fn filename(", "fn save_file(", "fn binary(", "fn op(", "fn publish(",
+];
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn starts_at(input: Seq<u8>, at: int, end: int, word: Seq<u8>) -> bool {
+    &&& 0 <= at <= at + word.len() <= end <= input.len()
+    &&& input.subrange(at, at + word.len()) == word
+}
+
+pub closed spec fn checked_marks(prefix: Seq<u8>, marks: Seq<RuntimeMark>) -> bool {
+    &&& 18 <= marks.len() <= 19
+    &&& forall |i: int| 0 <= i < marks.len() ==> {
+        let mark = #[trigger] marks[i];
+        &&& 0 < mark.line <= mark.start + 1
+        &&& 0 <= mark.start < prefix.len()
+        &&& mark.start > 0 ==> prefix[mark.start - 1] == b'\n'
+        &&& starts_at(prefix, mark.start as int, prefix.len() as int, RUNTIME_MARKERS@[i].spec_bytes())
+    }
+}
+
+proof fn extend_mark(prefix: Seq<u8>, old: Seq<RuntimeMark>, new: Seq<RuntimeMark>, offset: int, row: int)
+    requires 0 <= offset < prefix.len(), 0 < row <= offset + 1,
+        offset > 0 ==> prefix[offset - 1] == b'\n',
+        old.len() < 19, new.len() == old.len() + 1,
+        new.take(old.len() as int) == old,
+        new.last().start == offset && new.last().line == row,
+        starts_at(prefix, offset, prefix.len() as int, RUNTIME_MARKERS@[old.len() as int].spec_bytes()),
+        forall |i: int| 0 <= i < old.len() ==> {
+            let mark = #[trigger] old[i];
+            &&& 0 < mark.line <= mark.start + 1
+            &&& 0 <= mark.start < prefix.len()
+            &&& mark.start > 0 ==> prefix[mark.start - 1] == b'\n'
+            &&& starts_at(prefix, mark.start as int, prefix.len() as int, RUNTIME_MARKERS@[i].spec_bytes())
+        },
+    ensures forall |i: int| 0 <= i < new.len() ==> {
+        let mark = #[trigger] new[i];
+        &&& 0 < mark.line <= mark.start + 1
+        &&& 0 <= mark.start < prefix.len()
+        &&& mark.start > 0 ==> prefix[mark.start - 1] == b'\n'
+        &&& starts_at(prefix, mark.start as int, prefix.len() as int, RUNTIME_MARKERS@[i].spec_bytes())
+    },
+{
+    assert forall |i: int| 0 <= i < new.len() implies {
+        let mark = #[trigger] new[i];
+        &&& 0 < mark.line <= mark.start + 1
+        &&& 0 <= mark.start < prefix.len()
+        &&& mark.start > 0 ==> prefix[mark.start - 1] == b'\n'
+        &&& starts_at(prefix, mark.start as int, prefix.len() as int, RUNTIME_MARKERS@[i].spec_bytes())
+    } by {
+        if i < old.len() { assert(new[i] == old[i]); }
+        else { assert(new[i] == new.last()); }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires from < prefix.len(),
+    ensures from < result <= prefix.len(),
+        result < prefix.len() ==> prefix@[result - 1] == b'\n',
+        forall |i: int| from <= i < result - 1 ==> #[trigger] prefix@[i] != b'\n',
+))]
+fn line_end(prefix: &[u8], from: usize) -> usize {
+    let mut pos = from;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant from <= pos <= prefix.len(), from < prefix.len(),
+            forall |i: int| from <= i < pos ==> #[trigger] prefix@[i] != b'\n',
+        decreases prefix.len() - pos,
+    ))]
+    while pos < prefix.len() && prefix[pos] != b'\n' {
+        pos += 1;
+    }
+    if pos < prefix.len() { pos + 1 } else { pos }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires from < end <= prefix.len(),
+    ensures result.is_some() ==> {
+        let i = result.unwrap();
+        &&& i < 19
+        &&& starts_at(prefix@, from as int, end as int, RUNTIME_MARKERS@[i as int].spec_bytes())
+    },
+))]
+fn marker_on_line(prefix: &[u8], from: usize, end: usize) -> Option<usize> {
+    let mut index = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant index <= 19, from < end <= prefix.len(),
+        decreases 19 - index,
+    ))]
+    while index < 19 {
+        let label = RUNTIME_MARKERS[index].as_bytes();
+        if label.len() <= end - from
+            && first_difference(label, &prefix[from..from + label.len()]).is_none() {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// The error is the byte of the first unexpected marker, or EOF if required markers are missing.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures result.is_ok() ==> checked_marks(prefix@, result.unwrap()@),
+        result.is_err() ==> result.unwrap_err() <= prefix.len(),
+))]
+pub fn scan_runtime_markers(prefix: &[u8]) -> Result<Vec<RuntimeMark>, usize> {
+    let mut positions = Vec::new();
+    let mut offset = 0;
+    let mut row = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant offset <= prefix.len(), row <= offset, positions.len() <= 19,
+            0 < offset < prefix.len() ==> prefix@[offset - 1] == b'\n',
+            forall |i: int| 0 <= i < positions.len() ==> {
+                let mark = #[trigger] positions@[i];
+                &&& 0 < mark.line <= mark.start + 1
+                &&& 0 <= mark.start < prefix.len()
+                &&& mark.start > 0 ==> prefix@[mark.start - 1] == b'\n'
+                &&& starts_at(prefix@, mark.start as int, prefix.len() as int, RUNTIME_MARKERS@[i].spec_bytes())
+            },
+        decreases prefix.len() - offset,
+    ))]
+    while offset < prefix.len() {
+        let end = line_end(prefix, offset);
+        if let Some(index) = marker_on_line(prefix, offset, end) {
+            if index != positions.len() { return Err(offset); }
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost before = positions@; }
+            positions.push(RuntimeMark { line: row + 1, start: offset });
+            #[cfg(verus_keep_ghost)]
+            vstd::prelude::proof! {
+                assert(prefix@.subrange(offset as int, offset + RUNTIME_MARKERS@[index as int].spec_bytes().len())
+                    == RUNTIME_MARKERS@[index as int].spec_bytes());
+                assert(positions@.take(before.len() as int) == before);
+                extend_mark(prefix@, before, positions@, offset as int, row + 1);
+            }
+        }
+        row += 1;
+        offset = end;
+    }
+    if positions.len() < 18 { return Err(offset); }
+    Ok(positions)
 }
