@@ -3901,6 +3901,7 @@ pub(super) proof fn ordinary_proper_trial_tail(fs: Seq<Function>, bytes: Seq<u8>
         &&& next <= limit
         &&& certified.code.at.take(160) == dispatch.code.at
         &&& certified.code.ready.take(160) == dispatch.code.ready
+        &&& certified.start() == dispatch.start()
         &&& certified.entered == dispatch.entered && certified.exit == dispatch.exit
         &&& certified.steps(fs, id, slots, hard)
         &&& certified.tail_steps(fs, id, b, full)
@@ -3980,6 +3981,195 @@ pub(super) proof fn ordinary_proper_trial_tail(fs: Seq<Function>, bytes: Seq<u8>
     assert(certified.tail_steps(fs, id, v[next], full));
     certified.tail(fs, id, neg, v[next], full);
     (next, certified)
+}
+
+/// Locate the divisor test and its actual destination within the ordinary path.
+#[verifier::spinoff_prover]
+proof fn ordinary_proper_guard(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize) -> (out: (int, EuclidGuard))
+    requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        proper_scan_code(fs, id, neg), 0 <= first <= limit < path.v.len(),
+        ({
+            let a = path.v[first];
+            let end = path.v[limit];
+            &&& a.active.id == id && a.active.vm.frame.pc == 132 && a.active.slots.len() == 14
+            &&& end.callers.len() <= a.callers.len()
+            &&& matches!(end.active.kind(fs), Kind::Return | Kind::Finish)
+        }),
+    ensures ({
+        let (next, guard) = out;
+        let a = path.v[first];
+        let b = path.v[next];
+        let zero = a.active.slots[1].value == 0;
+        &&& next == first + if zero {9int} else {8int}
+        &&& next <= limit && guard.head == a
+        &&& guard.scan_steps(fs, id, neg, b, zero, 132)
+        &&& b.active.id == id && b.active.slots == a.active.slots && b.heaps == a.heaps
+        &&& sum_frame(a, b, if zero {174int} else {138int}, 10)
+    }),
+{
+    reveal(proper_scan_code);
+    let v = path.v;
+    let a = v[first];
+    RowTrace::parse_recover_line_control(fs, bytes, v, first, limit);
+    assert(v[first + 1].active.vm.frame.pc == 133);
+    RowTrace::parse_recover_line_local(fs, bytes, v, first + 1, limit);
+    let call = first + 2;
+    assert(v[call].active.kind(fs) == Call(neg) && call < limit);
+    RowTrace::launch_vm_step(fs, bytes, v, call);
+    let enter = call + 1;
+    assert(v[call].call(fs, v[enter]));
+    ordinary_proper_scalar_run(fs, bytes, path, enter, limit, neg, 0, 3);
+    assert(ordinary_proper_scalar_edge(fs, v, enter, neg, 0, 0));
+    assert(ordinary_proper_scalar_edge(fs, v, enter, neg, 0, 1));
+    assert(ordinary_proper_scalar_edge(fs, v, enter, neg, 0, 2));
+    let exit = enter + 3;
+    assert(v[exit].active.kind(fs) == Finish && v[exit].callers == v[enter].callers);
+    assert(exit < limit);
+    RowTrace::launch_vm_step(fs, bytes, v, exit);
+    assert(v[exit].resume(fs, v[exit + 1]));
+    let n = NegCall::ordinary_make(v, call);
+    reveal(NegCall::steps);
+    assert(n.steps(fs, neg));
+    n.advance(fs, neg);
+    let branch = exit + 1;
+    let zero = a.active.slots[1].value == 0;
+    RowTrace::parse_recover_line_control(fs, bytes, v, branch, limit);
+    let after = branch + 1;
+    let next = after + if zero {1int} else {0int};
+    if zero {
+        assert(v[after].active.vm.frame.pc == 136);
+        RowTrace::parse_recover_line_control(fs, bytes, v, after, limit);
+    }
+    let guard = EuclidGuard { head: a, load: v[first + 1], negation: n, branch: v[after] };
+    reveal(EuclidGuard::scan_steps);
+    assert(guard.scan_steps(fs, id, neg, v[next], zero, 132));
+    guard.scan_test(fs, id, neg, v[next], zero, 132, 1, 174);
+    (next, guard)
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_proper_output(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize) -> (output: SumPart)
+    requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        proper_scan_code(fs, id, neg), 0 <= first <= limit < path.v.len(),
+        path.v[first].active.id == id, path.v[first].active.vm.frame.pc == 174,
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+    ensures first + 3 <= limit, output.steps(fs, id, 174, 177),
+        output.at[174] == path.v[first], output.at[177] == path.v[first + 3],
+        path.v[first + 3].active.id == id && path.v[first + 3].active.vm.frame.pc == 177,
+{
+    reveal(proper_scan_code);
+    let v = path.v;
+    let c = fs[id as int].code@;
+    assert forall |pc: int| 174 <= pc < 177 implies {
+        let op = (#[trigger] c[pc]).kind;
+        matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+    } by {};
+    ordinary_proper_scalar_run(fs, bytes, path, first, limit, id, 174, 177);
+    let output = SumPart::ordinary_projection(fs, v, first, 174, 177, 177, 0);
+    reveal(SumPart::steps);
+    reveal(SumPart::edge);
+    assert forall |pc: int| 174 <= pc < 177 implies #[trigger] output.edge(fs, id, pc) by {
+        assert(ordinary_proper_scalar_edge(fs, v, first, id, 174, pc));
+        assert(output.at[pc] == v[first + pc - 174]);
+        assert(output.at[pc + 1] == v[first + pc + 1 - 174]);
+    }
+    output
+}
+
+/// Read every short scan round and the final output from the same path.
+/// Each continuing round starts the recursion at its actual PC132 edge.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_proper_short_scan(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize, slots: usize, hard: usize) -> (out: (int, ProperScan))
+    requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        proper_scan_code(fs, id, neg), trial_dispatch_code(fs, id, slots, hard),
+        clock_slots_closed(fs, slots), 0 <= first <= limit < path.v.len(),
+        ({
+            let a = path.v[first];
+            let end = path.v[limit];
+            &&& a.active.id == id && a.active.vm.frame.pc == 132 && a.active.slots.len() == 14
+            &&& a.active.slots[2].value < 4 && end.callers.len() <= a.callers.len()
+            &&& matches!(end.active.kind(fs), Kind::Return | Kind::Finish)
+        }),
+    ensures ({
+        let (finish, scan) = out;
+        &&& first < finish <= limit && scan.visits.len() > 0
+        &&& scan.start() == path.v[first] && scan.exit == path.v[finish]
+        &&& scan.exit.active.id == id && scan.exit.active.vm.frame.pc == 177
+        &&& scan.steps(fs, id, neg, slots, hard)
+    }),
+    decreases limit - first,
+{
+    reveal(ProperScan::steps);
+    let v = path.v;
+    let a = v[first];
+    let (target, guard) = ordinary_proper_guard(fs, bytes, path, first, limit, id, neg);
+    if a.active.slots[1].value == 0 {
+        let output = ordinary_proper_output(fs, bytes, path, target, limit, id, neg);
+        let scan = ProperScan {
+            visits: seq![guard],
+            rounds: seq![],
+            returned: v[target],
+            output,
+            exit: v[target + 3],
+            full: false,
+        };
+        return (target + 3, scan);
+    }
+    let (back, dispatch) = ordinary_trial_short_dispatch(fs, bytes, path, target, limit, id, slots, hard);
+    let full = dispatch.end().active.slots[8].value == 65280;
+    let (next, round) = ordinary_proper_trial_tail(fs, bytes, path, back + 6, limit, id, neg, slots, hard, dispatch);
+    assert(guard.scan_steps(fs, id, neg, round.start(), false, 132));
+    if full {
+        let output = ordinary_proper_output(fs, bytes, path, next, limit, id, neg);
+        let scan = ProperScan {
+            visits: seq![guard],
+            rounds: seq![round],
+            returned: v[next],
+            output,
+            exit: v[next + 3],
+            full: true,
+        };
+        assert(scan.steps(fs, id, neg, slots, hard));
+        return (next + 3, scan);
+    }
+    assert(first < next <= limit);
+    assert(v[next].callers == a.callers);
+    assert(v[next].active.slots[2] == a.active.slots[2]);
+    let (finish, rest) = ordinary_proper_short_scan(fs, bytes, path, next, limit, id, neg, slots, hard);
+    let scan = ProperScan {
+        visits: seq![guard] + rest.visits,
+        rounds: seq![round] + rest.rounds,
+        ..rest
+    };
+    let n = scan.rounds.len() as int;
+    assert forall |j: int| 0 <= j < n implies {
+        let r = #[trigger] scan.rounds[j];
+        let done = scan.full && j + 1 == n;
+        let to = if done { scan.returned } else { scan.visits[j + 1].head };
+        &&& scan.visits[j].scan_steps(fs, id, neg, r.start(), false, 132)
+        &&& r.steps(fs, id, slots, hard)
+        &&& r.tail_steps(fs, id, to, done)
+    } by {
+        if j == 0 {
+            assert(scan.rounds[0] == round && scan.visits[0] == guard);
+            assert(!(scan.full && n == 1) && scan.visits[1].head == rest.start());
+            assert(rest.start() == v[next]);
+        } else {
+            assert(scan.rounds[j] == rest.rounds[j - 1]);
+            assert(scan.visits[j] == rest.visits[j - 1]);
+            let r = rest.rounds[j - 1];
+            let done = rest.full && j == rest.rounds.len();
+            let to = if done { rest.returned } else { rest.visits[j].head };
+            assert(rest.visits[j - 1].scan_steps(fs, id, neg, r.start(), false, 132));
+            assert(r.steps(fs, id, slots, hard) && r.tail_steps(fs, id, to, done));
+            if !done { assert(scan.visits[j + 1] == rest.visits[j]); }
+        }
+    }
+    assert(scan.steps(fs, id, neg, slots, hard));
+    (finish, scan)
 }
 
 /// Fetch the two actual table indices and build the six digit-sum arguments.
