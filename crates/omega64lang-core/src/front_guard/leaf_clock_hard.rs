@@ -1,7 +1,7 @@
 //! The early returns and reduction of clock_hard.
 use super::*;
 use alloc::boxed::Box;
-use super::helper_progress::{bit, calls, gave, leaves};
+use super::helper_progress::{bit, calls, gave, leaves, piled};
 use super::leaf_bound::{graph_ones, graph_tail, hard_at, ones_at, slots_at, used_at};
 use super::leaf_clock::{divide, divide_zero, kept, kept_by, last_body, last_call, packed, prefix_body, prefix_call,
     returned, with_local, Scan};
@@ -9,14 +9,20 @@ use super::leaf_clock_100::{head_below, stepped, zero_body, zero_call};
 use super::leaf_clock_100_code::{zero_audited, zero_id};
 use super::leaf_clock_code::{clock_audited, clock_code, last_id, prefix_id};
 use super::leaf_code::{ones_code, tail_shape};
+use super::leaf_loops::{board_slot, board_slots, board_steps, board_ticks as per_board_tick,
+    poured, poured_apart, poured_cells, joined_text, sources, sum_slots, supplied};
 use super::leaf_clock_slots::{slots_args, slots_power_call, slots_power_receipt,
-    slots_probe_general_call, slots_three_call, slots_three_receipt};
+    slots_power_receipt_bound, slots_probe_general_call, slots_three_call, slots_three_receipt,
+    slots_three_receipt_bound};
 use super::leaf_scalars::{at, binary_by, binary_of, both_bits, branch, close, combine, enter,
-    goes, goes_on, inner, load, mark, moved, neg_goes, one, ones_call, ones_hits, store,
+    goes, goes_on, inner, load, mark, moved, neg_goes, one, ones_call, ones_hits, result, rise_steps, store,
     used_call as proof_used_call, used_steps, used_ticks as proof_used_ticks, when};
-use super::leaf_walks::{goes_walks, literal, repeat, stores, stores_walks, walks, walks_back, walks_goes,
-    walks_on, walks_run, yields_walks};
+use super::leaf_walks::{drop_word, goes_walks, grown, joins_buffer, literal, read_cell, repeat, stores,
+    stores_walks, sum, walks, walks_back, walks_goes, walks_on, walks_run, write_buffer, yields_walks};
 use super::plain::*;
+use super::replay_link::safe_chain;
+use super::replay_link::{Answer, ModeAnswer, ModeMachine, mode_cat_capacity_edge, mode_exact_paid_prefix,
+    mode_free_delta, mode_host, mode_poised, mode_unfunded_scalar};
 use super::Kind::{Break, Call, End, If, Local as L, Loop, Op, Return, Finish};
 use super::Local::{Get, Set, Push};
 
@@ -1792,6 +1798,7 @@ pub(super) proof fn trial_slots_after_call(fs: Seq<Function>, bytes: Seq<u8>, sl
         p.pc == 146, p.l.len() == 14, p.x == trial_arguments(p.l, true),
         p.run(fs, bytes, r.steps) == Turn::Go(gave(p, r.value, Words::Empty, p.paid + r.ticks)),
     ensures p.run(fs, bytes, r.steps + 6) == Turn::Go(q),
+        p.safe(fs, bytes, r.steps) ==> p.safe(fs, bytes, r.steps + 6),
         q == (Plain { pc: 159, x: Words::Empty,
             l: p.l.update(8, r.value).update(9, p.l[9].wrapping_add(1)),
             paid: p.paid + r.ticks + 8, ..p }),
@@ -1801,6 +1808,9 @@ pub(super) proof fn trial_slots_after_call(fs: Seq<Function>, bytes: Seq<u8>, sl
     goes_walks(fs, bytes, resumed, 6, q);
     walks_run(fs, bytes, resumed, 6, q);
     p.chain(fs, bytes, r.steps, resumed, 6);
+    if p.safe(fs, bytes, r.steps) {
+        safe_chain(fs, bytes, p, r.steps, resumed, 6);
+    }
     q
 }
 
@@ -1885,6 +1895,7 @@ proof fn trial_finish(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize) -
         &&& p.run(fs, bytes, 3) == Turn::Go(cut)
         &&& cut.turn(fs, bytes) == Turn::Go(q)
         &&& p.run(fs, bytes, 4) == Turn::Go(q)
+        &&& p.safe(fs, bytes, 4)
         &&& q == leaves(p, v, p.paid + 6)
     }),
 {
@@ -1895,8 +1906,11 @@ proof fn trial_finish(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize) -
     assert(goes(fs, bytes, cut, 1, q)) by { reveal_with_fuel(goes, 2); }
     goes_walks(fs, bytes, p, 3, cut);
     walks_run(fs, bytes, p, 3, cut);
+    goes_walks(fs, bytes, cut, 1, q);
+    walks_run(fs, bytes, cut, 1, q);
     assert(cut.run(fs, bytes, 1) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 2); }
     p.chain(fs, bytes, 3, cut, 1);
+    safe_chain(fs, bytes, p, 3, cut, 1);
     q
 }
 
@@ -1927,6 +1941,7 @@ proof fn trial_finish_after(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, stop: P
     ensures ({
         &&& p.run(fs, bytes, (r.steps - 1) as nat) == Turn::Go(out.0)
         &&& p.run(fs, bytes, r.steps) == Turn::Go(out.1)
+        &&& (p.safe(fs, bytes, n) ==> p.safe(fs, bytes, r.steps))
         &&& out.0.id == p.id && out.0.pc == 177 && at(fs, out.0, 0) == Finish
         &&& out.0.turn(fs, bytes) == Turn::Go(out.1)
         &&& out.1 == leaves(p, r.value, p.paid + r.ticks)
@@ -1936,6 +1951,9 @@ proof fn trial_finish_after(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, stop: P
     let cut = moved(stop, 3, one(r.value), stop.l, 6);
     p.chain(fs, bytes, n, stop, 3);
     p.chain(fs, bytes, n, stop, 4);
+    if p.safe(fs, bytes, n) {
+        safe_chain(fs, bytes, p, n, stop, 4);
+    }
     (cut, q)
 }
 
@@ -2057,6 +2075,8 @@ proof fn trial_short_round(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, slots:
         let r = trial_short_receipt(p.l[8], p.l[0], p.l[1]);
         let saved = p.l.update(8, r.value).update(9, p.l[9].wrapping_add(1));
         &&& q.l.len() == 14 && q.l[2] == p.l[2]
+        &&& q.paid - p.paid <= 2893
+        &&& p.safe(fs, bytes, (if r.value == 65280 {27nat} else {35nat}) + r.steps)
         &&& if r.value == 65280 {
             &&& p.run(fs, bytes, 27 + r.steps) == Turn::Go(q)
             &&& q == (Plain { pc: 174, l: saved, paid: p.paid + 36 + r.ticks, ..p })
@@ -2077,17 +2097,22 @@ proof fn trial_short_round(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, slots:
     assert(call.x == slots_args(sel, a, b, position, Words::Empty));
     if b == 3 {
         slots_three_call(fs, bytes, slots, neg, call, Words::Empty, sel, a, position);
+        slots_three_receipt_bound(sel, a);
     } else {
         slots_power_call(fs, bytes, slots, neg, call, Words::Empty, sel, a, b, position);
+        slots_power_receipt_bound(sel, a, b);
     }
+    reveal(trial_short_receipt);
     let r = trial_short_receipt(sel, a, b);
     let saved = trial_slots_after_call(fs, bytes, slots, hard, call, r);
     p.chain(fs, bytes, 16, call, r.steps + 6);
+    safe_chain(fs, bytes, p, 16, call, r.steps + 6);
     let q = trial_after_dispatch(fs, bytes, saved, neg);
     let n = if r.value == 65280 { 5nat } else { 13nat };
     goes_walks(fs, bytes, saved, n, q);
     walks_run(fs, bytes, saved, n, q);
     p.chain(fs, bytes, 22 + r.steps, saved, n);
+    safe_chain(fs, bytes, p, 22 + r.steps, saved, n);
     q
 }
 
@@ -2107,7 +2132,10 @@ proof fn trial_slots_general_round(fs: Seq<Function>, bytes: Seq<u8>, neg: usize
         let mask = q.l[8];
         let saved = p.l.update(8, mask).update(9, p.l[9].wrapping_add(1));
         &&& n > 0 && p.run(fs, bytes, n) == Turn::Go(q)
+        &&& p.safe(fs, bytes, n)
         &&& q.l.len() == 14 && q.l[2] == p.l[2]
+        &&& q.paid - p.paid <= 5658
+        &&& p.l[9] > 1 ==> q.paid - p.paid <= 4502
         &&& if mask == 65280 {
             q == (Plain { pc: 174, l: saved, paid: q.paid, ..p })
         } else {
@@ -2128,11 +2156,13 @@ proof fn trial_slots_general_round(fs: Seq<Function>, bytes: Seq<u8>, neg: usize
     let r = Scan { value: resumed.x->Put_0, steps, ticks: resumed.paid-call.paid };
     let saved = trial_slots_after_call(fs, bytes, slots, hard, call, r);
     p.chain(fs, bytes, 16, call, steps+6);
+    safe_chain(fs, bytes, p, 16, call, steps+6);
     let q = trial_after_dispatch(fs, bytes, saved, neg);
     let after = if r.value == 65280 { 5nat } else { 13nat };
     goes_walks(fs, bytes, saved, after, q);
     walks_run(fs, bytes, saved, after, q);
     p.chain(fs, bytes, 22+steps, saved, after);
+    safe_chain(fs, bytes, p, 22+steps, saved, after);
     (q, 22+steps+after)
 }
 
@@ -2217,6 +2247,35 @@ pub(super) proof fn trial_short_loop_returns(fs: Seq<Function>, bytes: Seq<u8>,
     trial_short_loop_run(fs, bytes, neg, slots_at(fs, trial), hard_at(fs, trial), p)
 }
 
+/// Budget the remaining observed divisions and the final zero-guard exit.
+spec fn short_round_budget(position: nat, remaining: nat) -> int
+    decreases remaining,
+{
+    if remaining == 0 {
+        16
+    } else {
+        (if position < 2 { 5658int } else { 4502int })
+            + short_round_budget(position + 1, (remaining - 1) as nat)
+    }
+}
+
+proof fn short_round_budget_covers_exit(position: nat, remaining: nat)
+    ensures short_round_budget(position, remaining) >= 16,
+    decreases remaining,
+{
+    if remaining > 0 {
+        short_round_budget_covers_exit(position + 1, (remaining - 1) as nat);
+    }
+}
+
+spec fn short_round_count(p: Plain) -> int {
+    crate::native_k5::divisions(p.l[0], p.l[1])
+}
+
+spec fn bounded_short_rounds(p: Plain) -> bool {
+    0 <= short_round_count(p) && p.l[9] + short_round_count(p) <= p.l[2] < 4
+}
+
 /// Every small-count trial either finishes or revisits PC132 with a
 /// strictly smaller divisor. Each variant uses the actual call and return.
 #[verifier::spinoff_prover]
@@ -2232,9 +2291,12 @@ proof fn trial_slots_loop_returns(fs: Seq<Function>, bytes: Seq<u8>, neg: usize,
         let (cut, q, steps) = out;
         &&& steps > 0 && p.run(fs, bytes, (steps-1) as nat) == Turn::Go(cut)
         &&& p.run(fs, bytes, steps) == Turn::Go(q)
+        &&& p.safe(fs, bytes, steps)
         &&& cut.id == p.id && cut.pc == 177 && at(fs, cut, 0) == Finish
         &&& cut.turn(fs, bytes) == Turn::Go(q)
         &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+        &&& bounded_short_rounds(p)
+            ==> q.paid - p.paid <= short_round_budget(p.l[9] as nat, short_round_count(p) as nat)
     }),
     decreases p.l[1],
 {
@@ -2255,17 +2317,31 @@ proof fn trial_slots_loop_returns(fs: Seq<Function>, bytes: Seq<u8>, neg: usize,
     if next.pc == 174 {
         let r = Scan { value: next.l[8] & 65280, steps: before+4, ticks: next.paid-p.paid+6 };
         let (cut, q) = trial_finish_after(fs, bytes, p, next, neg, before, r);
+        if bounded_short_rounds(p) && divisor != 0 {
+            remainder_length(divisor, (p.l[0] % divisor) as u64);
+            assert(short_round_count(p) > 0);
+            short_round_budget_covers_exit(p.l[9] as nat + 1, (short_round_count(p) - 1) as nat);
+        }
         return (cut, q, r.steps);
     }
     let (cut, q, after) = trial_slots_loop_returns(fs, bytes, neg, slots, used, hard, next);
     p.chain(fs, bytes, before, next, (after-1) as nat);
     p.chain(fs, bytes, before, next, after);
+    safe_chain(fs, bytes, p, before, next, after);
+    if bounded_short_rounds(p) {
+        remainder_length(divisor, next.l[1]);
+        assert(short_round_count(p) == 1 + short_round_count(next));
+        assert(p.l[9] < 3);
+        assert(next.l[9] == p.l[9].wrapping_add(1));
+        assert(next.l[9] as int == p.l[9] as int + 1);
+        assert(bounded_short_rounds(next));
+    }
     (cut, q, before+after)
 }
 
 /// Run the remainder phase using the call targets selected by the audited source.
 #[verifier::spinoff_prover]
-pub(super) proof fn trial_slots_graph_returns(fs: Seq<Function>, bytes: Seq<u8>,
+proof fn trial_slots_graph_returns(fs: Seq<Function>, bytes: Seq<u8>,
     ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
     guard: usize, inc: usize, reader: usize, board: usize, p: Plain) -> (out: (Plain, Plain, nat))
     requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
@@ -2276,9 +2352,12 @@ pub(super) proof fn trial_slots_graph_returns(fs: Seq<Function>, bytes: Seq<u8>,
         let (cut, q, steps) = out;
         &&& steps > 0 && p.run(fs, bytes, (steps - 1) as nat) == Turn::Go(cut)
         &&& p.run(fs, bytes, steps) == Turn::Go(q)
+        &&& p.safe(fs, bytes, steps)
         &&& cut.id == trial && cut.pc == 177 && at(fs, cut, 0) == Finish
         &&& cut.turn(fs, bytes) == Turn::Go(q)
         &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+        &&& bounded_short_rounds(p)
+            ==> q.paid - p.paid <= short_round_budget(p.l[9] as nat, short_round_count(p) as nat)
     }),
 {
     graph_tail(fs, clock, neg, word, trial, guard, inc, reader, board);
@@ -2544,6 +2623,7 @@ proof fn trial_first_used(fs: Seq<Function>, bytes: Seq<u8>, used: usize, p: Pla
         let (sel,n,b,d) = (p.l[8],p.l[6],p.l[4],p.l[7]);
         let r = used_bits(sel,n,b,d,8);
         &&& p.run(fs, bytes, 7 + used_steps(n,b,d)) == Turn::Go(q)
+        &&& p.safe(fs, bytes, 7 + used_steps(n,b,d))
         &&& q == (Plain { pc: 116, l: p.l.update(8,r), paid: p.paid + 6 + proof_used_ticks(n,b,d), ..p })
     }),
 {
@@ -2570,6 +2650,8 @@ proof fn trial_first_used(fs: Seq<Function>, bytes: Seq<u8>, used: usize, p: Pla
     walks_run(fs, bytes, resumed, 2, q);
     p.chain(fs, bytes, 5, call, used_steps(n,b,d));
     p.chain(fs, bytes, 5 + used_steps(n,b,d), resumed, 2);
+    safe_chain(fs, bytes, p, 5, call, used_steps(n,b,d));
+    safe_chain(fs, bytes, p, 5 + used_steps(n,b,d), resumed, 2);
     q
 }
 
@@ -2645,6 +2727,7 @@ proof fn trial_first_visit(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, used: 
     ensures ({
         let r = trial_first_receipt(p.l[8],p.l[3],p.l[4],p.l[10] != 0);
         &&& p.run(fs, bytes, 8 + r.steps) == Turn::Go(q)
+        &&& p.safe(fs, bytes, 8 + r.steps)
         &&& q == (Plain { pc: 116, l: q.l, paid: p.paid + 10 + r.ticks, ..p })
         &&& q.l.len() == 14 && q.l[8] == r.value
         &&& forall |i: int| 0 <= i < 14 && i != 6 && i != 7 && i != 8 && i != 11 && i != 12 && i != 13
@@ -2663,6 +2746,7 @@ proof fn trial_first_visit(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, used: 
     let q = if p.l[10] != 0 {
         let z = trial_first_used(fs, bytes, used, restored);
         p.chain(fs, bytes, 26, restored, 7 + used_steps(n,b,d));
+        safe_chain(fs, bytes, p, 26, restored, 7 + used_steps(n,b,d));
         z
     } else {
         let z = trial_first_marks(fs, bytes, used, restored);
@@ -2750,6 +2834,7 @@ proof fn trial_sweep_walk(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, used: u
     ensures ({
         let (r, stop) = trial_sweep(p.l[8],p.l[3],p.l[4],p.l[10] != 0);
         &&& p.run(fs, bytes, r.steps) == Turn::Go(q)
+        &&& p.safe(fs, bytes, r.steps)
         &&& q == (Plain { pc: if stop { 121 } else { 132 }, l: q.l,
             x: if stop { one(65280) } else { Words::Empty }, paid: p.paid + r.ticks, ..p })
         &&& q.l.len() == 14 && q.l[8] == r.value
@@ -2772,10 +2857,12 @@ proof fn trial_sweep_walk(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, used: u
     goes_walks(fs, bytes, visit, n, next);
     walks_run(fs, bytes, visit, n, next);
     p.chain(fs, bytes, 8 + r.steps, visit, n);
+    safe_chain(fs, bytes, p, 8 + r.steps, visit, n);
     if r.value == 65280 { return next; }
     let q = trial_sweep_walk(fs, bytes, neg, used, next);
     let (tail, _) = trial_sweep(next.l[8], next.l[3], next.l[4], next.l[10] != 0);
     p.chain(fs, bytes, 21 + r.steps, next, tail.steps);
+    safe_chain(fs, bytes, p, 21 + r.steps, next, tail.steps);
     q
 }
 
@@ -2793,6 +2880,7 @@ proof fn trial_sweep_from_entry(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, u
         let n = trial_setup_steps(a, b, count) + r.steps;
         let t = trial_start_cost(a, b, count) + r.ticks;
         &&& entry.run(fs, bytes, n) == Turn::Go(q)
+        &&& entry.safe(fs, bytes, n)
         &&& q == moved(entry, if stop { 121 } else { 132 },
             if stop { one(65280) } else { Words::Empty }, q.l, t)
         &&& q.l.len() == 14 && q.l[0] == a && q.l[1] == b && q.l[2] == count && q.l[8] == r.value
@@ -2807,7 +2895,43 @@ proof fn trial_sweep_from_entry(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, u
     let q = trial_sweep_walk(fs,bytes,neg,used,head);
     let (r,_) = trial_sweep(trial_start_mask(a,b,count),a,b,count < 4);
     entry.chain(fs,bytes,n,head,r.steps);
+    safe_chain(fs, bytes, entry, n, head, r.steps);
     q
+}
+
+/// Bound the initialization, restoring sweep and short Euclidean loop.
+pub(super) closed spec fn short_trial_budget(a: u64, b: u64, count: u64) -> int {
+    let first = trial_sweep(trial_start_mask(a, b, count), a, b, true).0;
+    trial_start_cost(a, b, count) + first.ticks + short_round_budget(0, count as nat)
+}
+
+/// Each short restoring visit pays for one div_used call and its caller edges.
+proof fn short_trial_sweep_bound(sel: u64, a: u64, b: u64)
+    ensures trial_sweep(sel, a, b, true).0.ticks <= 10 + 260 * crate::native_k5::divisions(a, b),
+    decreases b,
+{
+    if b != 0 {
+        let n = crate::division_proof::trial_word(a, b, 0);
+        let d = n.wrapping_sub(b);
+        assert(proof_used_ticks(n, b, d) <= 190);
+        let r = trial_first_receipt(sel, a, b, true);
+        let rem = (a % b) as u64;
+        if r.value != 65280 {
+            short_trial_sweep_bound(r.value, b, rem);
+        } else {
+            remainder_length(b, rem);
+        }
+    }
+}
+
+proof fn short_trial_budget_bound(a: u64, b: u64, count: u64)
+    requires count < 4, crate::native_k5::divisions(a, b) == count,
+    ensures short_trial_budget(a, b, count) <= 16644,
+{
+    short_trial_sweep_bound(trial_start_mask(a, b, count), a, b);
+    assert(short_round_budget(0, count as nat) <= 15834) by {
+        reveal_with_fuel(short_round_budget, 5);
+    }
 }
 
 /// Follow the actual count dispatch from the initialized trial frame.
@@ -2825,10 +2949,13 @@ proof fn trial_body_returns(fs: Seq<Function>, bytes: Seq<u8>,
         &&& steps > 0
         &&& p.run(fs, bytes, (steps - 1) as nat) == Turn::Go(cut)
         &&& p.run(fs, bytes, steps) == Turn::Go(q)
+        &&& (p.l[2] < 4 ==> p.safe(fs, bytes, steps))
         &&& cut.id == trial && (cut.pc == 121 && at(fs, cut, 0) == Return
             || cut.pc == 177 && at(fs, cut, 0) == Finish)
         &&& cut.turn(fs, bytes) == Turn::Go(q)
         &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+        &&& p.l[2] < 4 && short_round_count(p) == p.l[2]
+            ==> q.paid - p.paid <= short_trial_budget(p.l[0], p.l[1], p.l[2])
     }),
 {
     reveal(clock_graph);
@@ -2839,14 +2966,24 @@ proof fn trial_body_returns(fs: Seq<Function>, bytes: Seq<u8>,
     let before = trial_setup_steps(a, b, count) + first.steps;
     if stop {
         let q = returned(fs, bytes, end, 65280);
+        short_round_budget_covers_exit(0, count as nat);
         assert(end.turn(fs, bytes) == Turn::Go(q)) by { reveal_with_fuel(goes, 2); }
         assert(end.run(fs, bytes, 1) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 2); }
+        goes_walks(fs, bytes, end, 1, q);
+        walks_run(fs, bytes, end, 1, q);
         p.chain(fs, bytes, before, end, 1);
+        safe_chain(fs, bytes, p, before, end, 1);
         return (end, q, before + 1);
     }
 
     let (cut, q, remaining) = if count < 4 {
-        trial_slots_graph_returns(fs, bytes, ops, clock, neg, word, trial, guard, inc, reader, board, end)
+        let result =
+            trial_slots_graph_returns(fs, bytes, ops, clock, neg, word, trial, guard, inc, reader, board, end);
+        if short_round_count(p) == count {
+            assert(end.l[9] == 0 && bounded_short_rounds(end));
+        }
+        safe_chain(fs, bytes, p, before, end, result.2);
+        result
     } else {
         let (cut, q) =
             trial_hard_loop_returns(fs, bytes, ops, clock, neg, word, trial, guard, inc, reader, board, end);
@@ -2857,6 +2994,43 @@ proof fn trial_body_returns(fs: Seq<Function>, bytes: Seq<u8>,
     p.chain(fs, bytes, before, end, (remaining - 1) as nat);
     p.chain(fs, bytes, before, end, remaining);
     (cut, q, before + remaining)
+}
+
+/// Set up the paid child frame and identify the exact first instruction.
+#[verifier::spinoff_prover]
+proof fn trial_real_entry(fs: Seq<Function>, bytes: Seq<u8>, clock: usize, neg: usize,
+    word: usize, trial: usize, guard: usize, inc: usize, reader: usize, board: usize,
+    p: Plain, x: Words, a: u64, b: u64, count: u64) -> (entry: Plain)
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        calls(fs, p, trial),
+        p.x == Words::Put(count, Box::new(Words::Put(b, Box::new(Words::Put(a, Box::new(x)))))),
+    ensures ({
+        let l = seq![a, b, count, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        &&& entry == inner(p, trial, x, 0, Words::Empty, l, 3)
+        &&& entry.l.len() == 14
+        &&& forall |i: int| 3 <= i < 14 ==> #[trigger] entry.l[i] == 0
+        &&& 0 <= entry.depth && entry.depth + trial < 128
+        &&& p.turn(fs, bytes) == Turn::Go(entry)
+        &&& p.run(fs, bytes, 1) == Turn::Go(entry)
+        &&& fs[trial as int].code@[177].kind == Finish
+    }),
+{
+    reveal(clock_graph);
+    reveal(trial_graph);
+    reveal(trial_start_code);
+    reveal(proper_scan_code);
+    let args = seq![a, b, count];
+    let l = seq![a, b, count, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert(top(p.x, 3) == Some((args, x))) by {
+        reveal_with_fuel(top, 4);
+        assert(top(p.x, 3)->Some_0.0 =~= args);
+    }
+    let entry = enter(fs, bytes, p, x, trial, args, l);
+    assert(entry.depth + trial <= p.depth + p.id);
+    goes_walks(fs, bytes, p, 1, entry);
+    walks_run(fs, bytes, p, 1, entry);
+    assert(p.turn(fs, bytes) == Turn::Go(entry)) by { reveal_with_fuel(goes, 2); }
+    entry
 }
 
 /// The original clock_trials frame reaches its first return with its caller saved.
@@ -2875,34 +3049,37 @@ pub(super) proof fn trial_call_returns(fs: Seq<Function>, bytes: Seq<u8>,
             (steps - 2) as nat, p.depth + 1, trial, -1)
         &&& p.run(fs, bytes, (steps - 1) as nat) == Turn::Go(cut)
         &&& p.run(fs, bytes, steps) == Turn::Go(q)
+        &&& (count < 4 ==> p.safe(fs, bytes, steps))
         &&& cut.id == trial && cut.depth == p.depth + 1
         &&& (cut.pc == 121 && at(fs, cut, 0) == Return || cut.pc == 177 && at(fs, cut, 0) == Finish)
         &&& cut.turn(fs, bytes) == Turn::Go(q)
         &&& q.x is Put && q == gave(p, q.x->Put_0, x, q.paid)
+        &&& count < 4 && crate::native_k5::divisions(a, b) == count
+            ==> q.paid - p.paid <= 3 + short_trial_budget(a, b, count)
+                && q.paid - p.paid <= 16647
     }),
 {
-    reveal(clock_graph);
-    reveal(trial_graph);
-    reveal(trial_start_code);
-    reveal(proper_scan_code);
-    let args = seq![a, b, count];
-    let l = seq![a, b, count, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    assert(top(p.x, 3) == Some((args, x))) by {
-        reveal_with_fuel(top, 4);
-        assert(top(p.x, 3)->Some_0.0 =~= args);
-    }
-    let entry = enter(fs, bytes, p, x, trial, args, l);
-    assert(entry.depth + trial <= p.depth + p.id);
+    let entry = trial_real_entry(fs, bytes, clock, neg, word, trial, guard, inc, reader, board,
+        p, x, a, b, count);
     let shadow = Plain { rest: super::fence::stopping_parent(entry.rest, 0, trial, 177), ..entry };
     let (shadow_cut, end, steps) =
         trial_body_returns(fs, bytes, ops, clock, neg, word, trial, guard, inc, reader, board, shadow);
     let (cut, q) = super::fence::first_return_from_shadow(fs, bytes, entry, 177, steps, end);
     assert(shadow_cut == (Plain { rest: super::fence::stopping_parent(cut.rest, 0, trial, 177), ..cut }));
-    goes_walks(fs, bytes, p, 1, entry);
-    walks_run(fs, bytes, p, 1, entry);
-    assert(p.turn(fs, bytes) == Turn::Go(entry)) by { reveal_with_fuel(goes, 2); }
     p.chain(fs, bytes, 1, entry, (steps - 1) as nat);
     p.chain(fs, bytes, 1, entry, steps);
+    if count < 4 {
+        assert(goes(fs, bytes, p, 1, entry)) by {
+            reveal_with_fuel(goes, 2);
+            assert(at(fs, p, 0) == Call(trial));
+        }
+        goes_walks(fs, bytes, p, 1, entry);
+        walks_run(fs, bytes, p, 1, entry);
+        safe_chain(fs, bytes, p, 1, entry, steps);
+    }
+    if count < 4 && crate::native_k5::divisions(a, b) == count {
+        short_trial_budget_bound(a, b, count);
+    }
     (cut, q, 1 + steps)
 }
 
@@ -2926,6 +3103,9 @@ pub(super) proof fn trial_call_fuel(fs: Seq<Function>, bytes: Seq<u8>,
         &&& (cut.pc == 121 && at(fs, cut, 0) == Return || cut.pc == 177 && at(fs, cut, 0) == Finish)
         &&& cut.turn(fs, bytes) == Turn::Go(q)
         &&& q.x is Put && q == gave(p, q.x->Put_0, x, q.paid)
+        &&& count < 4 && crate::native_k5::divisions(a, b) == count
+            ==> q.paid - p.paid <= 3 + short_trial_budget(a, b, count)
+                && q.paid - p.paid <= 16647
         &&& match unpaid {
             None => q.paid <= total && super::replay_link::mode_surely(fs, bytes, total, m, p, n),
             Some((k, before, after)) => {
@@ -2934,6 +3114,13 @@ pub(super) proof fn trial_call_fuel(fs: Seq<Function>, bytes: Seq<u8>,
                 &&& before.turn(fs, bytes) == Turn::Go(after)
                 &&& before.paid <= total < after.paid
                 &&& super::replay_link::mode_surely(fs, bytes, total, m, p, k)
+                &&& forall |before_vm: super::replay_link::ModeMachine,
+                    after_vm: super::replay_link::ModeMachine, answer: super::replay_link::ModeAnswer|
+                    #[trigger] super::replay_link::mode_host(fs, bytes, before_vm, after_vm, answer)
+                    && super::replay_link::mode_poised(fs, total, before_vm, before)
+                    && super::replay_link::scalar_fuel_edge(at(fs, before, 0))
+                    ==> answer == (super::replay_link::ModeAnswer {
+                        told: super::replay_link::Answer::Stopped, fault: None })
                 &&& forall |i: nat| i <= k ==> {
                     let step = #[trigger] p.run(fs, bytes, i);
                     &&& step is Go && step->Go_0.paid <= total
@@ -2945,7 +3132,2070 @@ pub(super) proof fn trial_call_fuel(fs: Seq<Function>, bytes: Seq<u8>,
     let (cut, q, n) = trial_call_returns(fs, bytes, ops, clock, neg, word, trial, guard,
         inc, reader, board, p, x, a, b, count);
     let unpaid = super::replay_link::mode_funded_call(fs, bytes, total, m, p, n, q);
+    if let Some((_, before, after)) = unpaid {
+        assert forall |before_vm: super::replay_link::ModeMachine,
+            after_vm: super::replay_link::ModeMachine, answer: super::replay_link::ModeAnswer|
+            #[trigger] super::replay_link::mode_host(fs, bytes, before_vm, after_vm, answer)
+            && super::replay_link::mode_poised(fs, total, before_vm, before)
+            && super::replay_link::scalar_fuel_edge(at(fs, before, 0))
+            implies answer == (super::replay_link::ModeAnswer {
+                told: super::replay_link::Answer::Stopped, fault: None }) by {
+            super::replay_link::mode_unfunded_scalar(fs, bytes, total, before_vm, after_vm, before, after, answer);
+        }
+    }
     (cut, q, n, unpaid)
+}
+
+/// Execute the actual count test and operand loads before the trial call.
+#[verifier::spinoff_prover]
+proof fn short_board_trial_entry(fs: Seq<Function>, bytes: Seq<u8>, trial: usize, guard: usize,
+    neg: usize, p: Plain) -> (call: Plain)
+    requires select_clock_code(fs, p.id, trial, guard, neg), p.pc == 47,
+        p.l.len() == 15, p.x == Words::Empty, p.l[11] < 4, 0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let args = Words::Put(p.l[11], Box::new(Words::Put(p.l[1],
+            Box::new(Words::Put(p.l[0], Box::new(Words::Empty))))));
+        &&& p.run(fs, bytes, 7) == Turn::Go(call)
+        &&& p.safe(fs, bytes, 7)
+        &&& call == (Plain { pc: 54, x: args, paid: p.paid + 10, ..p })
+        &&& calls(fs, call, trial)
+    }),
+{
+    reveal(select_clock_code);
+    let cmp = binary_by(fs, bytes, p, 11, 28, 11);
+    let start = branch(fs, bytes, cmp, 57, 1, Words::Empty);
+    let a = load(fs, bytes, start, 0);
+    let b = load(fs, bytes, a, 1);
+    let call = load(fs, bytes, b, 11);
+    goes_on(fs, bytes, p, 3, cmp, 1, start);
+    goes_on(fs, bytes, p, 4, start, 1, a);
+    goes_on(fs, bytes, p, 5, a, 1, b);
+    goes_on(fs, bytes, p, 6, b, 1, call);
+    goes_walks(fs, bytes, p, 7, call);
+    walks_run(fs, bytes, p, 7, call);
+    call
+}
+
+/// The board's short trial stage charges exactly the original call plus
+/// the selector edges and stores the returned mask in the original frame.
+#[verifier::spinoff_prover]
+pub(super) proof fn short_board_trial(fs: Seq<Function>, bytes: Seq<u8>,
+    ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
+    guard: usize, inc: usize, reader: usize, board: usize, p: Plain) -> (out: (Plain, nat))
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        crate::procedure::valid_program(fs, ops), p.id == clock, p.pc == 47,
+        p.l.len() == 15, p.x == Words::Empty, 0 <= p.depth, p.depth + p.id < 128,
+        p.l[11] < 4, crate::native_k5::divisions(p.l[0], p.l[1]) == p.l[11],
+    ensures ({
+        let (q, steps) = out;
+        &&& steps > 9 && p.run(fs, bytes, steps) == Turn::Go(q)
+        &&& p.safe(fs, bytes, steps)
+        &&& q == (Plain { pc: 60, l: p.l.update(8, q.l[8]), paid: q.paid, ..p })
+        &&& q.paid - p.paid <= 16658
+    }),
+{
+    reveal(clock_graph);
+    let call = short_board_trial_entry(fs, bytes, trial, guard, neg, p);
+    let (_, resumed, n) = trial_call_returns(fs, bytes, ops, clock, neg, word, trial, guard,
+        inc, reader, board, call, Words::Empty, p.l[0], p.l[1], p.l[11]);
+    let mask = resumed.x->Put_0;
+    reveal(select_clock_code);
+    let saved = store(fs, bytes, resumed, 8, mask, Words::Empty);
+    let q = stepped(fs, bytes, saved);
+    goes_on(fs, bytes, resumed, 1, saved, 1, q);
+    goes_walks(fs, bytes, resumed, 2, q);
+    walks_run(fs, bytes, resumed, 2, q);
+    p.chain(fs, bytes, 7, call, n);
+    p.chain(fs, bytes, 7 + n, resumed, 2);
+    safe_chain(fs, bytes, p, 7, call, n);
+    safe_chain(fs, bytes, p, 7 + n, resumed, 2);
+    (q, 9 + n)
+}
+
+/// The ordinary mode consumes the same board trial if its budget covers it.
+pub(super) proof fn short_board_trial_funded(fs: Seq<Function>, bytes: Seq<u8>,
+    ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
+    guard: usize, inc: usize, reader: usize, board: usize, p: Plain,
+    m: super::replay_link::ModeMachine, total: int) -> (out: (Plain, nat))
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        crate::procedure::valid_program(fs, ops), p.id == clock, p.pc == 47,
+        p.l.len() == 15, p.x == Words::Empty, 0 <= p.depth, p.depth + p.id < 128,
+        p.l[11] < 4, crate::native_k5::divisions(p.l[0], p.l[1]) == p.l[11],
+        super::replay_link::mode_poised(fs, total, m, p), p.paid + 16658 <= total,
+    ensures ({
+        let (q, steps) = out;
+        &&& steps > 9 && p.run(fs, bytes, steps) == Turn::Go(q)
+        &&& q == (Plain { pc: 60, l: p.l.update(8, q.l[8]), paid: q.paid, ..p })
+        &&& q.paid - p.paid <= 16658
+        &&& super::replay_link::mode_surely(fs, bytes, total, m, p, steps)
+    }),
+{
+    let (q, n) = short_board_trial(fs, bytes, ops, clock, neg, word, trial, guard, inc, reader, board, p);
+    let pfx = super::replay_link::mode_funded_call(fs, bytes, total, m, p, n, q);
+    assert(pfx is None);
+    (q, n)
+}
+
+/// Use the visited slot calls from the same observed PC47-to-PC60 run
+/// to identify the bits in the mask actually stored by the selector.
+#[verifier::spinoff_prover]
+pub(super) proof fn short_board_trial_mask_on_trace(fs: Seq<Function>, bytes: Seq<u8>, total: int,
+    clock: usize, trial: usize, guard: usize, neg: usize, select: ClockSelect,
+    p: Plain, q: Plain, v: Seq<ModeMachine>, answers: Seq<ModeAnswer>)
+    requires select_clock_code(fs, clock, trial, guard, neg), select.trial_steps(fs, clock, trial),
+        trial_graph(fs, trial, neg, called_at(fs, trial, 75),
+            called_at(fs, trial, 146), called_at(fs, trial, 156)),
+        select.child_visits(fs, trial, neg),
+        p.id == clock && p.pc == 47 && p.l.len() == 15 && p.l[11] == 3,
+        crate::native_k5::divisions(p.l[0], p.l[1]) == 3,
+        q.id == clock && q.pc == 60 && q.h == p.h && q.used == p.used,
+        p.run(fs, bytes, answers.len()) == Turn::Go(q) && p.safe(fs, bytes, answers.len()),
+        q.paid <= total && q.h.len() <= 2_000_001,
+        v.len() == answers.len() + 1 && mode_poised(fs, total, v[0], p),
+        forall |i: int| 0 <= i < answers.len() ==> #[trigger] mode_host(fs, bytes, v[i], v[i + 1], answers[i]),
+        ({
+            let start = select.start().active;
+            let stop = select.code.at[60].active;
+            let m = v[0];
+            let z = v[answers.len() as int];
+            &&& m.id == start.id && m.vm == start.vm && m.slots == start.slots
+            &&& z.id == stop.id && z.vm == stop.vm && z.slots == stop.slots
+        }),
+    ensures q.l[8] == select.trial_mask(),
+        forall |slot: u64| 8 <= slot < 16 ==>
+            #[trigger] slot_set(q.l[8], slot) == chain_seen(p.l[0], p.l[1], slot),
+{
+    let n = answers.len();
+    super::replay_link::poised_live(fs, total, v[0], p);
+    mode_exact_paid_prefix(fs, bytes, total, p, n, n, q, v, answers);
+    let a = v[0];
+    let b = v[n as int];
+    assert(super::replay_link::valued(a.slots, p.l));
+    assert(super::replay_link::valued(b.slots, q.l));
+    let l = select.start().active.slots;
+    assert(l.len() == 15 && l[0].value == p.l[0] && l[1].value == p.l[1] && l[11].value == 3);
+    select.trials(fs, clock, trial, guard, neg);
+    assert(select.code.at[60].active.slots[8].value == q.l[8]);
+    select.record_visits(fs, trial, neg);
+    reveal(ClockSelect::recorded);
+    let used = called_at(fs, trial, 75);
+    let slots = called_at(fs, trial, 146);
+    let hard = called_at(fs, trial, 156);
+    let (start, scan, rest) = choose |start: TrialStart, scan: FinalScan, rest: ProperScan|
+        #[trigger] scan.trial_path(fs, trial, neg, used, slots, hard, start, select, rest);
+    assert forall |slot: u64| 8 <= slot < 16 implies
+        #[trigger] slot_set(q.l[8], slot) == chain_seen(p.l[0], p.l[1], slot) by {
+        scan.exact_slot(fs, clock, trial, guard, neg, used, slots, hard, start, select, rest, slot);
+    }
+}
+
+/// Each observed edge preserves the stack below both frame bases.
+#[verifier::spinoff_prover]
+proof fn ordinary_slot_stack_edge(fs: Seq<Function>, bytes: Seq<u8>, a: RowPoint, b: RowPoint, base: nat)
+    requires a.vm_step(fs, bytes, b),
+        base <= a.active.vm.frame.base && base <= b.active.vm.frame.base,
+        a.active.vm.frame.base <= a.active.vm.stack.len(),
+        b.active.vm.frame.base <= b.active.vm.stack.len(),
+        matches!(a.active.kind(fs), Kind::Return | Kind::Finish) ==>
+            a.callers.len() > 0 && a.callers.last().kind(fs) is Call,
+    ensures crate::control::frame_prefix(a.active.vm.stack, b.active.vm.stack, base),
+{
+    let x = a.active.vm;
+    let y = b.active.vm;
+    let k = a.active.kind(fs);
+    match k {
+        Kind::Call(_) => {
+            assert(a.call(fs, b));
+            assert(y.stack == x.stack.take(y.frame.base as int));
+        },
+        Kind::Return | Kind::Finish => {
+            assert(a.resume(fs, b));
+            assert(y.stack == x.stack);
+        },
+        Kind::Local(_) | Kind::Op(_) | Kind::Text { .. } => {
+            assert(k != Kind::Op(23));
+            a.launch_vm_data(fs, bytes, b);
+            let r = a.dispatch_input(fs, b);
+            let (take, _, _) = crate::procedure::data_cost(k, PRIMITIVES@).unwrap();
+            let left = x.stack.len() - take;
+            assert(r.stack == y.stack && base <= left);
+            if crate::procedure::buffer_kind(k) {
+                assert(crate::procedure::can_invoke(k, PRIMITIVES@,
+                    a.heaps.last().words().len() as usize, x.frame.base, x.stack, x.fuel));
+                let result = choose |result| #[trigger] buffer_completion(k, bytes, &a.heaps.last(),
+                    &b.heaps.last(), x.stack, y.stack, x.fuel, y.fuel, result, Ok(()));
+                assert(buffer_completion(k, bytes, &a.heaps.last(), &b.heaps.last(), x.stack,
+                    y.stack, x.fuel, y.fuel, result, Ok(())));
+            }
+            assert(y.stack.take(left) =~= x.stack.take(left));
+            shorter_prefix(x.stack, y.stack, left as nat, base);
+        },
+        _ => {
+            if k is If {
+                assert(x.frame.base < x.stack.len());
+                assert(y.stack =~= x.stack.drop_last());
+            } else {
+                assert(y.stack == x.stack);
+            }
+        },
+    }
+    assert(y.stack.take(base as int) =~= x.stack.take(base as int));
+}
+
+/// Preserve the original child input across the actual nested calls.
+/// The heap history stays equal when the observed interval has no buffer step.
+#[verifier::spinoff_prover]
+proof fn ordinary_slot_child_context(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    first: int, last: int)
+    requires vm_prefix(fs, bytes, v), 0 <= first <= last < v.len(),
+        forall |i: int| first <= i <= last ==> v[first].callers.len() <= (#[trigger] v[i]).callers.len(),
+    ensures ({
+        let d = v[first].callers.len();
+        let base = v[first].active.vm.frame.base as nat;
+        &&& base <= v[last].active.vm.frame.base
+        &&& crate::control::frame_prefix(v[first].active.vm.stack, v[last].active.vm.stack, base)
+        &&& forall |j: int| d <= j < v[last].callers.len() ==> base <= (#[trigger] v[last].callers[j]).vm.frame.base
+        &&& v[first].heaps.len() <= v[last].heaps.len()
+        &&& (v[last].heaps == v[first].heaps <==>
+            forall |j: int| first <= j < last ==> !crate::procedure::buffer_kind((#[trigger] v[j]).active.kind(fs)))
+    }),
+    decreases last - first,
+{
+    let d = v[first].callers.len();
+    let base = v[first].active.vm.frame.base as nat;
+    vm_project(fs, bytes, v, last as nat);
+    if first < last {
+        let i = last - 1;
+        ordinary_slot_child_context(fs, bytes, v, first, i);
+        vm_project(fs, bytes, v, i as nat);
+        let a = v[i];
+        let b = v[last];
+        let k = a.active.kind(fs);
+        assert(a.vm_step(fs, bytes, b));
+        match k {
+            Kind::Call(_) => {
+                assert(b.callers == a.callers.push(a.active));
+                assert(a.active.vm.frame.base <= b.active.vm.frame.base);
+            },
+            Kind::Return | Kind::Finish => {
+                assert(b.callers == a.callers.drop_last());
+                assert(d <= a.callers.len() - 1);
+                assert(b.active.vm.frame.base == a.callers.last().vm.frame.base);
+                vm_trace(fs, v, i as nat).nested_progress(fs, bytes, i as nat);
+                assert(a.active.linked(fs, a.callers, v[0].active));
+            },
+            Kind::Local(_) | Kind::Op(_) | Kind::Text { .. } => {
+                assert(k != Kind::Op(23));
+                a.launch_vm_data(fs, bytes, b);
+                assert(b.callers == a.callers && b.active.vm.frame.base == a.active.vm.frame.base);
+                assert(!crate::procedure::buffer_kind(k) ==> a.heaps == b.heaps);
+            },
+            _ => {
+                assert(b.callers == a.callers && b.active.vm.frame.base == a.active.vm.frame.base);
+            },
+        }
+        assert forall |j: int| d <= j < b.callers.len() implies
+            base <= (#[trigger] b.callers[j]).vm.frame.base by {
+            if j < a.callers.len() {
+                assert(b.callers[j] == a.callers[j]);
+            } else {
+                assert(b.callers[j] == a.active);
+            }
+        }
+        ordinary_slot_stack_edge(fs, bytes, a, b, base);
+    }
+}
+
+proof fn ordinary_slot_graph_frame(fs: Seq<Function>, slots: usize, reachable: Seq<bool>, a: RowFrame)
+    requires ordinary_slot_call_graph(fs, slots, reachable), ordinary_slot_member(reachable, a.id),
+        a.id < fs.len(), a.vm.frame.pc < fs[a.id as int].code@.len(),
+    ensures ({
+        let op = a.kind(fs);
+        let code = fs[a.id as int].code@;
+        let pc = a.vm.frame.pc as int;
+        &&& match op {
+            Kind::Call(child) => ordinary_slot_member(reachable, child),
+            _ => true,
+        }
+        &&& crate::procedure::buffer_kind(op) ==>
+            op is Text && pc + 1 < code.len() && code[pc + 1].kind == Kind::Op(23)
+    }),
+{
+    reveal(ordinary_slot_call_graph);
+    assert(slot_child_code(fs, a.id as int, reachable));
+    assert(slot_child_ok(fs[a.id as int].code@, a.vm.frame.pc as int, reachable));
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_slot_graph_active(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    first: int, last: int, slots: usize, reachable: Seq<bool>)
+    requires vm_prefix(fs, bytes, v), ordinary_slot_call_graph(fs, slots, reachable),
+        0 <= first <= last < v.len(), v[first].active.id == slots,
+        forall |i: int| first <= i <= last ==> v[first].callers.len() <= (#[trigger] v[i]).callers.len(),
+    ensures ordinary_slot_member(reachable, v[last].active.id),
+        forall |j: int| v[first].callers.len() <= j < v[last].callers.len() ==>
+            ordinary_slot_member(reachable, (#[trigger] v[last].callers[j]).id),
+    decreases last - first,
+{
+    reveal(ordinary_slot_call_graph);
+    if first < last {
+        let i = last - 1;
+        let a = v[i];
+        let b = v[last];
+        let depth = v[first].callers.len();
+        ordinary_slot_graph_active(fs, bytes, v, first, i, slots, reachable);
+        vm_project(fs, bytes, v, i as nat);
+        vm_trace(fs, v, i as nat).nested_progress(fs, bytes, i as nat);
+        assert(a.active.linked(fs, a.callers, v[0].active));
+        ordinary_slot_graph_frame(fs, slots, reachable, a.active);
+        RowTrace::launch_vm_step(fs, bytes, v, i);
+        match a.active.kind(fs) {
+            Kind::Call(child) => {
+                assert(b.active.id == child && a.call(fs, b));
+            },
+            Kind::Return | Kind::Finish => {
+                assert(a.resume(fs, b) && a.callers.len() - 1 >= depth);
+                assert(ordinary_slot_member(reachable, a.callers.last().id));
+            },
+            _ => {},
+        }
+        assert forall |j: int| depth <= j < b.callers.len() implies
+            ordinary_slot_member(reachable, (#[trigger] b.callers[j]).id) by {
+            if j < a.callers.len() {
+                assert(b.callers[j] == a.callers[j]);
+            } else {
+                assert(b.callers[j] == a.active);
+            }
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_slot_graph_no_buffer(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    first: int, last: int, slots: usize, reachable: Seq<bool>)
+    requires vm_prefix(fs, bytes, v), ordinary_slot_call_graph(fs, slots, reachable),
+        0 <= first <= last < v.len(), v[first].active.id == slots,
+        matches!(v.index(last).active.kind(fs), Kind::Return | Kind::Finish),
+        forall |i: int| first <= i <= last ==> v[first].callers.len() <= (#[trigger] v[i]).callers.len(),
+    ensures forall |i: int| first <= i < last ==>
+        !crate::procedure::buffer_kind((#[trigger] v[i]).active.kind(fs)),
+{
+    assert forall |i: int| first <= i < last implies
+        !crate::procedure::buffer_kind((#[trigger] v[i]).active.kind(fs)) by {
+        let a = v[i];
+        let b = v[i + 1];
+        if crate::procedure::buffer_kind(a.active.kind(fs)) {
+            ordinary_slot_graph_active(fs, bytes, v, first, i, slots, reachable);
+            vm_project(fs, bytes, v, i as nat);
+            vm_trace(fs, v, i as nat).nested_progress(fs, bytes, i as nat);
+            assert(a.active.linked(fs, a.callers, v[0].active));
+            ordinary_slot_graph_frame(fs, slots, reachable, a.active);
+            RowTrace::launch_vm_step(fs, bytes, v, i);
+            a.launch_vm_data(fs, bytes, b);
+            assert(b.active.kind(fs) == Kind::Op(23));
+            if i + 1 < last {
+                RowTrace::launch_vm_step(fs, bytes, v, i + 1);
+            }
+        }
+    }
+}
+
+/// Recover the short slot call and its mask store from an ordinary
+/// execution. The return index is selected by saved frame depth.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_short_slot_return(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    start: int, limit: int, trial: usize, slots: usize, hard: usize) -> (back: int)
+    requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        trial_dispatch_code(fs, trial, slots, hard),
+        0 <= start <= limit < path.v.len(),
+        ({
+            let a = path.v[start];
+            let end = path.v[limit];
+            &&& a.active.id == trial && a.active.vm.frame.pc == 142
+            &&& a.active.slots.len() == 14
+            &&& end.callers.len() <= a.callers.len()
+            &&& matches!(end.active.kind(fs), Kind::Return | Kind::Finish)
+        }),
+    ensures ({
+        let v = path.v;
+        let call = start + 4;
+        let a = v[start];
+        let c = v[call];
+        let entered = v[call + 1];
+        let exit = v[back - 1];
+        let resumed = v[back];
+        let saved = v[back + 1];
+        let l = a.active.slots;
+        &&& call + 1 < back < limit
+        &&& RowTrace::ordinary_shallower(v, call + 1).index_of_first(true) == Some(back - call - 1)
+        &&& string_local(fs, trial, v[start], v[start + 1])
+        &&& string_local(fs, trial, v[start + 1], v[start + 2])
+        &&& string_local(fs, trial, v[start + 2], v[start + 3])
+        &&& string_local(fs, trial, v[start + 3], c)
+        &&& c.active.id == trial && c.active.vm.frame.pc == 146 && c.callers == a.callers
+        &&& c.active.slots == l && c.heaps == a.heaps
+        &&& c.active.vm.stack == a.active.vm.stack.push(l[8]).push(l[0]).push(l[1]).push(l[9])
+        &&& c.active.vm.fuel + 4 == a.active.vm.fuel
+        &&& c.call(fs, entered) && entered.active.id == slots && entered.active.vm.frame.pc == 0
+        &&& entered.active.slots.take(4) == seq![l[8], l[0], l[1], l[9]]
+        &&& entered.active.vm.stack == a.active.vm.stack && entered.heaps == c.heaps
+        &&& entered.active.vm.fuel + 8 == a.active.vm.fuel
+        &&& path.seg[start] == path.seg[call] && path.seg[call] == path.seg[call + 1]
+        &&& exit.active.id == slots && exit.callers == c.callers.push(c.active)
+        &&& exit.callers == entered.callers
+        &&& (forall |j: int| call + 1 <= j < back ==>
+            entered.callers.len() <= (#[trigger] v[j]).callers.len())
+        &&& exit.active.vm.frame.base == entered.active.vm.frame.base
+        &&& exit.active.vm.frame.depth == entered.active.vm.frame.depth
+        &&& exit.active.vm.stack == entered.active.vm.stack.push(exit.active.vm.stack.last())
+        &&& (forall |j: int| call + 1 <= j < back - 1 ==>
+            !crate::procedure::buffer_kind((#[trigger] v[j]).active.kind(fs)))
+            ==> exit.heaps == entered.heaps
+        &&& exit.resume(fs, resumed) && exit.heaps == resumed.heaps
+        &&& exit.active.vm.fuel <= entered.active.vm.fuel
+        &&& resumed.active.id == trial && resumed.active.vm.frame.pc == 147 && resumed.callers == a.callers
+        &&& resumed.active.slots == l && resumed.active.vm.stack == exit.active.vm.stack
+        &&& resumed.active.vm.fuel == exit.active.vm.fuel
+        &&& string_local(fs, trial, resumed, saved) && saved.active.vm.frame.pc == 148
+        &&& saved.active.slots == l.update(8, exit.active.vm.stack.last())
+        &&& saved.active.vm.stack == a.active.vm.stack
+        &&& saved.active.vm.fuel + 1 == exit.active.vm.fuel
+        &&& path.seg[back - 1] == path.seg[back] && path.seg[back] == path.seg[back + 1]
+    }),
+{
+    let v = path.v;
+    let a = v[start];
+    let l = a.active.slots;
+    let id = trial as int;
+    assert(fs[id].code@[142].kind == Kind::Local(Get(8))
+        && fs[id].code@[143].kind == Kind::Local(Get(0))
+        && fs[id].code@[144].kind == Kind::Local(Get(1))
+        && fs[id].code@[145].kind == Kind::Local(Get(9))
+        && fs[id].code@[146].kind == Kind::Call(slots)
+        && fs[id].code@[147].kind == Kind::Local(Set(8))
+        && fs[slots as int].args == 4
+        && fs[id].code@.len() > 159) by { reveal(trial_dispatch_code); }
+    RowTrace::parse_recover_line_local(fs, bytes, v, start, limit);
+    assert(v[start + 1].active.vm.frame.pc == 143);
+    RowTrace::parse_recover_line_local(fs, bytes, v, start + 1, limit);
+    assert(v[start + 2].active.vm.frame.pc == 144);
+    RowTrace::parse_recover_line_local(fs, bytes, v, start + 2, limit);
+    assert(v[start + 3].active.vm.frame.pc == 145);
+    RowTrace::parse_recover_line_local(fs, bytes, v, start + 3, limit);
+    let i = start + 4;
+    let c = v[i];
+    assert(c.active.vm.frame.pc == 146 && c.active.kind(fs) == Kind::Call(slots));
+    assert(i < limit);
+    let back = RowTrace::ordinary_walk_call_return(fs, bytes, v, i, limit);
+    let entered = v[i + 1];
+    let exit = v[back - 1];
+    let resumed = v[back];
+    assert(entered.active.slots.take(4) =~= seq![l[8], l[0], l[1], l[9]]);
+    let last = (back - 1) as nat;
+    vm_project(fs, bytes, v, last);
+    let prefix = vm_trace(fs, v, last);
+    prefix.nested_progress(fs, bytes, last);
+    assert(exit.active.linked(fs, exit.callers, v[0].active));
+    assert(exit.callers.last() == c.active);
+    assert(exit.active.id == slots);
+    assert(exit.active.vm.frame.base == entered.active.vm.frame.base);
+    assert(exit.active.vm.frame.depth == entered.active.vm.frame.depth) by {
+        vm_project(fs, bytes, v, (i + 1) as nat);
+        assert(exit.callers == entered.callers);
+    }
+    assert forall |j: int| i + 1 <= j <= back - 1 implies
+        entered.callers.len() <= (#[trigger] v[j]).callers.len() by {
+        assert(entered.callers.len() == c.callers.len() + 1);
+    }
+    ordinary_slot_child_context(fs, bytes, v, i + 1, back - 1);
+    assert(step_result::<()>(fs, slots as int, exit.active.vm, exit.active.vm, Ok(ReplayProgress::Returned)));
+    assert(exit.active.vm.stack.len() == exit.active.vm.frame.base + 1);
+    assert(entered.active.vm.frame.base == entered.active.vm.stack.len());
+    assert(exit.active.vm.stack.take(exit.active.vm.frame.base as int) == entered.active.vm.stack);
+    assert(exit.active.vm.stack =~= entered.active.vm.stack.push(exit.active.vm.stack.last()));
+    RowTrace::ordinary_parse_fuel(fs, bytes, v, i + 1, back - 1);
+    assert(resumed.active.vm.stack == exit.active.vm.stack && resumed.active.vm.fuel == exit.active.vm.fuel);
+    RowTrace::parse_recover_line_local(fs, bytes, v, back, limit);
+    let seg = path.seg;
+    assert forall |k: int| start <= k < i + 1 implies #[trigger] seg[k] == seg[k + 1] by {
+        assert(RowTrace::ordinary_operation(fs, bytes, v[k], v[k + 1], seg[k], seg[k + 1]));
+    }
+    assert(RowTrace::ordinary_operation(fs, bytes, exit, resumed, seg[back - 1], seg[back]));
+    assert(RowTrace::ordinary_operation(fs, bytes, resumed, v[back + 1], seg[back], seg[back + 1]));
+    back
+}
+
+/// Project a local or numeric instruction onto the same ordinary edge.
+#[verifier::spinoff_prover]
+proof fn ordinary_trial_operand(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath, i: int)
+    requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        0 <= i < path.v.len() - 1,
+        matches!(path.v.index(i).active.kind(fs), Kind::Local(_) | Kind::Op(0..=11)),
+    ensures ({
+        let a = path.v[i];
+        let b = path.v[i + 1];
+        &&& b.active.id == a.active.id && b.active.vm.frame.pc == a.active.vm.frame.pc + 1
+        &&& match a.active.kind(fs) {
+            Kind::Local(_) => string_local(fs, a.active.id, a, b),
+            Kind::Op(_) => a.heaps == b.heaps && a.callers == b.callers
+                && a.active.slots == b.active.slots && blank_op(fs, a.active.id, a.active.vm, b.active.vm),
+            _ => false,
+        }
+    }),
+{
+    let a = path.v[i];
+    let b = path.v[i + 1];
+    let k = a.active.kind(fs);
+    RowTrace::launch_vm_step(fs, bytes, path.v, i);
+    if let Kind::Op(op) = k {
+        RowTrace::ordinary_operation_on(fs, bytes, path.v, path.seg, i);
+        assert(record_result(k, a.active.vm, b.active.vm, &path.seg[i], &path.seg[i + 1]));
+        RowTrace::launch_vm_numeric(fs, bytes, a, b, op);
+        reveal(blank_op);
+    } else {
+        a.launch_vm_data(fs, bytes, b);
+    }
+}
+
+/// Locate the short dispatch by the comparison made in the active frame.
+#[verifier::spinoff_prover]
+proof fn ordinary_trial_short_head(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, trial: usize, slots: usize, hard: usize)
+    requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        trial_dispatch_code(fs, trial, slots, hard),
+        0 <= first <= limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        path.v[first].active.id == trial, path.v[first].active.vm.frame.pc == 138,
+        path.v[first].active.slots.len() == 14, path.v[first].active.slots[2].value < 4,
+    ensures first + 4 <= limit,
+        ({
+            let v = path.v;
+            &&& string_local(fs, trial, v[first], v[first + 1])
+            &&& string_local(fs, trial, v[first + 1], v[first + 2])
+            &&& blank_op(fs, trial, v[first + 2].active.vm, v[first + 3].active.vm)
+            &&& v[first + 2].heaps == v[first + 3].heaps
+            &&& v[first + 2].callers == v[first + 3].callers
+            &&& v[first + 2].active.slots == v[first + 3].active.slots
+            &&& v[first + 2].active.id == trial && v[first + 3].active.id == trial
+            &&& v[first + 3].active.vm.stack.last().value != 0
+            &&& string_dispatch(fs, trial, v[first + 3], v[first + 4])
+            &&& v[first + 4].active.id == trial && v[first + 4].active.vm.frame.pc == 142
+            &&& v[first + 4].active.slots == v[first].active.slots
+            &&& v[first + 4].callers == v[first].callers
+        }),
+{
+    reveal(trial_dispatch_code);
+    let v = path.v;
+    let a = v[first];
+    let c = fs[trial as int].code@;
+    assert(c[138].kind == L(Get(2)) && c[139].kind == L(Push(4)) && c[140].kind == Op(11)
+        && c[141].kind == If(153));
+    RowTrace::parse_recover_line_local(fs, bytes, v, first, limit);
+    RowTrace::parse_recover_line_local(fs, bytes, v, first + 1, limit);
+    assert(first + 2 < limit);
+    ordinary_trial_operand(fs, bytes, path, first + 2);
+    let n = v[first + 2];
+    let test = v[first + 3];
+    assert(n.active.vm.stack == a.active.vm.stack.push(a.active.slots[2]).push(arg(4)));
+    reveal(blank_op);
+    assert(crate::audit_rules::word_result(11, a.active.slots[2].value, 4, test.active.vm.stack.last().value));
+    RowTrace::parse_recover_line_control(fs, bytes, v, first + 3, limit);
+}
+
+/// Follow the caller from the actual restored frame to the end of its short branch.
+#[verifier::spinoff_prover]
+proof fn ordinary_trial_short_tail(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    back: int, limit: int, trial: usize, slots: usize, hard: usize)
+    requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        trial_dispatch_code(fs, trial, slots, hard),
+        0 <= back <= limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        path.v[back].active.id == trial, path.v[back].active.vm.frame.pc == 147,
+    ensures back + 6 <= limit,
+        ({
+            let v = path.v;
+            &&& string_local(fs, trial, v[back], v[back + 1])
+            &&& string_local(fs, trial, v[back + 1], v[back + 2])
+            &&& string_local(fs, trial, v[back + 2], v[back + 3])
+            &&& blank_op(fs, trial, v[back + 3].active.vm, v[back + 4].active.vm)
+            &&& v[back + 3].heaps == v[back + 4].heaps
+            &&& v[back + 3].callers == v[back + 4].callers
+            &&& v[back + 3].active.slots == v[back + 4].active.slots
+            &&& v[back + 3].active.id == trial && v[back + 4].active.id == trial
+            &&& string_local(fs, trial, v[back + 4], v[back + 5])
+            &&& string_dispatch(fs, trial, v[back + 5], v[back + 6])
+            &&& v[back + 6].active.vm.frame.pc == 159
+        }),
+{
+    reveal(trial_dispatch_code);
+    let v = path.v;
+    let c = fs[trial as int].code@;
+    assert(c[147].kind == L(Set(8)) && c[148].kind == L(Get(9)) && c[149].kind == L(Push(1))
+        && c[150].kind == Op(0) && c[151].kind == L(Set(9)) && c[152].kind == Kind::Else(159));
+    RowTrace::parse_recover_line_local(fs, bytes, v, back, limit);
+    RowTrace::parse_recover_line_local(fs, bytes, v, back + 1, limit);
+    RowTrace::parse_recover_line_local(fs, bytes, v, back + 2, limit);
+    assert(back + 3 < limit);
+    ordinary_trial_operand(fs, bytes, path, back + 3);
+    RowTrace::parse_recover_line_local(fs, bytes, v, back + 4, limit);
+    assert(back + 5 < limit);
+    RowTrace::launch_vm_step(fs, bytes, v, back + 5);
+}
+
+/// Project the executed short branch, including its selected child and
+/// the restored caller, onto the existing dispatch certificate.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_trial_short_dispatch(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, trial: usize, slots: usize, hard: usize)
+    -> (out: (int, TrialDispatch))
+    requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        trial_dispatch_code(fs, trial, slots, hard),
+        clock_slots_closed(fs, slots),
+        0 <= first <= limit < path.v.len(),
+        ({
+            let a = path.v[first];
+            let end = path.v[limit];
+            &&& a.active.id == trial && a.active.vm.frame.pc == 138 && a.active.slots.len() == 14
+            &&& a.active.slots[2].value < 4 && end.callers.len() <= a.callers.len()
+            &&& matches!(end.active.kind(fs), Kind::Return | Kind::Finish)
+        }),
+    ensures ({
+        let (back, dispatch) = out;
+        let v = path.v;
+        let before = v[first].active.slots;
+        let after = v[back + 6].active.slots;
+        &&& first + 9 < back && back + 6 <= limit
+        &&& RowTrace::ordinary_shallower(v, first + 9).index_of_first(true) == Some(back - first - 9)
+        &&& dispatch.code.at.len() == 160 && dispatch.code.ready.len() == 160
+        &&& dispatch.start() == v[first] && dispatch.end() == v[back + 6]
+        &&& dispatch.code.at[146] == v[first + 8] && dispatch.code.at[147] == v[back]
+        &&& dispatch.entered == v[first + 9] && dispatch.exit == v[back - 1]
+        &&& dispatch.steps(fs, trial, slots, hard)
+        &&& dispatch.cost() == 23 + v[first + 9].active.vm.fuel - v[back - 1].active.vm.fuel
+        &&& sum_frame(v[first], v[back + 6], 159, dispatch.cost())
+        &&& v[back + 6].heaps == v[first].heaps
+        &&& after == before.update(8, v[back - 1].active.vm.stack.last()).update(9, after[9])
+        &&& after[9].value == before[9].value.wrapping_add(1)
+    }),
+{
+    reveal(clock_slots_closed);
+    let reachable = choose |members: Seq<bool>| #[trigger]
+        ordinary_slot_call_graph(fs, slots, members);
+    let v = path.v;
+    ordinary_trial_short_head(fs, bytes, path, first, limit, trial, slots, hard);
+    let back = ordinary_short_slot_return(fs, bytes, path, first + 4, limit, trial, slots, hard);
+    ordinary_trial_short_tail(fs, bytes, path, back, limit, trial, slots, hard);
+    let entered = v[first + 9];
+    let exit = v[back - 1];
+    ordinary_slot_graph_no_buffer(fs, bytes, v, first + 9, back - 1, slots, reachable);
+    assert(entered.heaps == exit.heaps);
+
+    // Slots for unvisited PCs cannot witness any edge of the short branch.
+    let at = Seq::new(160, |pc: int| {
+        if 138 <= pc <= 146 {
+            v[first + pc - 138]
+        } else if 147 <= pc <= 152 {
+            v[back + pc - 147]
+        } else if pc == 159 {
+            v[back + 6]
+        } else {
+            v[first]
+        }
+    });
+    let ready = Seq::new(at.len(), |pc: int| at[pc].active.vm);
+    let code = SumPart { at, ready };
+    reveal(SumPart::steps);
+    reveal(SumPart::edge);
+    assert forall |pc: int| (138 <= pc < 141 || 142 <= pc < 146 || 147 <= pc < 152)
+        implies #[trigger] code.edge(fs, trial, pc) by {
+        if pc == 140 || pc == 150 {
+            let i = if pc == 140 { first + 2 } else { back + 3 };
+            assert(at[pc] == v[i] && at[pc + 1] == v[i + 1]);
+            reveal(trial_dispatch_code);
+            if pc == 140 {
+                assert(v[i].active.vm.frame.pc == 140 && v[i].active.kind(fs) == Op(11));
+            } else {
+                assert(v[i].active.vm.frame.pc == 150 && v[i].active.kind(fs) == Op(0));
+            }
+        } else {
+            assert(string_local(fs, trial, at[pc], at[pc + 1]));
+        }
+    }
+    let dispatch = TrialDispatch { code, entered, exit };
+    reveal(TrialDispatch::steps);
+    assert(dispatch.steps(fs, trial, slots, hard));
+    dispatch.advance(fs, trial, slots, hard);
+    (back, dispatch)
+}
+
+spec fn ordinary_proper_scalar_edge(fs: Seq<Function>, v: Seq<RowPoint>, first: int, id: usize,
+    lo: int, pc: int) -> bool
+{
+    let at = first + pc - lo;
+    let a = v[at];
+    let b = v[at + 1];
+    &&& a.active.id == id && a.active.vm.frame.pc == pc
+    &&& b.active.id == id && b.active.vm.frame.pc == pc + 1
+    &&& match a.active.kind(fs) {
+        Kind::Local(_) => string_local(fs, id, a, b),
+        Kind::Op(_) => a.heaps == b.heaps && a.callers == b.callers
+            && a.active.slots == b.active.slots && blank_op(fs, id, a.active.vm, b.active.vm),
+        _ => false,
+    }
+}
+
+/// Recover a straight sequence of scalar instructions before the
+/// terminal snapshot. Its points retain the original trace indices.
+#[verifier::spinoff_prover]
+proof fn ordinary_proper_scalar_run(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, lo: int, hi: int)
+    requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        0 <= first <= limit < path.v.len(), 0 <= lo <= hi < fs[id as int].code@.len(),
+        id < fs.len(), path.v[first].active.id == id, path.v[first].active.vm.frame.pc == lo,
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        forall |pc: int| lo <= pc < hi ==> {
+            let op = (#[trigger] fs[id as int].code@[pc]).kind;
+            matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+        },
+    ensures first + hi - lo <= limit,
+        path.v[first + hi - lo].active.vm.frame.pc == hi,
+        path.v[first + hi - lo].active.id == id,
+        forall |pc: int| lo <= pc < hi ==> #[trigger] ordinary_proper_scalar_edge(fs, path.v, first, id, lo, pc),
+    decreases hi - lo,
+{
+    let v = path.v;
+    if lo < hi {
+        ordinary_proper_scalar_run(fs, bytes, path, first, limit, id, lo, hi - 1);
+        let at = first + hi - 1 - lo;
+        assert(v[at].active.kind(fs) == fs[id as int].code@[hi - 1].kind);
+        assert(at < limit);
+        ordinary_trial_operand(fs, bytes, path, at);
+        assert(ordinary_proper_scalar_edge(fs, v, first, id, lo, hi - 1));
+    }
+}
+
+/// Link the selected mask branch to its actual next Euclidean guard or
+/// to the shared return path. The result uses the production tail contract.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_proper_trial_tail(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize, slots: usize, hard: usize,
+    dispatch: TrialDispatch) -> (out: (int, TrialDispatch))
+    requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        proper_scan_code(fs, id, neg), 0 <= first <= limit < path.v.len(),
+        dispatch.steps(fs, id, slots, hard),
+        dispatch.code.at.len() == 160, dispatch.code.ready.len() == 160,
+        dispatch.end() == path.v[first],
+        ({
+            let a = path.v[first].active;
+            &&& a.id == id && a.vm.frame.pc == 159
+            &&& a.slots.len() == 14 && a.slots[1].value > 0
+            &&& matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish)
+        }),
+    ensures ({
+        let v = path.v;
+        let (next, certified) = out;
+        let a = v[first];
+        let b = v[next];
+        let full = a.active.slots[8].value == 65280;
+        &&& next == first + if full {5int} else {13int}
+        &&& next <= limit
+        &&& certified.code.at.take(160) == dispatch.code.at
+        &&& certified.code.ready.take(160) == dispatch.code.ready
+        &&& certified.start() == dispatch.start()
+        &&& certified.entered == dispatch.entered && certified.exit == dispatch.exit
+        &&& certified.steps(fs, id, slots, hard)
+        &&& certified.tail_steps(fs, id, b, full)
+        &&& b.active.id == id && b.heaps == a.heaps
+        &&& if full {
+            sum_frame(a, b, 174, 7) && b.active.slots == a.active.slots
+        } else {
+            let l = a.active.slots;
+            let m = b.active.slots;
+            &&& sum_frame(a, b, 132, 18) && m.len() == 14
+            &&& m == l.update(0, l[1]).update(1, m[5]).update(5, m[5])
+            &&& m[5].value == l[0].value % l[1].value
+        }
+    }),
+{
+    reveal(proper_scan_code);
+    let v = path.v;
+    let c = fs[id as int].code@;
+    let a = v[first];
+    assert forall |p: int| 159 <= p < 162 || 165 <= p < 173 implies {
+        let op = (#[trigger] c[p]).kind;
+        matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+    } by {};
+    ordinary_proper_scalar_run(fs, bytes, path, first, limit, id, 159, 162);
+    let check = v[first + 2];
+    let branch = v[first + 3];
+    assert(ordinary_proper_scalar_edge(fs, v, first, id, 159, 159));
+    assert(ordinary_proper_scalar_edge(fs, v, first, id, 159, 160));
+    assert(ordinary_proper_scalar_edge(fs, v, first, id, 159, 161));
+    assert(check.active.vm.stack == a.active.vm.stack.push(a.active.slots[8]).push(arg(65280)));
+    reveal(blank_op);
+    assert(crate::audit_rules::word_result(10, a.active.slots[8].value, 65280, branch.active.vm.stack.last().value));
+    RowTrace::parse_recover_line_control(fs, bytes, v, first + 3, limit);
+    let full = a.active.slots[8].value == 65280;
+    let next = if full { first + 5 } else { first + 13 };
+    if full {
+        assert(v[first + 4].active.vm.frame.pc == 163 && first + 4 < limit);
+        RowTrace::launch_vm_step(fs, bytes, v, first + 4);
+    } else {
+        assert(v[first + 4].active.vm.frame.pc == 165);
+        ordinary_proper_scalar_run(fs, bytes, path, first + 4, limit, id, 165, 173);
+        RowTrace::parse_recover_line_control(fs, bytes, v, first + 12, limit);
+    }
+    let extra = Seq::new(14, |i: int| {
+        let pc = 160 + i;
+        if pc <= 162 { v[first + pc - 159] }
+        else if pc == 163 && full { v[first + 4] }
+        else if pc >= 165 && !full { v[first + 4 + pc - 165] }
+        else { a }
+    });
+    let code = SumPart {
+        at: dispatch.code.at + extra,
+        ready: dispatch.code.ready + Seq::new(14, |i: int| extra[i].active.vm),
+    };
+    assert(code.at.take(160) =~= dispatch.code.at);
+    assert(code.ready.take(160) =~= dispatch.code.ready);
+    reveal(SumPart::steps);
+    reveal(SumPart::edge);
+    assert forall |pc: int| 159 <= pc < 162 || !full && 165 <= pc < 173
+        implies #[trigger] code.edge(fs, id, pc) by {
+        let (start, lo) = if pc < 162 { (first, 159int) } else { (first + 4, 165int) };
+        assert(ordinary_proper_scalar_edge(fs, v, start, id, lo, pc));
+        let index = start + pc - lo;
+        assert(code.at[pc] == v[index] && code.at[pc + 1] == v[index + 1]);
+        assert(v[index].active.vm.frame.pc == pc);
+    }
+    let certified = TrialDispatch { code, ..dispatch };
+    reveal(TrialDispatch::steps);
+    assert forall |pc: int| 138 <= pc < 159 && dispatch.code.edge(fs, id, pc)
+        implies #[trigger] code.edge(fs, id, pc) by {
+        assert(code.at[pc] == dispatch.code.at[pc]);
+        assert(code.at[pc + 1] == dispatch.code.at[pc + 1]);
+        assert(code.ready[pc] == dispatch.code.ready[pc]);
+    }
+    assert(certified.steps(fs, id, slots, hard));
+    reveal(TrialDispatch::tail_steps);
+    assert(certified.tail_steps(fs, id, v[next], full));
+    certified.tail(fs, id, neg, v[next], full);
+    (next, certified)
+}
+
+/// Locate the divisor test and its actual destination within the ordinary path.
+#[verifier::spinoff_prover]
+proof fn ordinary_proper_guard(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize) -> (out: (int, EuclidGuard))
+    requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        proper_scan_code(fs, id, neg), 0 <= first <= limit < path.v.len(),
+        ({
+            let a = path.v[first];
+            let end = path.v[limit];
+            &&& a.active.id == id && a.active.vm.frame.pc == 132 && a.active.slots.len() == 14
+            &&& end.callers.len() <= a.callers.len()
+            &&& matches!(end.active.kind(fs), Kind::Return | Kind::Finish)
+        }),
+    ensures ({
+        let (next, guard) = out;
+        let a = path.v[first];
+        let b = path.v[next];
+        let zero = a.active.slots[1].value == 0;
+        &&& next == first + if zero {9int} else {8int}
+        &&& next <= limit && guard.head == a
+        &&& guard.scan_steps(fs, id, neg, b, zero, 132)
+        &&& b.active.id == id && b.active.slots == a.active.slots && b.heaps == a.heaps
+        &&& sum_frame(a, b, if zero {174int} else {138int}, 10)
+    }),
+{
+    reveal(proper_scan_code);
+    let v = path.v;
+    let a = v[first];
+    RowTrace::parse_recover_line_control(fs, bytes, v, first, limit);
+    assert(v[first + 1].active.vm.frame.pc == 133);
+    RowTrace::parse_recover_line_local(fs, bytes, v, first + 1, limit);
+    let call = first + 2;
+    assert(v[call].active.kind(fs) == Call(neg) && call < limit);
+    RowTrace::launch_vm_step(fs, bytes, v, call);
+    let enter = call + 1;
+    assert(v[call].call(fs, v[enter]));
+    ordinary_proper_scalar_run(fs, bytes, path, enter, limit, neg, 0, 3);
+    assert(ordinary_proper_scalar_edge(fs, v, enter, neg, 0, 0));
+    assert(ordinary_proper_scalar_edge(fs, v, enter, neg, 0, 1));
+    assert(ordinary_proper_scalar_edge(fs, v, enter, neg, 0, 2));
+    let exit = enter + 3;
+    assert(v[exit].active.kind(fs) == Finish && v[exit].callers == v[enter].callers);
+    assert(exit < limit);
+    RowTrace::launch_vm_step(fs, bytes, v, exit);
+    assert(v[exit].resume(fs, v[exit + 1]));
+    let n = NegCall::ordinary_make(v, call);
+    reveal(NegCall::steps);
+    assert(n.steps(fs, neg));
+    n.advance(fs, neg);
+    let branch = exit + 1;
+    let zero = a.active.slots[1].value == 0;
+    RowTrace::parse_recover_line_control(fs, bytes, v, branch, limit);
+    let after = branch + 1;
+    let next = after + if zero {1int} else {0int};
+    if zero {
+        assert(v[after].active.vm.frame.pc == 136);
+        RowTrace::parse_recover_line_control(fs, bytes, v, after, limit);
+    }
+    let guard = EuclidGuard { head: a, load: v[first + 1], negation: n, branch: v[after] };
+    reveal(EuclidGuard::scan_steps);
+    assert(guard.scan_steps(fs, id, neg, v[next], zero, 132));
+    guard.scan_test(fs, id, neg, v[next], zero, 132, 1, 174);
+    (next, guard)
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_proper_output(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize) -> (output: SumPart)
+    requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        proper_scan_code(fs, id, neg), 0 <= first <= limit < path.v.len(),
+        path.v[first].active.id == id, path.v[first].active.vm.frame.pc == 174,
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+    ensures first + 3 <= limit, output.steps(fs, id, 174, 177),
+        output.at[174] == path.v[first], output.at[177] == path.v[first + 3],
+        path.v[first + 3].active.id == id && path.v[first + 3].active.vm.frame.pc == 177,
+{
+    reveal(proper_scan_code);
+    let v = path.v;
+    let c = fs[id as int].code@;
+    assert forall |pc: int| 174 <= pc < 177 implies {
+        let op = (#[trigger] c[pc]).kind;
+        matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+    } by {};
+    ordinary_proper_scalar_run(fs, bytes, path, first, limit, id, 174, 177);
+    let output = SumPart::ordinary_projection(fs, v, first, 174, 177, 177, 0);
+    reveal(SumPart::steps);
+    reveal(SumPart::edge);
+    assert forall |pc: int| 174 <= pc < 177 implies #[trigger] output.edge(fs, id, pc) by {
+        assert(ordinary_proper_scalar_edge(fs, v, first, id, 174, pc));
+        assert(output.at[pc] == v[first + pc - 174]);
+        assert(output.at[pc + 1] == v[first + pc + 1 - 174]);
+    }
+    output
+}
+
+/// Read every short scan round and the final output from the same path.
+/// Each continuing round starts the recursion at its actual PC132 edge.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_proper_short_scan(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize, slots: usize, hard: usize) -> (out: (int, ProperScan))
+    requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        proper_scan_code(fs, id, neg), trial_dispatch_code(fs, id, slots, hard),
+        clock_slots_closed(fs, slots), 0 <= first <= limit < path.v.len(),
+        ({
+            let a = path.v[first];
+            let end = path.v[limit];
+            &&& a.active.id == id && a.active.vm.frame.pc == 132 && a.active.slots.len() == 14
+            &&& a.active.slots[2].value < 4 && end.callers.len() <= a.callers.len()
+            &&& matches!(end.active.kind(fs), Kind::Return | Kind::Finish)
+        }),
+    ensures ({
+        let (finish, scan) = out;
+        &&& first < finish <= limit && scan.visits.len() > 0
+        &&& scan.start() == path.v[first] && scan.exit == path.v[finish]
+        &&& scan.exit.active.id == id && scan.exit.active.vm.frame.pc == 177
+        &&& scan.steps(fs, id, neg, slots, hard)
+    }),
+    decreases limit - first,
+{
+    reveal(ProperScan::steps);
+    let v = path.v;
+    let a = v[first];
+    let (target, guard) = ordinary_proper_guard(fs, bytes, path, first, limit, id, neg);
+    if a.active.slots[1].value == 0 {
+        let output = ordinary_proper_output(fs, bytes, path, target, limit, id, neg);
+        let scan = ProperScan {
+            visits: seq![guard],
+            rounds: seq![],
+            returned: v[target],
+            output,
+            exit: v[target + 3],
+            full: false,
+        };
+        return (target + 3, scan);
+    }
+    let (back, dispatch) = ordinary_trial_short_dispatch(fs, bytes, path, target, limit, id, slots, hard);
+    let full = dispatch.end().active.slots[8].value == 65280;
+    let (next, round) = ordinary_proper_trial_tail(fs, bytes, path, back + 6, limit, id, neg, slots, hard, dispatch);
+    assert(guard.scan_steps(fs, id, neg, round.start(), false, 132));
+    if full {
+        let output = ordinary_proper_output(fs, bytes, path, next, limit, id, neg);
+        let scan = ProperScan {
+            visits: seq![guard],
+            rounds: seq![round],
+            returned: v[next],
+            output,
+            exit: v[next + 3],
+            full: true,
+        };
+        assert(scan.steps(fs, id, neg, slots, hard));
+        return (next + 3, scan);
+    }
+    assert(first < next <= limit);
+    assert(v[next].callers == a.callers);
+    assert(v[next].active.slots[2] == a.active.slots[2]);
+    let (finish, rest) = ordinary_proper_short_scan(fs, bytes, path, next, limit, id, neg, slots, hard);
+    let scan = ProperScan {
+        visits: seq![guard] + rest.visits,
+        rounds: seq![round] + rest.rounds,
+        ..rest
+    };
+    let n = scan.rounds.len() as int;
+    assert forall |j: int| 0 <= j < n implies {
+        let r = #[trigger] scan.rounds[j];
+        let done = scan.full && j + 1 == n;
+        let to = if done { scan.returned } else { scan.visits[j + 1].head };
+        &&& scan.visits[j].scan_steps(fs, id, neg, r.start(), false, 132)
+        &&& r.steps(fs, id, slots, hard)
+        &&& r.tail_steps(fs, id, to, done)
+    } by {
+        if j == 0 {
+            assert(scan.rounds[0] == round && scan.visits[0] == guard);
+            assert(!(scan.full && n == 1) && scan.visits[1].head == rest.start());
+            assert(rest.start() == v[next]);
+        } else {
+            assert(scan.rounds[j] == rest.rounds[j - 1]);
+            assert(scan.visits[j] == rest.visits[j - 1]);
+            let r = rest.rounds[j - 1];
+            let done = rest.full && j == rest.rounds.len();
+            let to = if done { rest.returned } else { rest.visits[j].head };
+            assert(rest.visits[j - 1].scan_steps(fs, id, neg, r.start(), false, 132));
+            assert(r.steps(fs, id, slots, hard) && r.tail_steps(fs, id, to, done));
+            if !done { assert(scan.visits[j + 1] == rest.visits[j]); }
+        }
+    }
+    assert(scan.steps(fs, id, neg, slots, hard));
+    (finish, scan)
+}
+
+/// Fetch the two actual table indices and build the six digit-sum arguments.
+#[verifier::spinoff_prover]
+proof fn short_board_digits_entry(fs: Seq<Function>, bytes: Seq<u8>, reader: usize, board: usize,
+    p: Plain) -> (q: Plain)
+    requires clock_sum_code(fs, p.id, reader, board), p.pc == 97, p.l.len() == 15,
+        p.x == Words::Empty, p.l[11] == 3,
+    ensures ({
+        let args = piled(seq![p.l[2], p.l[4], 2, 1, 0, 8], Words::Empty);
+        &&& p.run(fs, bytes, 14) == Turn::Go(q) && p.safe(fs, bytes, 14)
+        &&& q == (Plain { pc: 111, x: args, l: p.l.update(10, 2), paid: p.paid + 23, ..p })
+    }),
+{
+    reveal(clock_sum_code);
+    let e = Words::Empty;
+    let saved = kept_by(fs, bytes, p, 11, 1, 1, 10);
+    let a = load(fs, bytes, saved, 2);
+    let b = load(fs, bytes, a, 4);
+    let c = load(fs, bytes, b, 10);
+    let d = literal(fs, bytes, c, 1);
+    let k = d.x;
+    let lhs = load(fs, bytes, d, 10);
+    let rhs = literal(fs, bytes, lhs, 1);
+    assert(2u64 ^ 1u64 == 3u64 && 3u64 ^ 3u64 == 0u64) by (bit_vector);
+    let first = combine(fs, bytes, rhs, 9, 2, 1, k);
+    let last = load(fs, bytes, first, 11);
+    let v = combine(fs, bytes, last, 9, 3, 3, k);
+    let q = literal(fs, bytes, v, 8);
+    goes_on(fs, bytes, p, 4, saved, 1, a);
+    goes_on(fs, bytes, p, 5, a, 1, b);
+    goes_on(fs, bytes, p, 6, b, 1, c);
+    goes_on(fs, bytes, p, 7, c, 1, d);
+    goes_on(fs, bytes, p, 8, d, 1, lhs);
+    goes_on(fs, bytes, p, 9, lhs, 1, rhs);
+    goes_on(fs, bytes, p, 10, rhs, 1, first);
+    goes_on(fs, bytes, p, 11, first, 1, last);
+    goes_on(fs, bytes, p, 12, last, 1, v);
+    goes_on(fs, bytes, p, 13, v, 1, q);
+    assert(q.x == piled(seq![p.l[2], p.l[4], 2, 1, 0, 8], e)) by {
+        reveal_with_fuel(piled, 7);
+    }
+    goes_walks(fs, bytes, p, 14, q);
+    walks_run(fs, bytes, p, 14, q);
+    q
+}
+
+/// The board emits the first eight digits using the existing sums routine.
+#[verifier::spinoff_prover]
+pub(super) proof fn short_board_digits(fs: Seq<Function>, bytes: Seq<u8>,
+    ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
+    guard: usize, inc: usize, reader: usize, board: usize, p: Plain) -> (q: Plain)
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        crate::procedure::valid_program(fs, ops), p.id == clock, p.pc == 97,
+        p.l.len() == 15, p.x == Words::Empty, 0 <= p.depth, p.depth + p.id < 128, p.l[11] == 3,
+        supplied(p.h, p.l[2], p.l[4], sum_slots(2, 1, 0, 8)),
+    ensures ({
+        let s = sources(p.h, p.l[4], sum_slots(2, 1, 0, 8));
+        &&& p.run(fs, bytes, 171) == Turn::Go(q) && p.safe(fs, bytes, 171)
+        &&& q.live() == p.live() + poured_cells(p.h, p.l[2], s)
+        &&& q == (Plain { pc: 112, l: p.l.update(10, 2), x: one(0), paid: p.paid + 358,
+            h: poured(p.h, p.l[2], s), used: p.used + poured_cells(p.h, p.l[2], s), ..p })
+    }),
+{
+    reveal(clock_graph);
+    reveal(clock_sum_code);
+    let call = short_board_digits_entry(fs, bytes, reader, board, p);
+    let goal = p.l[2];
+    let sums = p.l[4];
+    let e = Words::Empty;
+    let slots = sum_slots(2, 1, 0, 8);
+    let s = sources(p.h, sums, slots);
+    assert(crate::procedure::valid_function(fs, ops, clock as int));
+    assert(crate::procedure::valid_row(fs, ops, clock as int, 111));
+    assert(reader < clock);
+    let tables = Words::Put(sums, Box::new(Words::Put(goal, Box::new(e))));
+    let terms = Words::Put(0, Box::new(Words::Put(1, Box::new(Words::Put(2, Box::new(tables))))));
+    assert(call.x == Words::Put(8, Box::new(terms))) by {
+        reveal_with_fuel(piled, 7);
+    }
+    super::leaf_bound::graph_sums_call(fs, bytes, clock, neg, word, trial, guard,
+        inc, reader, board, call, e, goal, sums, 2, 1, 0, 8);
+    let q = Plain { h: poured(p.h, goal, s), used: p.used + poured_cells(p.h, goal, s),
+        ..gave(call, 0, e, call.paid + 335) };
+    p.chain(fs, bytes, 14, call, 157);
+    safe_chain(fs, bytes, p, 14, call, 157);
+    q
+}
+
+/// Append the actual padding buffer and pass the original sound and pair handles.
+#[verifier::spinoff_prover]
+pub(super) proof fn short_board_digits_padding(fs: Seq<Function>, bytes: Seq<u8>, reader: usize, board: usize,
+    p: Plain) -> (q: Plain)
+    requires clock_sum_code(fs, p.id, reader, board), p.pc == 112, p.l.len() == 15,
+        p.x == one(0), 112 < p.h[p.l[4] as int].len(),
+        held(p.h, p.l[4]), joins_buffer(p.h, p.l[2], p.h[p.l[4] as int][112]),
+    ensures ({
+        let args = Words::Put(p.l[5], Box::new(Words::Put(p.l[8],
+            Box::new(Words::Put(p.l[3], Box::new(Words::Empty))))));
+        let padding = p.h[p.h[p.l[4] as int][112] as int];
+        &&& p.run(fs, bytes, 9) == Turn::Go(q) && p.safe(fs, bytes, 9)
+        &&& q.live() == p.live() + padding.len()
+        &&& q == moved(grown(p, p.l[2], padding), 9, args, p.l, 15)
+    }),
+{
+    reveal(clock_sum_code);
+    let e = Words::Empty;
+    let start = drop_word(fs, bytes, p, 0, e);
+    let goal = load(fs, bytes, start, 2);
+    let sums = load(fs, bytes, goal, 4);
+    let index = literal(fs, bytes, sums, 112);
+    let padding = read_cell(fs, bytes, index, p.l[4], 112, one(p.l[2]));
+    let copied = write_buffer(fs, bytes, padding, p.l[2], p.h[p.l[4] as int][112], e);
+    let sound = load(fs, bytes, copied, 3);
+    let mask = load(fs, bytes, sound, 8);
+    let q = load(fs, bytes, mask, 5);
+    walks_goes(fs, bytes, p, 1, start, 1, goal);
+    walks_goes(fs, bytes, p, 2, goal, 1, sums);
+    walks_goes(fs, bytes, p, 3, sums, 1, index);
+    walks_on(fs, bytes, p, 4, index, 1, padding);
+    walks_on(fs, bytes, p, 5, padding, 1, copied);
+    walks_goes(fs, bytes, p, 6, copied, 1, sound);
+    walks_goes(fs, bytes, p, 7, sound, 1, mask);
+    walks_goes(fs, bytes, p, 8, mask, 1, q);
+    walks_run(fs, bytes, p, 9, q);
+    q
+}
+
+proof fn short_board_column_budget(sel: u64, count: nat)
+    requires count <= 20,
+    ensures sum(per_board_tick(sel), count) as int
+        <= if count <= 16 { 48 * (count as int) } else { 16 * 48 + 63 * (count - 16) },
+    decreases count,
+{
+    if count > 0 {
+        short_board_column_budget(sel, (count - 1) as nat);
+    }
+}
+
+/// Emit the checked twenty columns and the fixed tail, then return to the saved caller.
+#[verifier::spinoff_prover]
+pub(super) proof fn short_board_finish(fs: Seq<Function>, bytes: Seq<u8>,
+    ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
+    guard: usize, inc: usize, reader: usize, board: usize, p: Plain) -> (out: (Plain, nat, Plain, Plain))
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        crate::procedure::valid_program(fs, ops), p.id == clock, p.pc == 121,
+        p.l.len() == 15, 0 <= p.depth, p.depth + p.id < 128, p.rest is Above,
+        p.x == Words::Put(p.l[5], Box::new(Words::Put(p.l[8], Box::new(Words::Put(p.l[3],
+            Box::new(Words::Empty)))))),
+        supplied(p.h, p.l[3], p.l[5], board_slots(p.l[8])),
+    ensures ({
+        let (q, n, cat, push) = out;
+        let s = sources(p.h, p.l[5], board_slots(p.l[8]));
+        let src = p.h[p.l[5] as int][41];
+        &&& p.run(fs, bytes, n) == Turn::Go(q) && p.safe(fs, bytes, n)
+        &&& q == (Plain { h: poured(p.h, p.l[3], s), used: p.used + poured_cells(p.h, p.l[3], s),
+            ..leaves(p, 0, p.paid + 22 + sum(per_board_tick(p.l[8]), 20) as int) })
+        &&& q.paid - p.paid <= 1042
+        &&& n > 4 && p.run(fs, bytes, (n - 4) as nat) == Turn::Go(cat)
+        &&& p.run(fs, bytes, (n - 3) as nat) == Turn::Go(push)
+        &&& cat.id == board && cat.pc == 49 && at(fs, cat, 0) == Kind::Op(17)
+        &&& cat.pc + 1 < fs[board as int].code@.len()
+        &&& cat.x == Words::Put(src, Box::new(one(p.l[3])))
+        &&& cat.h == poured(p.h, p.l[3], s.take(20))
+        &&& cat.used == p.used + poured_cells(p.h, p.l[3], s.take(20))
+        &&& cat.live() == p.live() + poured_cells(p.h, p.l[3], s.take(20))
+        &&& cat.turn(fs, bytes) == Turn::Go(push) && push.paid == cat.paid + 3
+        &&& push.pc == 50 && at(fs, push, 0) == Kind::Local(Local::Push(0))
+        &&& push.turn(fs, bytes) is Go && push.turn(fs, bytes)->Go_0.paid == push.paid + 1
+        &&& push.paid + 1 == q.paid && push.h == q.h && push.used == q.used
+        &&& push.live() == p.live() + poured_cells(p.h, p.l[3], s)
+        &&& push.used == cat.used + cat.h[src as int].len()
+    }),
+{
+    reveal(clock_graph);
+    reveal(clock_sum_code);
+    let (dst, sel, pairs) = (p.l[3], p.l[8], p.l[5]);
+    let s = sources(p.h, pairs, board_slots(sel));
+    let e = Words::Empty;
+    let n = 14 + sum(board_steps(sel), 20);
+    let paid = p.paid + 22 + sum(per_board_tick(sel), 20) as int;
+    assert(crate::procedure::valid_function(fs, ops, clock as int));
+    assert(crate::procedure::valid_row(fs, ops, clock as int, 121));
+    assert(board < clock);
+    assert(fs[board as int].code@.len() > 50) by {
+        reveal(board_edges_code);
+    }
+    let (cat, push) = super::leaf_bound::graph_board_call(fs, bytes, clock, neg, word, trial, guard,
+        inc, reader, board, p, e, dst, sel, pairs);
+    let resumed = Plain { h: poured(p.h, dst, s), used: p.used + poured_cells(p.h, dst, s),
+        ..gave(p, 0, e, paid) };
+    let q = result(fs, bytes, resumed, 0);
+    goes_walks(fs, bytes, resumed, 1, q);
+    walks_run(fs, bytes, resumed, 1, q);
+    p.chain(fs, bytes, n, resumed, 1);
+    safe_chain(fs, bytes, p, n, resumed, 1);
+    short_board_column_budget(sel, 20);
+    (q, n + 1, cat, push)
+}
+
+/// Three divisions use the packed guard update selected by the actual divisor mask.
+#[verifier::spinoff_prover]
+proof fn short_board_three_guards(fs: Seq<Function>, bytes: Seq<u8>,
+    trial: usize, guard: usize, neg: usize, p: Plain) -> (out: (Plain, nat))
+    requires select_clock_code(fs, p.id, trial, guard, neg), p.pc == 60,
+        p.x == Words::Empty, p.l.len() == 15, 0 <= p.depth, p.depth + p.id < 128,
+        p.l[11] == 3, crate::native_k5::divisions(p.l[0], p.l[1]) == 3,
+        p.l[12] == divisor_mask(p.l[0], p.l[1], 1),
+    ensures ({
+        let (q, n) = out;
+        let extra = p.l[12] == 0;
+        let sel = clock_guards(p.l[0], p.l[1], p.l[8]);
+        &&& n == if extra { 21nat } else { 16nat }
+        &&& p.run(fs, bytes, n) == Turn::Go(q) && p.safe(fs, bytes, n)
+        &&& q == (Plain { pc: 93, l: p.l.update(8, sel), paid: p.paid + 23 + when(extra, 7), ..p })
+    }),
+{
+    reveal(select_clock_code);
+    reveal(guard_code);
+    let e = Words::Empty;
+    let cmp = binary_by(fs, bytes, p, 11, 3, 11);
+    let ready = branch(fs, bytes, cmp, 80, 0, e);
+    let marked = kept_by(fs, bytes, ready, 8, 917504, 8, 8);
+    let mask = load(fs, bytes, marked, 12);
+    let extra = p.l[12] == 0;
+    neg_goes(fs, bytes, neg, mask, e, p.l[12]);
+    let test = gave(mask, bit(extra), e, mask.paid + 7);
+    let tail = mark(fs, bytes, test, 8, 65536, bit(extra), e);
+    let q = close(fs, bytes, tail);
+    let n = (16 + when(extra, 5)) as nat;
+    goes_on(fs, bytes, p, 3, cmp, 1, ready);
+    goes_on(fs, bytes, p, 4, ready, 4, marked);
+    goes_on(fs, bytes, p, 8, marked, 1, mask);
+    goes_on(fs, bytes, p, 9, mask, 5, test);
+    goes_on(fs, bytes, p, 14, test, (1 + when(extra, 5)) as nat, tail);
+    goes_on(fs, bytes, p, (n - 1) as nat, tail, 1, q);
+    goes_walks(fs, bytes, p, n, q);
+    walks_run(fs, bytes, p, n, q);
+    clock_guard_mask(p.l[0], p.l[1], p.l[8]);
+    let before = p.l[8] | 917504u64;
+    assert(before | 0u64 == before) by (bit_vector);
+    assert(q.l =~= p.l.update(8, clock_guards(p.l[0], p.l[1], p.l[8])));
+    (q, n)
+}
+
+/// The guard and increment after the three-division trial reach the digits stage.
+#[verifier::spinoff_prover]
+proof fn short_board_three_controls(fs: Seq<Function>, bytes: Seq<u8>,
+    ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
+    guard: usize, inc: usize, reader: usize, board: usize, p: Plain) -> (out: (Plain, nat))
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        crate::procedure::valid_program(fs, ops), p.id == clock, p.pc == 60,
+        p.l.len() == 15, p.x == Words::Empty, 0 <= p.depth, p.depth + p.id < 128,
+        p.l[11] == 3, crate::native_k5::divisions(p.l[0], p.l[1]) == 3,
+        p.l[12] == divisor_mask(p.l[0], p.l[1], 1),
+    ensures ({
+        let (q, n) = out;
+        &&& p.run(fs, bytes, n) == Turn::Go(q) && p.safe(fs, bytes, n)
+        &&& q == (Plain { pc: 97, l: p.l.update(8, q.l[8]), paid: q.paid, ..p })
+        &&& q.paid - p.paid <= 87
+    }),
+{
+    reveal(clock_graph);
+    let (guard_end, g) = short_board_three_guards(fs, bytes, trial, guard, neg, p);
+    let sel = guard_end.l[8];
+    let loaded = load(fs, bytes, guard_end, 8);
+    let rise = load(fs, bytes, loaded, 11);
+    let e = Words::Empty;
+    assert(crate::procedure::valid_function(fs, ops, clock as int));
+    assert(crate::procedure::valid_row(fs, ops, clock as int, 95));
+    assert(inc < clock);
+    super::leaf_bound::graph_rise_call(fs, bytes, clock, neg, word, trial, guard, inc, reader, board, rise, e, sel, 3);
+    let n = rise_steps(3);
+    let value = increment_bits(sel, 3);
+    let resumed = gave(rise, value, e, rise.paid + increment_ticks(3));
+    let q = store(fs, bytes, resumed, 8, value, e);
+    goes_on(fs, bytes, guard_end, 1, loaded, 1, rise);
+    goes_walks(fs, bytes, guard_end, 2, rise);
+    walks_run(fs, bytes, guard_end, 2, rise);
+    goes_walks(fs, bytes, resumed, 1, q);
+    walks_run(fs, bytes, resumed, 1, q);
+    p.chain(fs, bytes, g, guard_end, 2);
+    p.chain(fs, bytes, g + 2, rise, n);
+    p.chain(fs, bytes, g + 2 + n, resumed, 1);
+    safe_chain(fs, bytes, p, g, guard_end, 2);
+    safe_chain(fs, bytes, p, g + 2, rise, n);
+    safe_chain(fs, bytes, p, g + 2 + n, resumed, 1);
+    assert(q.l =~= p.l.update(8, value));
+    (q, g + 3 + n)
+}
+
+/// Run the three-division selector and emit its first eight digits.
+#[verifier::spinoff_prover]
+proof fn short_board_three_through_digits(fs: Seq<Function>, bytes: Seq<u8>,
+    ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
+    guard: usize, inc: usize, reader: usize, board: usize, p: Plain) -> (out: (Plain, nat))
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        crate::procedure::valid_program(fs, ops), p.id == clock, p.pc == 60,
+        p.l.len() == 15, p.x == Words::Empty, 0 <= p.depth, p.depth + p.id < 128,
+        p.l[11] == 3, crate::native_k5::divisions(p.l[0], p.l[1]) == 3,
+        p.l[12] == divisor_mask(p.l[0], p.l[1], 1),
+        supplied(p.h, p.l[2], p.l[4], sum_slots(2, 1, 0, 8)),
+    ensures ({
+        let (q, steps) = out;
+        let s = sources(p.h, p.l[4], sum_slots(2, 1, 0, 8));
+        &&& steps > 0 && p.run(fs, bytes, steps) == Turn::Go(q) && p.safe(fs, bytes, steps)
+        &&& q.live() == p.live() + poured_cells(p.h, p.l[2], s)
+        &&& q == (Plain { pc: 112, l: p.l.update(8, q.l[8]).update(10, 2), x: one(0),
+            h: poured(p.h, p.l[2], s), used: p.used + poured_cells(p.h, p.l[2], s), paid: q.paid, ..p })
+        &&& q.paid - p.paid <= 445
+    }),
+{
+    let (head, n) = short_board_three_controls(fs, bytes, ops, clock, neg, word, trial,
+        guard, inc, reader, board, p);
+    let digits = short_board_digits(fs, bytes, ops, clock, neg, word, trial, guard, inc, reader, board, head);
+    p.chain(fs, bytes, n, head, 171);
+    safe_chain(fs, bytes, p, n, head, 171);
+    (digits, n + 171)
+}
+
+#[verifier::opaque]
+spec fn short_sum_sources(h: Seq<Seq<u64>>, t: u64) -> bool {
+    forall |k: int| 48 <= k < 113 ==> {
+        &&& k < h[t as int].len()
+        &&& t < #[trigger] h[t as int][k] < h.len()
+    }
+}
+
+/// Transfer the checked source tables to the actual heap projection.
+/// Proof strings are read from the table's real handles, all beyond
+/// the two output buffers.
+proof fn short_board_table_inputs(p: Plain, h: ReplayHeap, tables: ColumnCall, tail: SumSuffix)
+    requires p.l.len() == 15, tables.clock_tables(tail),
+        tail.start().heaps.len() > 0, tail.exit().heaps.len() > 0, tables.next.active.slots.len() > 26,
+        h.valid(), h.words().len() == p.h.len(),
+        forall |i: int| 0 <= i < p.h.len() ==> (#[trigger] h.words()[i])@ == p.h[i],
+        ({
+            let t = tables.next.active.slots;
+            let original = tail.exit().heaps.last();
+            &&& p.l[2] == t[23].value && p.l[3] == t[24].value
+            &&& p.l[4] == t[25].value && p.l[5] == t[26].value
+            &&& p.l[2] > 5 && retains(&original, &h, p.l[4], original.words().len())
+            &&& original.words().len() <= h.words().len()
+        }),
+    ensures ({
+        let t = p.l[4];
+        let u = p.l[5];
+        let g = p.l[2];
+        let sound = p.l[3];
+        &&& 5 < g < sound < t < u < p.h.len()
+        &&& short_sum_sources(p.h, t)
+        &&& forall |k: u64| #[trigger] div_key(k, true) ==> {
+            &&& k < p.h[u as int].len()
+            &&& u < p.h[u as int][k as int] < p.h.len()
+        }
+    }),
+{
+    reveal(short_sum_sources);
+    let original = tail.exit().heaps.last();
+    let start = tail.start().heaps.last();
+    let (g, sound, t, u) = (p.l[2], p.l[3], p.l[4], p.l[5]);
+    let n = start.words().len() as int;
+    assert(t < u < original.words().len() <= h.words().len());
+    assert(retains(&original, &h, t, original.words().len()));
+    assert(h.words()[t as int] == original.words()[t as int]);
+    assert(h.words()[u as int] == original.words()[u as int]);
+    assert(h.words()[t as int]@ == p.h[t as int]);
+    assert(h.words()[u as int]@ == p.h[u as int]);
+    assert(p.h[t as int] == original.words()[t as int]@);
+    assert(p.h[u as int] == original.words()[u as int]@);
+    assert forall |k: int| 48 <= k < 113 implies {
+        &&& k < p.h[t as int].len()
+        &&& t < #[trigger] p.h[t as int][k] < p.h.len()
+    } by {
+        assert(original.words()[t as int]@[k] == n+k-48);
+    }
+    assert forall |k: u64| #[trigger] div_key(k, true) implies {
+        &&& k < p.h[u as int].len()
+        &&& u < p.h[u as int][k as int] < p.h.len()
+    } by {
+        assert(k < original.words()[u as int]@.len());
+    }
+}
+
+/// The three-division digits and pair tables share no output handles.
+/// Once their actual table entries are known, all reads remain valid
+/// through the digits and padding append.
+#[verifier::spinoff_prover]
+proof fn short_board_table_ready(p: Plain)
+    requires p.l.len() == 15,
+        5 < p.l[2] < p.l[3] < p.l[4] < p.l[5] < p.h.len(),
+        short_sum_sources(p.h, p.l[4]),
+        forall |k: u64| #[trigger] div_key(k, true) ==> {
+            &&& k < p.h[p.l[5] as int].len()
+            &&& p.l[5] < p.h[p.l[5] as int][k as int] < p.h.len()
+        },
+    ensures ({
+        let (g, sound, t, pairs) = (p.l[2], p.l[3], p.l[4], p.l[5]);
+        let ds = sum_slots(2, 1, 0, 8);
+        let s = sources(p.h, t, ds);
+        let h = poured(p.h, g, s);
+        let pad = h[h[t as int][112] as int];
+        let next = h.update(g as int, h[g as int] + pad);
+        &&& supplied(p.h, g, t, ds)
+        &&& held(h, t) && 112 < h[t as int].len()
+        &&& joins_buffer(h, g, h[t as int][112])
+        &&& forall |sel: u64| #[trigger] supplied(next, sound, pairs, board_slots(sel))
+    }),
+{
+    reveal(short_sum_sources);
+    let (g, sound, t, pairs) = (p.l[2], p.l[3], p.l[4], p.l[5]);
+    let ds = sum_slots(2, 1, 0, 8);
+    assert forall |i: int| 0 <= i < ds.len() implies 48 <= #[trigger] ds[i] < 112 by {
+        reveal(super::leaf_loops::sum_slots);
+        reveal(super::leaf_loops::sum_slot);
+        let col = (2*i) as u64;
+        let (a, b, c) = (super::leaf_scalars::right(2, col),
+            super::leaf_scalars::right(1, col), super::leaf_scalars::right(0, col));
+        let packed = ((a & 3) << 4) | ((b & 3) << 2) | (c & 3);
+        assert(packed < 64) by (bit_vector)
+            requires packed == ((a & 3) << 4) | ((b & 3) << 2) | (c & 3);
+        assert(ds[i] == (packed + 48) as u64);
+    }
+    assert forall |i: int| 0 <= i < ds.len() implies {
+        &&& held(p.h, t) && #[trigger] ds[i] < p.h[t as int].len()
+        &&& joins_buffer(p.h, g, p.h[t as int][ds[i] as int])
+    } by {
+        assert(48 <= ds[i] < 113);
+        assert(t < p.h[t as int][ds[i] as int] < p.h.len());
+    }
+    let s = sources(p.h, t, ds);
+    assert forall |i: int| 0 <= i < s.len() implies held(p.h, #[trigger] s[i]) && s[i] != g by {
+        assert(s[i] == p.h[t as int][ds[i] as int]);
+    }
+    poured_apart(p.h, g, s);
+    let h = poured(p.h, g, s);
+    assert(h[t as int] == p.h[t as int]);
+    let pad = h[h[t as int][112] as int];
+    let next = h.update(g as int, h[g as int] + pad);
+    assert(next[pairs as int] == p.h[pairs as int]);
+    assert forall |sel: u64| #[trigger] supplied(next, sound, pairs, board_slots(sel)) by {
+        let slots = board_slots(sel);
+        assert forall |i: int| 0 <= i < slots.len() implies {
+            &&& held(next, pairs) && #[trigger] slots[i] < next[pairs as int].len()
+            &&& joins_buffer(next, sound, next[pairs as int][slots[i] as int])
+        } by {
+            assert(slots[i] == board_slot(sel, i));
+            assert(div_key(slots[i], true));
+            assert(pairs < p.h[pairs as int][slots[i] as int] < p.h.len());
+        }
+    }
+}
+
+/// Read the same table entries in a projected heap and in the producer.
+proof fn short_board_retained_text(h: Seq<Seq<u64>>, z: ReplayHeap, t: u64,
+    keys: Seq<u64>, n: nat)
+    requires 0 < t < z.words().len() <= h.len(), n <= keys.len(),
+        forall |j: int| t <= j < z.words().len() ==> #[trigger] h[j] == z.words()[j]@,
+        forall |i: int| 0 <= i < keys.len() ==> {
+            let k = #[trigger] keys[i];
+            &&& k < z.words()[t as int]@.len()
+            &&& t < z.words()[t as int]@[k as int] < z.words().len()
+        },
+    ensures joined_text(h, sources(h, t, keys).take(n as int)) == cat_words(&z, t, keys, n),
+    decreases n,
+{
+    let s = sources(h, t, keys);
+    if n > 0 {
+        short_board_retained_text(h, z, t, keys, (n - 1) as nat);
+        assert(s.take(n as int).drop_last() =~= s.take(n - 1));
+        let k = keys[n - 1];
+        let src = z.words()[t as int]@[k as int];
+        assert(h[t as int] == z.words()[t as int]@);
+        assert(s.take(n as int).last() == src);
+        assert(h[src as int] == z.words()[src as int]@);
+    }
+}
+
+/// The fixed three-division digit suffix appends 144 cells before
+/// reading the producer's 1008-cell padding at table position 112.
+#[verifier::spinoff_prover]
+proof fn short_board_digit_text(h: Seq<Seq<u64>>, start: ReplayHeap, z: ReplayHeap, g: u64, t: u64)
+    requires 0 < g < t < start.words().len(), z.words().len() <= h.len(), built_pairs(start, z, t),
+        forall |j: int| t <= j < z.words().len() ==> #[trigger] h[j] == z.words()[j]@,
+    ensures ({
+        let s = sources(h, t, sum_slots(2, 1, 0, 8));
+        let digits = poured(h, g, s);
+        let pad = digits[digits[t as int][112] as int];
+        &&& digits == h.update(g as int, h[g as int] + sum_text(2, 1, 0, 8))
+        &&& poured_cells(h, g, s) == 144
+        &&& pad == sum_text(0, 0, 0, 56) && pad.len() == 1008
+    }),
+{
+    let keys = sum_keys(2, 1, 0, 4);
+    let slots = sum_slots(2, 1, 0, 8);
+    assert forall |i: int| 0 <= i < 4 implies #[trigger] slots[i] == keys[i] by {
+        let col = (2*i) as u64;
+        assert(col < 64);
+    }
+    assert(slots =~= keys);
+    pair_text(z, t, 2, 1, 0, 4, 4);
+    let s = sources(h, t, keys);
+    let base = start.words().len() as int;
+    let entries = z.words()[t as int]@;
+    assert(h[t as int] == entries);
+    assert forall |i: int| 0 <= i < keys.len() implies {
+        let k = #[trigger] keys[i];
+        &&& k < entries.len() && t < entries[k as int] < z.words().len()
+    } by {
+        assert(48 <= keys[i] < 112);
+        assert(entries[keys[i] as int] == base + keys[i] - 48);
+    }
+    assert forall |i: int| 0 <= i < s.len() implies held(h, #[trigger] s[i]) && s[i] != g by {
+        assert(s[i] == entries[keys[i] as int]);
+    }
+    assert(s.take(4) =~= s);
+    short_board_retained_text(h, z, t, keys, 4);
+    poured_apart(h, g, s);
+    sum_size(2, 1, 0, 8);
+    sum_size(0, 0, 0, 56);
+    assert(entries[112] == base + 64);
+    assert(t < base + 64 < z.words().len());
+    assert(h[base + 64] == z.words()[base + 64]@);
+}
+
+/// Bound the text appended by the board from the same producer as the digits.
+#[verifier::spinoff_prover]
+proof fn short_board_sound_text(h: Seq<Seq<u64>>, tables: ColumnCall, tail: SumSuffix,
+    sound: u64, sel: u64)
+    requires tables.next.active.slots.len() > 26, tail.start().heaps.len() > 0,
+        tail.exit().heaps.len() > 0, tables.clock_tables(tail),
+        ({
+            let u = tables.next.active.slots[26].value;
+            let z = tail.exit().heaps.last();
+            &&& 0 < sound < u < z.words().len() <= h.len()
+            &&& board_suffix(&tail.start().heaps.last(), u)
+            &&& forall |j: int| u <= j < z.words().len() ==> #[trigger] h[j] == z.words()[j]@
+        }),
+    ensures ({
+        let u = tables.next.active.slots[26].value;
+        let s = sources(h, u, board_slots(sel));
+        let text = board_text(board_flags(sel), 21);
+        &&& poured(h, sound, s) == h.update(sound as int, h[sound as int] + text)
+        &&& poured_cells(h, sound, s) <= 624
+    }),
+{
+    let u = tables.next.active.slots[26].value;
+    let z = tail.exit().heaps.last();
+    let keys = board_flags(sel);
+    let slots = board_slots(sel);
+    assert forall |i: int| 0 <= i < 21 implies #[trigger] slots[i] == keys[i] by {
+        assert(slots[i] == board_slot(sel, i));
+        if i < 20 {
+            assert(keys[i] == board_index(sel, i as u64));
+            assert(super::leaf_scalars::right(sel, i as u64) == sel >> (i as u64));
+        } else {
+            assert(i == 20 && slots[i] == 41 && keys[i] == 41);
+        }
+    }
+    assert(slots =~= keys);
+    tables.proof_entries(tail);
+    proof_text(z, u, sel, 21);
+    clock_keys(sel);
+    let entries = z.words()[u as int]@;
+    assert(h[u as int] == entries);
+    assert forall |i: int| 0 <= i < keys.len() implies {
+        let k = #[trigger] keys[i];
+        &&& k < entries.len() && u < entries[k as int] < z.words().len()
+    } by {
+        assert(div_key(keys[i], true));
+        assert(board_entry(z, u, keys[i]));
+    }
+    let s = sources(h, u, keys);
+    assert forall |i: int| 0 <= i < s.len() implies held(h, #[trigger] s[i]) && s[i] != sound by {
+        assert(s[i] == entries[keys[i] as int]);
+    }
+    assert(s.take(21) =~= s);
+    short_board_retained_text(h, z, u, keys, 21);
+    poured_apart(h, sound, s);
+}
+
+/// The last selected proof item is the retained key 41. Reading the
+/// first twenty items can change the output buffer only.
+#[verifier::spinoff_prover]
+proof fn short_board_proof_tail(h: Seq<Seq<u64>>, tables: ColumnCall, tail: SumSuffix,
+    sound: u64, sel: u64)
+    requires tables.next.active.slots.len() > 26, tail.start().heaps.len() > 0,
+        tail.exit().heaps.len() > 0, tables.clock_tables(tail),
+        ({
+            let u = tables.next.active.slots[26].value;
+            let z = tail.exit().heaps.last();
+            &&& 5 < sound < u < z.words().len() <= h.len()
+            &&& board_suffix(&tail.start().heaps.last(), u)
+            &&& forall |j: int| u <= j < z.words().len() ==> #[trigger] h[j] == z.words()[j]@
+        }),
+    ensures ({
+        let u = tables.next.active.slots[26].value;
+        let rows = sources(h, u, board_slots(sel));
+        let before = poured(h, sound, rows.take(20));
+        let src = h[u as int][41];
+        &&& before.len() == h.len() && before[4] == h[4] && before[5] == h[5]
+        &&& before[u as int][41] == src && sound < src < h.len()
+        &&& before[src as int].len() == 132
+    }),
+{
+    let u = tables.next.active.slots[26].value;
+    let z = tail.exit().heaps.last();
+    let keys = board_slots(sel);
+    let rows = sources(h, u, keys);
+    let prefix = rows.take(20);
+    tables.proof_entries(tail);
+    assert(div_key(41, true)) by (compute_only);
+    assert(h[u as int] == z.words()[u as int]@ && board_entry(z, u, 41));
+    let src = h[u as int][41];
+    assert(h[src as int] == z.words()[src as int]@);
+    assert(h[src as int] == board_fragment(41) && board_fragment(41).len() == 132);
+    assert forall |i: int| 0 <= i < prefix.len() implies held(h, #[trigger] prefix[i])
+        && prefix[i] != sound by {
+        assert(keys[i] == board_slot(sel, i) && div_key(keys[i], true));
+        assert(board_entry(z, u, keys[i]));
+        assert(prefix[i] == rows[i] && rows[i] == h[u as int][keys[i] as int]);
+        assert(u < rows[i] < h.len());
+    }
+    poured_apart(h, sound, prefix);
+}
+
+/// Transport a retained region to the plain projection used by the clock.
+proof fn short_board_project_retained(z: ReplayHeap, h: ReplayHeap, p: Plain, t: u64)
+    requires h.words().len() == p.h.len(), retains(&z, &h, t, z.words().len()),
+        forall |i: int| 0 <= i < p.h.len() ==> (#[trigger] h.words()[i])@ == p.h[i],
+    ensures z.words().len() <= p.h.len(),
+        forall |j: int| t <= j < z.words().len() ==> #[trigger] p.h[j] == z.words()[j]@,
+{
+    assert forall |j: int| t <= j < z.words().len() implies #[trigger] p.h[j] == z.words()[j]@ by {
+        assert(h.words()[j] == z.words()[j]);
+        assert(h.words()[j]@ == p.h[j]);
+    }
+}
+
+/// Run the selector, digits and padding up to the final board call.
+#[verifier::spinoff_prover]
+proof fn short_board_table_prefix(fs: Seq<Function>, bytes: Seq<u8>,
+    ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
+    guard: usize, inc: usize, reader: usize, board: usize, p: Plain,
+    h: ReplayHeap, tables: ColumnCall, suffix: SumSuffix) -> (out: (Plain, nat))
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        crate::procedure::valid_program(fs, ops), p.id == clock, p.pc == 47,
+        p.l.len() == 15, p.x == Words::Empty, 0 <= p.depth, p.depth + p.id < 128, p.rest is Above,
+        p.l[11] == 3, crate::native_k5::divisions(p.l[0], p.l[1]) == 3,
+        p.l[12] == divisor_mask(p.l[0], p.l[1], 1),
+        tables.clock_tables(suffix), suffix.start().heaps.len() > 0, suffix.exit().heaps.len() > 0,
+        tables.next.active.slots.len() > 26, h.valid(), h.words().len() == p.h.len(),
+        forall |i: int| 0 <= i < p.h.len() ==> (#[trigger] h.words()[i])@ == p.h[i],
+        ({
+            let t = tables.next.active.slots;
+            let original = suffix.exit().heaps.last();
+            &&& p.l[2] == t[23].value && p.l[3] == t[24].value
+            &&& p.l[4] == t[25].value && p.l[5] == t[26].value && p.l[2] > 5
+            &&& retains(&original, &h, p.l[4], original.words().len())
+        }),
+    ensures ({
+        let (q, steps) = out;
+        let g = p.l[2] as int;
+        let text = (p.h[g] + sum_text(2, 1, 0, 8)) + sum_text(0, 0, 0, 56);
+        let args = Words::Put(p.l[5], Box::new(Words::Put(q.l[8],
+            Box::new(Words::Put(p.l[3], Box::new(Words::Empty))))));
+        &&& p.run(fs, bytes, steps) == Turn::Go(q) && p.safe(fs, bytes, steps)
+        &&& q == (Plain { pc: 121, x: args, l: p.l.update(8, q.l[8]).update(10, 2),
+            h: p.h.update(g, text), used: p.used + 1152, paid: q.paid, ..p })
+        &&& q.live() == p.live() + 1152 && q.paid - p.paid <= 17118
+        &&& supplied(q.h, p.l[3], p.l[5], board_slots(q.l[8]))
+    }),
+{
+    short_board_table_inputs(p, h, tables, suffix);
+    let (g, sound, t, pairs) = (p.l[2], p.l[3], p.l[4], p.l[5]);
+    short_board_table_ready(p);
+    let (entered, entry_steps) = short_board_trial(fs, bytes, ops, clock, neg, word,
+        trial, guard, inc, reader, board, p);
+    let (digits, digits_steps) = short_board_three_through_digits(fs, bytes, ops, clock, neg, word,
+        trial, guard, inc, reader, board, entered);
+    let n = entry_steps + digits_steps;
+    p.chain(fs, bytes, entry_steps, entered, digits_steps);
+    assert(clock_sum_code(fs, clock, reader, board)) by { reveal(clock_graph); }
+    let call = short_board_digits_padding(fs, bytes, reader, board, digits);
+    let sums = sources(p.h, t, sum_slots(2, 1, 0, 8));
+    let sums_heap = poured(p.h, g, sums);
+    let pad = sums_heap[sums_heap[t as int][112] as int];
+    let next = sums_heap.update(g as int, sums_heap[g as int] + pad);
+    assert(digits.h == sums_heap && digits.l[2] == g && digits.l[4] == t);
+    assert(call.h == next && call.l[3] == sound && call.l[5] == pairs);
+    assert(supplied(next, sound, pairs, board_slots(call.l[8])));
+    p.chain(fs, bytes, n, digits, 9);
+    safe_chain(fs, bytes, entered, digits_steps, digits, 9);
+    safe_chain(fs, bytes, p, entry_steps, entered, digits_steps + 9);
+    let original = suffix.exit().heaps.last();
+    short_board_project_retained(original, h, p, t);
+    short_board_digit_text(p.h, suffix.start().heaps.last(), original, g, t);
+    assert(p.run(fs, bytes, n + 9) == Turn::Go(call) && p.safe(fs, bytes, n + 9));
+    assert(call.live() == p.live() + 1152 && call.paid - p.paid <= 17118);
+    assert(call.used == p.used + 1152);
+    assert(call.l == p.l.update(8, call.l[8]).update(10, 2));
+    assert(call.x == Words::Put(p.l[5], Box::new(Words::Put(call.l[8], Box::new(one(p.l[3]))))));
+    assert(call.pc == 121 && call.id == p.id && call.rest == p.rest && call.depth == p.depth);
+    assert(call.h =~= p.h.update(g as int,
+        (p.h[g as int] + sum_text(2, 1, 0, 8)) + sum_text(0, 0, 0, 56)));
+    (call, n + 9)
+}
+
+/// Carry the original column-table producer through to the board return.
+#[verifier::spinoff_prover]
+pub(super) proof fn short_board_table_returns(fs: Seq<Function>, bytes: Seq<u8>,
+    ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
+    guard: usize, inc: usize, reader: usize, board: usize, p: Plain,
+    h: ReplayHeap, tables: ColumnCall, suffix: SumSuffix) -> (out: (Plain, nat, Plain, Plain))
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        crate::procedure::valid_program(fs, ops), p.id == clock, p.pc == 47,
+        p.l.len() == 15, p.x == Words::Empty, 0 <= p.depth, p.depth + p.id < 128, p.rest is Above,
+        p.l[11] == 3, crate::native_k5::divisions(p.l[0], p.l[1]) == 3,
+        p.l[12] == divisor_mask(p.l[0], p.l[1], 1),
+        tables.clock_tables(suffix), suffix.start().heaps.len() > 0, suffix.exit().heaps.len() > 0,
+        tables.next.active.slots.len() > 26, h.valid(), h.words().len() == p.h.len(),
+        forall |i: int| 0 <= i < p.h.len() ==> (#[trigger] h.words()[i])@ == p.h[i],
+        ({
+            let t = tables.next.active.slots;
+            let original = suffix.exit().heaps.last();
+            &&& p.l[2] == t[23].value && p.l[3] == t[24].value
+            &&& p.l[4] == t[25].value && p.l[5] == t[26].value && p.l[2] > 5
+            &&& retains(&original, &h, p.l[4], original.words().len())
+        }),
+    ensures ({
+        let (q, steps, cat, push) = out;
+        &&& steps > 4 && p.run(fs, bytes, steps) == Turn::Go(q)
+        &&& q == (Plain { h: q.h, used: q.used, ..leaves(p, 0, q.paid) })
+        &&& q.paid - p.paid <= 18160
+        &&& p.safe(fs, bytes, steps)
+        &&& p.run(fs, bytes, (steps - 4) as nat) == Turn::Go(cat)
+        &&& p.run(fs, bytes, (steps - 3) as nat) == Turn::Go(push)
+        &&& cat.id == board && cat.pc == 49 && at(fs, cat, 0) == Kind::Op(17)
+        &&& cat.pc + 1 < fs[board as int].code@.len()
+        &&& cat.x == Words::Put(cat.h[p.l[5] as int][41], Box::new(one(p.l[3])))
+        &&& cat.live() == p.live() + (cat.used - p.used)
+        &&& cat.turn(fs, bytes) == Turn::Go(push) && push.paid == cat.paid + 3
+        &&& push.pc == 50 && at(fs, push, 0) == Kind::Local(Local::Push(0))
+        &&& push.turn(fs, bytes) is Go && push.turn(fs, bytes)->Go_0.paid == push.paid + 1
+        &&& push.paid + 1 == q.paid && push.h == q.h && push.used == q.used
+        &&& push.live() == p.live() + (push.used - p.used)
+        &&& (board_suffix(&suffix.start().heaps.last(), p.l[5]) ==> {
+            let g = p.l[2] as int;
+            let s = p.l[3] as int;
+            let src = cat.h[p.l[5] as int][41];
+            &&& q.used - p.used <= 1776 && q.h.len() == p.h.len()
+            &&& cat.h.len() == p.h.len() && cat.h[4] == p.h[4] && cat.h[5] == p.h[5]
+            &&& 5 < s < src < cat.h.len() && cat.h[src as int].len() == 132
+            &&& q.used == cat.used + 132 && p.used <= cat.used
+            &&& q.h[g] == (p.h[g] + sum_text(2, 1, 0, 8)) + sum_text(0, 0, 0, 56)
+            &&& forall |i: int| 0 <= i < p.h.len() && i != g && i != s ==> #[trigger] q.h[i] == p.h[i]
+        })
+    }),
+{
+    let (g, sound, t, pairs) = (p.l[2], p.l[3], p.l[4], p.l[5]);
+    let (call, n) = short_board_table_prefix(fs, bytes, ops, clock, neg, word, trial, guard, inc,
+        reader, board, p, h, tables, suffix);
+    let (q, tail, cat, push) = short_board_finish(fs, bytes, ops, clock, neg, word, trial, guard, inc,
+        reader, board, call);
+    p.chain(fs, bytes, n, call, tail);
+    p.chain(fs, bytes, n, call, (tail - 4) as nat);
+    p.chain(fs, bytes, n, call, (tail - 3) as nat);
+    safe_chain(fs, bytes, p, n, call, tail);
+    assert(cat.x == Words::Put(cat.h[pairs as int][41], Box::new(one(sound)))) by {
+        let slots = board_slots(call.l[8]);
+        let prefix = sources(call.h, pairs, slots).take(20);
+        super::leaf_loops::poured_keeps(call.h, sound, prefix);
+        assert(cat.h[pairs as int] == call.h[pairs as int]);
+    }
+    if board_suffix(&suffix.start().heaps.last(), pairs) {
+        let original = suffix.exit().heaps.last();
+        short_board_project_retained(original, h, p, t);
+        assert(call.h.len() == p.h.len() && call.used == p.used + 1152);
+        assert forall |i: int| pairs <= i < original.words().len() implies
+            #[trigger] call.h[i] == original.words()[i]@ by {
+            assert(i != g && call.h[i] == p.h[i]);
+        }
+        short_board_sound_text(call.h, tables, suffix, sound, call.l[8]);
+        short_board_proof_tail(call.h, tables, suffix, sound, call.l[8]);
+        let rows = sources(call.h, pairs, board_slots(call.l[8]));
+        assert(cat.h[4] == p.h[4] && cat.h[5] == p.h[5] && cat.h.len() == p.h.len());
+        assert(q.h == poured(call.h, sound, rows));
+        assert(q.used == call.used + poured_cells(call.h, sound, rows));
+        assert(q.h[g as int] == call.h[g as int]);
+        assert forall |i: int| 0 <= i < p.h.len() && i != g && i != sound implies
+            #[trigger] q.h[i] == p.h[i] by {
+            assert(q.h[i] == call.h[i] && call.h[i] == p.h[i]);
+        }
+    }
+    (q, n + tail, cat, push)
+}
+
+/// Carry the same bounded return on the live runtime heap. The caller
+/// supplies the original table receipt and the remaining fuel and space.
+#[verifier::spinoff_prover]
+pub(super) proof fn short_board_table_on_mode(fs: Seq<Function>, bytes: Seq<u8>,
+    ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
+    guard: usize, inc: usize, reader: usize, board: usize, p: Plain,
+    m: super::replay_link::ModeMachine, total: int, tables: ColumnCall, suffix: SumSuffix)
+    -> (out: (Plain, nat))
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        crate::procedure::valid_program(fs, ops), p.id == clock, p.pc == 47,
+        p.l.len() == 15, p.x == Words::Empty, 0 <= p.depth, p.depth + p.id < 128, p.rest is Above,
+        p.l[11] == 3, crate::native_k5::divisions(p.l[0], p.l[1]) == 3,
+        p.l[12] == divisor_mask(p.l[0], p.l[1], 1),
+        super::replay_link::mode_poised(fs, total, m, p), p.paid + 18160 <= total,
+        p.live() + 1776 <= crate::mode_transfer::quota(), p.h.len() <= 2_000_001,
+        tables.clock_tables(suffix), suffix.start().heaps.len() > 0, suffix.exit().heaps.len() > 0,
+        tables.next.active.slots.len() > 26,
+        board_suffix(&suffix.start().heaps.last(), p.l[5]),
+        ({
+            let t = tables.next.active.slots;
+            let original = suffix.exit().heaps.last();
+            let live = crate::mode_transfer::rebased(&m.heap);
+            &&& p.l[2] == t[23].value && p.l[3] == t[24].value
+            &&& p.l[4] == t[25].value && p.l[5] == t[26].value && p.l[2] > 5
+            &&& retains(&original, &live, p.l[4], original.words().len())
+        }),
+    ensures ({
+        let (q, n) = out;
+        &&& n > 0 && p.run(fs, bytes, n) == Turn::Go(q)
+        &&& q == (Plain { h: q.h, used: q.used, ..leaves(p, 0, q.paid) })
+        &&& q.paid - p.paid <= 18160 && q.used - p.used <= 1776
+        &&& q.h.len() == p.h.len()
+        &&& p.safe(fs, bytes, n)
+        &&& super::replay_link::mode_surely(fs, bytes, total, m, p, n)
+    }),
+{
+    super::replay_link::poised_live(fs, total, m, p);
+    let h = crate::mode_transfer::rebased(&m.heap);
+    assert forall |i: int| 0 <= i < p.h.len() implies (#[trigger] h.words()[i])@ == p.h[i] by {
+        assert(h.words()[i] == m.heap.words()[i]);
+        assert(m.heap.words()[i]@ == p.h[i]);
+    }
+    let (q, n, _, _) = short_board_table_returns(fs, bytes, ops, clock, neg, word, trial, guard, inc,
+        reader, board, p, h, tables, suffix);
+    super::replay_link::segment_fits(fs, bytes, p, n);
+    super::replay_link::mode_carry(fs, bytes, total, m, p, n);
+    (q, n)
+}
+
+/// Compare the observed board tail with the exact paid planned prefix.
+/// The final cat pays before it writes; the following push pays separately.
+#[verifier::spinoff_prover]
+pub(super) proof fn short_board_observed_tail(fs: Seq<Function>, bytes: Seq<u8>, total: int,
+    p: Plain, n: nat, q: Plain, cat: Plain, push: Plain, dst: u64, src: u64,
+    v: Seq<ModeMachine>, answers: Seq<ModeAnswer>, k: nat)
+    requires n > 4, k == n || k == n - 3 || k == n - 4,
+        p.run(fs, bytes, n) == Turn::Go(q), p.safe(fs, bytes, n),
+        p.run(fs, bytes, (n - 3) as nat) == Turn::Go(push),
+        p.run(fs, bytes, (n - 4) as nat) == Turn::Go(cat),
+        p.live() + ((if k == n - 4 { cat.used } else { q.used }) - p.used)
+            <= crate::mode_transfer::quota(),
+        q.h.len() == p.h.len() <= 2_000_001 && cat.h.len() == p.h.len() && push.h == q.h,
+        cat.h[4] == p.h[4] && cat.h[5] == p.h[5] && q.h[4] == p.h[4] && q.h[5] == p.h[5],
+        cat.live() == p.live() + (cat.used - p.used),
+        q.live() == p.live() + (q.used - p.used), push.live() == q.live(), push.used == q.used,
+        q.paid == push.paid + 1 && push.paid == cat.paid + 3 && cat.turn(fs, bytes) == Turn::Go(push),
+        push.pc == 50 && at(fs, push, 0) == Kind::Local(Push(0)) && push.turn(fs, bytes) is Go,
+        push.turn(fs, bytes)->Go_0.paid == q.paid,
+        cat.pc == 49 && at(fs, cat, 0) == Kind::Op(17) && cat.pc + 1 < fs[cat.id as int].code@.len(),
+        cat.x == Words::Put(src, Box::new(one(dst))), 5 < dst < src < cat.h.len(),
+        cat.h[src as int].len() == 132 && q.used == cat.used + 132,
+        v.len() == answers.len() + 1, k <= answers.len(), mode_poised(fs, total, v[0], p),
+        forall |i: int| 0 <= i < answers.len() ==> #[trigger] mode_host(fs, bytes, v[i], v[i + 1], answers[i]),
+        ({
+            let free = v[0].heap.free() as int;
+            let charge = 8 * (q.used - p.used);
+            &&& (k == n ==> total == q.paid && free == charge && answers.len() == n)
+            &&& (k == n - 3 ==> total + 1 == q.paid && free >= charge && answers.len() == k + 1)
+            &&& (k == n - 4 ==> q.paid <= total + 1 && (free + 1 == charge || free + 8 == charge)
+                && answers.len() == k + 1)
+        }),
+    ensures forall |i: int| 0 <= i < k ==> #[trigger] answers[i] == (ModeAnswer { told: Answer::Moved, fault: None }),
+        ({
+            let end = v[k as int];
+            if k == n {
+                &&& mode_poised(fs, total, end, q)
+                &&& end.vm.fuel == 0 && end.heap.free() == 0
+            } else if k == n - 3 {
+                &&& end.vm.frame.pc == 50 && end.vm.fuel == 0
+                &&& answers[k as int] == (ModeAnswer { told: Answer::Stopped, fault: None })
+            } else {
+                let failed = v[k as int + 1];
+                &&& end.vm.frame.pc == 49
+                &&& answers[k as int] == (ModeAnswer {
+                    told: Answer::Stopped, fault: Some(crate::mode_heap::MEMORY) })
+                &&& failed.vm.frame == end.vm.frame && failed.vm.fuel + 3 == end.vm.fuel
+                &&& failed.heap.words()[dst as int]@
+                    == cat.h[dst as int] + cat.h[src as int].take(131)
+            }
+        }),
+{
+    let funded = if k == n { q } else if k == n - 3 { push } else { cat };
+    let observed = v.take(k as int + 1);
+    let moved = answers.take(k as int);
+    assert forall |i: int| 0 <= i < k implies
+        #[trigger] mode_host(fs, bytes, observed[i], observed[i + 1], moved[i]) by {
+        assert(observed[i] == v[i] && observed[i + 1] == v[i + 1] && moved[i] == answers[i]);
+    }
+    mode_exact_paid_prefix(fs, bytes, total, p, n, k, funded, observed, moved);
+    assert forall |i: int| 0 <= i < k implies
+        #[trigger] answers[i] == (ModeAnswer { told: Answer::Moved, fault: None }) by {
+        assert(moved[i] == answers[i]);
+    }
+    let start = v[0];
+    let end = v[k as int];
+    assert(observed[0] == start && observed[k as int] == end);
+    super::replay_link::poised_live(fs, total, start, p);
+    super::replay_link::poised_live(fs, total, end, funded);
+    let rebased = crate::mode_transfer::rebased(&end.heap);
+    assert(super::replay_link::agrees(fs, total, end.on(rebased), funded.counted(end.heap.active() as int)));
+    assert(end.vm.frame.pc == funded.pc && end.vm.fuel + funded.paid == total);
+    assert(start.heap.words()[4]@ == end.heap.words()[4]@ && start.heap.words()[5]@ == end.heap.words()[5]@);
+    mode_free_delta(&start.heap, &end.heap);
+    if k == n {
+        assert(end.heap.free() == 0 && end.vm.fuel == 0);
+    } else {
+        let i = k as int;
+        let next = v[i + 1];
+        let answer = answers[i];
+        assert(mode_host(fs, bytes, end, next, answer));
+        if k == n - 3 {
+            assert(end.vm.frame.pc == 50 && end.vm.fuel == 0);
+            mode_unfunded_scalar(fs, bytes, total, end, next, push, push.turn(fs, bytes)->Go_0, answer);
+        } else {
+            assert(cat.pc == 49);
+            assert(end.vm.frame.pc == 49);
+            assert(end.heap.free() < 8 * cat.h[src as int].len());
+            mode_cat_capacity_edge(fs, bytes, total, end, next, cat, push, answer, dst, src, Words::Empty);
+            assert(cat.h[src as int].drop_last() =~= cat.h[src as int].take(131));
+        }
+    }
+}
+
+/// The ordinary three-division caller pays the eight arguments and the
+/// actual Euclidean prefix before budgeting the board at PC47.
+#[verifier::spinoff_prover]
+pub(super) proof fn short_board_after_euclid(fs: Seq<Function>, bytes: Seq<u8>,
+    ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
+    guard: usize, inc: usize, reader: usize, board: usize, caller: RowPoint, prefix: EuclidPrefix,
+    p: Plain, m: super::replay_link::ModeMachine, total: int, tables: ColumnCall, suffix: SumSuffix)
+    -> (out: (Plain, nat))
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        crate::procedure::valid_program(fs, ops), prefix.steps(fs, clock, neg, word),
+        prefix.start.at.len() > 12, caller.heaps.len() > 0,
+        caller.call(fs, prefix.start.at[0]), caller.active.vm.fuel >= 18363,
+        super::replay_link::mode_poised(fs, total, m, p),
+        m.id == prefix.next.active.id && m.vm == prefix.next.active.vm
+            && m.slots == prefix.next.active.slots,
+        m.callers.len() > 0 && m.callers.last() == (super::replay_link::Waiting {
+            id: caller.active.id, vm: caller.active.vm, slots: caller.active.slots,
+        }),
+        prefix.next.heaps.len() > 0 && m.heap.words() == prefix.next.heaps.last().words(),
+        m.vm.frame.depth + clock < 128,
+        tables.clock_tables(suffix), suffix.start().heaps.len() > 0, suffix.exit().heaps.len() > 0,
+        tables.next.active.slots.len() > 26,
+        ({
+            let a = prefix.start.at[0];
+            let l = a.active.slots;
+            let t = tables.next.active.slots;
+            let h = caller.heaps.last();
+            let z = suffix.exit().heaps.last();
+            &&& a.active.id == clock && h.valid() && l[1].value > 0 && l[6].value == 3
+            &&& 0 < l[7].value < l[2].value && l[2].value > 5
+            &&& l[2].value == t[23].value && l[3].value == t[24].value
+            &&& l[4].value == t[25].value && l[5].value == t[26].value
+            &&& retains(&z, &h, t[25].value, z.words().len())
+            &&& board_suffix(&suffix.start().heaps.last(), t[26].value)
+            &&& h.active() + crate::business_bounds::clock_bytes(l[0].value, l[1].value) + 1776
+                <= crate::mode_transfer::quota()
+        }),
+    ensures ({
+        let (q, n) = out;
+        &&& m.vm.fuel + 203 == caller.active.vm.fuel
+        &&& p.pc == 47 && p.l[11] == 3 && n > 0 && p.run(fs, bytes, n) == Turn::Go(q)
+        &&& q == (Plain { h: q.h, used: q.used, ..leaves(p, 0, q.paid) })
+        &&& q.paid - (total - caller.active.vm.fuel) <= 18363
+        &&& q.used - p.used <= 1776 && q.h.len() == p.h.len()
+        &&& p.safe(fs, bytes, n)
+        &&& super::replay_link::mode_surely(fs, bytes, total, m, p, n)
+    }),
+{
+    reveal(clock_graph);
+    let a = prefix.start.at[0];
+    let e = prefix.next;
+    let orig = caller.heaps.last();
+    let initial = suffix.exit().heaps.last();
+    let after = e.heaps.last();
+    let h = crate::mode_transfer::rebased(&m.heap);
+    let l = a.active.slots;
+    let table = tables.next.active.slots[25].value;
+    assert(0 < l[7].value < l[2].value < table < initial.words().len() <= orig.words().len());
+    prefix.counted(fs, clock, neg, word, caller);
+    assert(a.active.vm.fuel + 8 == caller.active.vm.fuel);
+    assert(e.active.vm.stack.len() == e.active.vm.frame.base);
+    super::replay_link::poised_live(fs, total, m, p);
+    assert(h.words() == after.words());
+    assert(h.active() == after.active());
+    assert(super::replay_link::agrees(fs, total, m.on(h), p.counted(m.heap.active() as int)));
+    assert(p.pc == 47 && p.x == Words::Empty && p.rest is Above);
+    assert(super::replay_link::valued(m.slots, p.l));
+    assert(p.l.len() == 15 && m.slots.len() == 15);
+    assert forall |j: int| 0 <= j < 8 implies #[trigger] p.l[j] == l[j].value by {
+        assert(e.active.slots[j] == l[j]);
+        assert(m.slots[j] == e.active.slots[j]);
+        assert(p.l[j] == m.slots[j].value);
+    }
+    assert(p.l[0] == l[0].value && p.l[1] == l[1].value && p.l[11] == 3);
+    assert(h.valid() && h.words().len() == p.h.len());
+    crate::buffer_rules::replay_limits();
+    assert(p.h.len() <= 2_000_001);
+    assert(retains(&initial, &h, table, initial.words().len())) by {
+        assert forall |j: int| table <= j < initial.words().len() implies
+            #[trigger] h.words()[j] == initial.words()[j] by {
+            assert(j != l[7].value);
+            assert(h.words()[j] == after.words()[j] && after.words()[j] == orig.words()[j]);
+        }
+    }
+    short_board_table_on_mode(fs, bytes, ops, clock, neg, word, trial, guard, inc,
+        reader, board, p, m, total, tables, suffix)
 }
 
 }

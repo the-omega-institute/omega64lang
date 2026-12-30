@@ -56130,6 +56130,37 @@ spec fn trial_graph(fs:Seq<Function>,id:usize,neg:usize,used:usize,slots:usize,h
     &&& slots_run_code(fs,slots,neg) && slots_ones_code(fs,slots,neg,used)
 }
 
+spec fn slot_child_ok(c:Seq<crate::procedure::Instruction>,p:int,checked:Seq<bool>) -> bool {
+    let op = c[p].kind;
+    match op {
+        Kind::Call(id) => id < checked.len() && checked[id as int],
+        Kind::Text { .. } => p+1 < c.len() && c[p+1].kind == Kind::Op(23),
+        Kind::Op(12..=21) => false,
+        _ => true,
+    }
+}
+
+spec fn slot_child_code(fs:Seq<Function>,id:int,checked:Seq<bool>) -> bool {
+    let c = fs[id].code@;
+    forall |p:int| 0 <= p < c.len() ==> #[trigger] slot_child_ok(c,p,checked)
+}
+
+spec fn ordinary_slot_member(reachable:Seq<bool>,id:usize) -> bool {
+    id < reachable.len() && reachable[id as int]
+}
+
+/// The decoded child graph permits a buffer instruction only when its
+/// next instruction fails before dispatch.
+spec fn ordinary_slot_call_graph(fs:Seq<Function>,slots:usize,reachable:Seq<bool>) -> bool {
+    &&& reachable.len() <= fs.len() && ordinary_slot_member(reachable,slots)
+    &&& forall |id:int| 0 <= id < reachable.len() && #[trigger] reachable[id] ==>
+        slot_child_code(fs,id,reachable)
+}
+
+pub closed spec fn clock_slots_closed(fs:Seq<Function>,slots:usize) -> bool {
+    exists |members:Seq<bool>| #[trigger] ordinary_slot_call_graph(fs,slots,members)
+}
+
 // The source checker resolves declarations by name. The proof consumes
 // the actual targets of the three calls in the two loops.
 #[verifier::opaque]
@@ -56139,7 +56170,79 @@ pub closed spec fn clock_graph(fs:Seq<Function>,clock:usize,neg:usize,word:usize
     &&& select_clock_code(fs,clock,trial,guard,neg)
     &&& clock_increment_code(fs,clock,inc) && clock_sum_code(fs,clock,reader,board)
     &&& trial_graph(fs,trial,neg,called_at(fs,trial,75),called_at(fs,trial,146),called_at(fs,trial,156))
+    &&& clock_slots_closed(fs,called_at(fs,trial,146))
 }
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> forall |p:int| 0 <= p < c@.len() ==> #[trigger] slot_child_ok(c@,p,checked@),
+))]
+fn check_slot_child_code(c:&[crate::procedure::Instruction],checked:&[bool]) -> bool {
+    let mut p = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant p <= c.len(),
+            forall |i:int| 0 <= i < p ==> #[trigger] slot_child_ok(c@,i,checked@),
+        decreases c.len()-p,
+    ))]
+    while p < c.len() {
+        let ok = match c[p].kind {
+            Kind::Call(id) => id < checked.len() && checked[id],
+            Kind::Text { .. } => p+1 < c.len() && matches!(c[p+1].kind,Kind::Op(23)),
+            Kind::Op(12..=21) => false,
+            _ => true,
+        };
+        if !ok { return false; }
+        p += 1;
+    }
+    true
+}
+
+// A decoded function calls only earlier declarations. Build the closed
+// set from the same table used to check and replay the trial.
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> clock_slots_closed(fs@,slots),
+))]
+fn check_slot_child_graph(fs:&[Function],slots:usize) -> bool {
+    if slots >= fs.len() { return false; }
+    let mut checked = Vec::new();
+    let mut id = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant id <= slots+1 <= fs.len(), checked.len() == id,
+            forall |j:int| 0 <= j < id && #[trigger] checked@[j] ==>
+                slot_child_code(fs@,j,checked@),
+        decreases slots+1-id,
+    ))]
+    while id <= slots {
+        let ok = check_slot_child_code(&fs[id].code,&checked);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let next = checked@.push(ok);
+            assert forall |j:int| 0 <= j <= id && #[trigger] next[j]
+                implies slot_child_code(fs@,j,next) by {
+                if j < id {
+                    assert(slot_child_code(fs@,j,checked@));
+                }
+                let c = fs@[j].code@;
+                assert forall |p:int| 0 <= p < c.len() implies
+                    #[trigger] slot_child_ok(c,p,next) by {
+                    assert(slot_child_ok(c,p,checked@));
+                }
+            }
+        }
+        checked.push(ok);
+        id += 1;
+    }
+    let ok = checked[slots];
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if ok {
+            reveal(clock_slots_closed);
+            assert(ordinary_slot_call_graph(fs@,slots,checked@));
+        }
+    }
+    ok
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
@@ -56152,7 +56255,8 @@ pub fn check_clock_graph(fs:&[Function],clock:usize,neg:usize,word:usize,trial:u
         || !check_clock_increment(fs,clock,inc) || !check_clock_sum(fs,clock,reader,board)
         || !check_trial_start(fs,trial,neg) || !check_final_scan(fs,trial,neg,used)
         || !check_proper_scan(fs,trial,neg) || !check_trial_dispatch(fs,trial,slots,hard)
-        || !check_slots_run(fs,slots,neg) || !check_slots_ones(fs,slots,neg,used) {
+        || !check_slots_run(fs,slots,neg) || !check_slots_ones(fs,slots,neg,used)
+        || !check_slot_child_graph(fs,slots) {
         return false;
     }
     #[cfg(verus_keep_ghost)]
