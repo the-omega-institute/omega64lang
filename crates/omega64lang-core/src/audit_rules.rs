@@ -903,3 +903,95 @@ pub fn compare_launch_sections(
     };
     Ok(run)
 }
+
+/// Marker indices at the beginning of each modeled method and of publication.
+pub const RUNTIME_METHOD_MARKERS: [usize; 15] = [1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18];
+
+pub enum RuntimeMethodFault {
+    Boundary(usize),
+    Bytes { method: usize, line: usize, start: usize, end: usize, first: usize },
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn runtime_method_boundary(prefix: Seq<u8>, marks: Seq<RuntimeMark>, method: int) -> int {
+    let index = RUNTIME_METHOD_MARKERS@[method] as int;
+    if index < marks.len() { marks[index].start as int } else { prefix.len() as int }
+}
+
+/// Each successful comparison binds the checked bytes to the expected
+/// projection supplied for that method.
+pub open spec fn runtime_method_matched(
+    prefix: Seq<u8>, marks: Seq<RuntimeMark>, expected: Seq<&[u8]>, method: int,
+) -> bool {
+    let start = runtime_method_boundary(prefix, marks, method);
+    let end = runtime_method_boundary(prefix, marks, method + 1);
+    &&& 0 <= start <= end <= prefix.len()
+    &&& prefix.subrange(start, end) == expected[method]@
+}
+}
+
+/// Check the fourteen modeled methods in their original order. If publication
+/// has no marker, use EOF as the end of the preceding method.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires checked_marks(prefix@, marks@),
+    ensures match out {
+        Ok(end) => end <= prefix.len()
+            && end as int == runtime_method_boundary(prefix@, marks@, 14)
+            && (forall |i: int| 0 <= i < 14 ==>
+                #[trigger] runtime_method_matched(prefix@, marks@, expected@, i)),
+        Err(RuntimeMethodFault::Boundary(at)) => at <= prefix.len(),
+        Err(RuntimeMethodFault::Bytes { method, line, start, end, first }) => {
+            &&& method < 14 && start <= end <= prefix.len()
+            &&& line == marks[RUNTIME_METHOD_MARKERS@[method as int] as int].line
+            &&& start as int == runtime_method_boundary(prefix@, marks@, method as int)
+            &&& end as int == runtime_method_boundary(prefix@, marks@, method as int + 1)
+            &&& first <= expected[method as int].len() && first <= end - start
+            &&& forall |i: int| 0 <= i < method ==>
+                #[trigger] runtime_method_matched(prefix@, marks@, expected@, i)
+        },
+    }
+))]
+pub fn compare_runtime_methods(
+    prefix: &[u8], marks: &[RuntimeMark], expected: &[&[u8]; 14],
+) -> Result<usize, RuntimeMethodFault> {
+    let mut start = marks[RUNTIME_METHOD_MARKERS[0]].start;
+    let mut method = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant method <= 14,
+            checked_marks(prefix@, marks@),
+            start <= prefix.len(),
+            start as int == runtime_method_boundary(prefix@, marks@, method as int),
+            forall |i: int| 0 <= i < method ==>
+                #[trigger] runtime_method_matched(prefix@, marks@, expected@, i),
+        decreases 14 - method,
+    ))]
+    while method < 14 {
+        let index = RUNTIME_METHOD_MARKERS[method + 1];
+        let end = if index < marks.len() { marks[index].start } else { prefix.len() };
+        if end < start {
+            return Err(RuntimeMethodFault::Boundary(end));
+        }
+        let next = match compare_next(prefix, start, end, expected[method]) {
+            Ok(next) => next,
+            Err(first) => return Err(RuntimeMethodFault::Bytes {
+                method, line: marks[RUNTIME_METHOD_MARKERS[method]].line, start, end, first,
+            }),
+        };
+        #[cfg(verus_keep_ghost)]
+        vstd::prelude::proof! {
+            assert(next == end);
+            assert(runtime_method_boundary(prefix@, marks@, method as int + 1) == end);
+            assert(runtime_method_matched(prefix@, marks@, expected@, method as int));
+            assert forall |i: int| 0 <= i <= method implies
+                #[trigger] runtime_method_matched(prefix@, marks@, expected@, i) by {
+                if i < method {
+                    assert(runtime_method_matched(prefix@, marks@, expected@, i));
+                }
+            }
+        }
+        start = next;
+        method += 1;
+    }
+    Ok(start)
+}

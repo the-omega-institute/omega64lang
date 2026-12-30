@@ -2907,6 +2907,28 @@ fn runtime_method_requires_a_body_after_publish_and_the_startup_wrapper() {
     let file = format!("{start}{tail}");
     super::check_runtime(file.as_bytes()).unwrap();
 
+    // A genuine run receipt only covers the suffix. These same-length edits
+    // leave that suffix untouched and must fail in production preparation.
+    let run = super::prepare_runtime(file.as_bytes()).unwrap();
+    for (segment, body, from, to) in [
+        ("tick/p/take", stack.as_str(), "exit(1)", "exit(0)"),
+        ("binary", method.as_str(), "b<64", "b<63"),
+        ("op", arm.as_str(), "let s1=27u64;", "let s1=28u64;"),
+        ("launch", tail.as_str(), "entry(self);", "entry(&self)"),
+    ] {
+        let from_at = file.find(body).unwrap() + body.find(from).unwrap();
+        let mut changed = file.clone();
+        changed.replace_range(from_at..from_at + from.len(), to);
+        assert_eq!(file.len(), changed.len());
+        assert_eq!(&file[run.start..], &changed[run.start..]);
+        omega64lang_core::procedure_render::compare_runtime_run(changed.as_bytes(), &run).unwrap();
+        let first = super::first_difference(from.as_bytes(), to.as_bytes()).unwrap() + from_at;
+        let line = 1 + file[..first].bytes().filter(|&byte| byte == b'\n').count();
+        assert_eq!(super::prepare_runtime(changed.as_bytes()).err().unwrap(),
+            format!("program.rs H::{segment}: line {line}, byte {first}: expected 0x{:02x}, got 0x{:02x}",
+                file.as_bytes()[first], changed.as_bytes()[first]));
+    }
+
     for (from, to, subject) in [
         ("fuel:u64,", "fuel:u32,", "state"),
         ("}\nimpl H{", "}\n// extra\nimpl H{", "state"),

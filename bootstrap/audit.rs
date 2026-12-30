@@ -19,11 +19,11 @@ mod tests;
 mod meter;
 
 use omega64lang_core::audit_rules::{
-    compare_launch_sections, compare_next, first_difference, scan_runtime_markers,
-    LaunchSectionFault, RUNTIME_MARKERS,
+    compare_next, first_difference, scan_runtime_markers, LaunchSectionFault,
+    RuntimeMethodFault, RUNTIME_MARKERS,
 };
 use omega64lang_core::procedure::ARTIFACT_LIMIT;
-use omega64lang_core::procedure_render::RuntimeRun;
+use omega64lang_core::procedure_render::{prepare_runtime_sections, RuntimeRun, RuntimeSectionFault};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -481,7 +481,7 @@ fn check_stops(methods: &str, calls: &[&str]) -> Result<(), String> {
 }
 
 // Recognize the generator's standalone boundary lines, not arbitrary Rust.
-// verus-boundary b10db83be83835f4359b4b6f92d327540440ec0abd322cc8f1388e70de871986 保留前序宿主投影和比较，将同次 run 缓冲和原坐标交还核心做末段比较。
+// verus-boundary 5b25b3d98add20ba3e41b9c677856061baffac5384637cb71c74873e7ccef4fc 按原次序调用宿主投影及已验证的字节比较，将原拒绝翻译成首差诊断或交还同次 run。
 fn prepare_runtime(prefix: &[u8]) -> Result<RuntimeRun, String> {
     // The bootstrap shares the numeric methods up to the business-only row wrapper.
     let proved = omega64lang_core::business_runtime::proved_prefix()?;
@@ -493,56 +493,51 @@ fn prepare_runtime(prefix: &[u8]) -> Result<RuntimeRun, String> {
 
     let invalid = |offset| format!("program.rs: byte {offset}: missing or ambiguous runtime method boundaries");
     let marks = scan_runtime_markers(prefix).map_err(invalid)?;
-    // EOF is the comparison boundary when publish is absent.
-    let positions = std::array::from_fn(|idx| {
-        marks.get(idx).map_or((0, prefix.len()), |mark| (mark.line, mark.start))
-    });
-    let [stack, fee, allocation, literal, status, input, lookup, cells, copying, formatting, packing, save, binary, arm] = runtime_methods()?;
-    let [owner, tick, _, _, charge, fresh, text, io, read, handle, stream, append, cut, pack, filename, _, start, op, publish] = positions;
-    if tick.1 != owner.1 + RUNTIME_MARKERS[0].len() { return Err(invalid(tick.1)); }
-    if owner.1 < end { return Err(invalid(owner.1)); }
+    let methods = runtime_methods()?;
+    let owner = marks[0].start;
+    let tick = marks[1].start;
+    if tick != owner + RUNTIME_MARKERS[0].len() { return Err(invalid(tick)); }
+    if owner < end { return Err(invalid(owner)); }
     compare_at("program.rs H::state", STATE.as_bytes(), prefix,
-        proved[..end].lines().count() + 1, &mut at, owner.1)?;
-    // The ordered line scan matched impl H{\n and tick starts immediately after it.
-    at += RUNTIME_MARKERS[0].len();
-    for (subject, text, line, next) in [
-        ("program.rs H::tick/p/take", stack, tick.0, charge.1),
-        ("program.rs H::charge", fee, charge.0, fresh.1),
-        ("program.rs H::fresh", allocation, fresh.0, text.1),
-        ("program.rs H::text", literal, text.0, io.1),
-        ("program.rs H::io_check", status, io.0, read.1),
-        ("program.rs H::read_into", input, read.0, handle.1),
-        ("program.rs H::handle", lookup, handle.0, stream.1),
-        ("program.rs H::buffers", cells, stream.0, append.1),
-        ("program.rs H::append/copy", copying, append.0, cut.1),
-        ("program.rs H::cut/decimal", formatting, cut.0, pack.1),
-        ("program.rs H::pack", packing, pack.0, filename.1),
-        ("program.rs H::save", save, filename.0, start.1),
-        ("program.rs H::binary", binary, start.0, op.1),
-        ("program.rs H::op", arm, op.0, publish.1),
-    ] {
-        compare_at(subject, text.as_bytes(), prefix, line, &mut at, next)?;
-    }
-    if !prefix[publish.1..].starts_with(b"fn publish(&mut self,)->u64{\n") { return Err(invalid(publish.1)); }
-    // Every byte between the numeric code and the user marker has an owner.
-    // Use the projected lengths, not a search for launch/run in unverified text.
+        proved[..end].lines().count() + 1, &mut at, owner)?;
+    let sections = methods.each_ref().map(|method| method.as_bytes());
     let buffers = include_str!("../crates/omega64lang-core/src/procedure_render/buffers.rs");
     let binary = include_str!("../crates/omega64lang-core/src/procedure_render/binary.rs");
-    let publication = project_publish(buffers)?;
-    let launch = project_launch(buffers)?;
-    let line = publish.0;
-    let run = compare_launch_sections(prefix, at, publication.as_bytes(), launch.as_bytes())
-        .map_err(|fault| match fault {
+    prepare_runtime_sections(
+        prefix,
+        &marks,
+        &sections,
+        || Ok((project_publish(buffers)?, project_launch(buffers)?)),
+        |publication, launch| {
+            let line = marks[18].line + publication.lines().count() + launch.lines().count();
+            Ok((line, project_run(binary)?))
+        },
+    ).map_err(|fault| match fault {
+        RuntimeSectionFault::Method(RuntimeMethodFault::Boundary(offset))
+        | RuntimeSectionFault::PublishBoundary(offset) => invalid(offset),
+        RuntimeSectionFault::Method(RuntimeMethodFault::Bytes { method, line, start, end, first }) => {
+            let subject = [
+                "program.rs H::tick/p/take", "program.rs H::charge",
+                "program.rs H::fresh", "program.rs H::text",
+                "program.rs H::io_check", "program.rs H::read_into",
+                "program.rs H::handle", "program.rs H::buffers",
+                "program.rs H::append/copy", "program.rs H::cut/decimal",
+                "program.rs H::pack", "program.rs H::save",
+                "program.rs H::binary", "program.rs H::op",
+            ][method];
+            comparison_error(subject, sections[method], prefix, line, start, end, first)
+        },
+        RuntimeSectionFault::Launch { publish, publication, launch, error } => match error {
             LaunchSectionFault::Publish { end, first } => comparison_error(
-                "program.rs H::publish", publication.as_bytes(), prefix, line, at, end, first,
+                "program.rs H::publish", publication.as_bytes(), prefix, marks[18].line, publish, end, first,
             ),
             LaunchSectionFault::Launch { start, end, first } => comparison_error(
                 "program.rs H::launch", launch.as_bytes(), prefix,
-                line + publication.lines().count(), start, end, first,
+                marks[18].line + publication.lines().count(), start, end, first,
             ),
-        })?;
-    let line = line + publication.lines().count() + launch.lines().count();
-    Ok(RuntimeRun { line, start: run, bytes: project_run(binary)? })
+        },
+        RuntimeSectionFault::Projection(error) => error,
+    })
 }
 
 // verus-boundary 81f9339b7fa7f76103d6b64b9bcfd89f0e5749a7ee2ecb64c14b8d529b6b3741 用末段原比较位置格式化宿主首错。

@@ -1,6 +1,7 @@
 //! Canonical user functions and v2 node records consumed by the self audit.
 //! Ghost prefixes retain the PC of an omitted statement as well as live lines.
 use alloc::vec::Vec;
+use alloc::string::String;
 use crate::business_render::{append, write_decimal};
 use crate::control::Reach;
 use crate::procedure::{Function, Kind};
@@ -10,6 +11,8 @@ use crate::{business_render::decimal, procedure::Instruction};
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::assert_seqs_equal;
+#[cfg(verus_keep_ghost)]
+use vstd::utf8::encode_utf8;
 
 pub mod flow;
 pub mod statement;
@@ -2318,15 +2321,43 @@ pub struct RuntimeRun {
 
 #[cfg(verus_keep_ghost)]
 verus! {
-/// The final comparison used the run returned by the same host preparation.
+/// Bind the compared methods, publication and launch to the same prefix
+/// which will subsequently be compared with the returned run.
+pub open spec fn prepared_runtime_sections(
+    prefix: Seq<u8>, run: RuntimeRun, marks: Seq<crate::audit_rules::RuntimeMark>,
+    methods: Seq<&[u8]>, publication: Seq<u8>, launch: Seq<u8>,
+) -> bool {
+    let publish_start = crate::audit_rules::runtime_method_boundary(prefix, marks, 14);
+    let launch_start = publish_start + publication.len();
+    &&& crate::audit_rules::checked_marks(prefix, marks)
+    &&& marks.len() == 19 && methods.len() == 14
+    &&& forall |i: int| 0 <= i < 14 ==>
+        #[trigger] crate::audit_rules::runtime_method_matched(prefix, marks, methods, i)
+    &&& 0 <= publish_start <= launch_start <= run.start <= prefix.len()
+    &&& prefix.subrange(publish_start, launch_start) == publication
+    &&& prefix.subrange(launch_start, run.start as int) == launch
+}
+
+/// The host preparation and the final comparison concern one prefix and run.
+/// A caller may instantiate the relation with its own verified preparation
+/// facts about that same pair.
 #[verifier::prophetic]
-pub open spec fn runtime_checked<'a, E, C: FnOnce(&'a [u8]) -> Result<RuntimeRun, E>>(
-    rust: Seq<u8>, split: usize, check: C,
+pub open spec fn runtime_checked_with<'a, E, C: FnOnce(&'a [u8]) -> Result<RuntimeRun, E>>(
+    rust: Seq<u8>, split: usize, check: C, prepared: spec_fn(Seq<u8>, RuntimeRun) -> bool,
 ) -> bool {
     &&& split <= rust.len()
     &&& exists |prefix: &'a [u8], run: RuntimeRun| #[trigger] check.ensures((prefix,), Ok(run))
         && prefix@ == rust.take(split as int) && run.start <= split
         && rust.subrange(run.start as int, split as int) == run.bytes@
+        && prepared(prefix@, run)
+}
+
+/// The base audit accepts host callbacks that only prepare the run suffix.
+#[verifier::prophetic]
+pub open spec fn runtime_checked<'a, E, C: FnOnce(&'a [u8]) -> Result<RuntimeRun, E>>(
+    rust: Seq<u8>, split: usize, check: C,
+) -> bool {
+    runtime_checked_with(rust, split, check, |_, _| true)
 }
 }
 
@@ -2347,6 +2378,76 @@ pub fn compare_runtime_run(prefix: &[u8], run: &RuntimeRun) -> Result<(), usize>
     Ok(())
 }
 
+/// Check both groups of sections before producing the run used by the audit.
+/// The host supplies expected projections and the original diagnostic line.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires crate::audit_rules::checked_marks(prefix@, marks@),
+        project.requires(()),
+        forall |publication: &str, launch: &str| #[trigger] make_run.requires((publication, launch)),
+    ensures match out {
+            Ok(run) => exists |text: (String, String)| #[trigger] project.ensures((), Ok(text))
+                && prepared_runtime_sections(prefix@, run, marks@, methods@,
+                    encode_utf8(text.0@), encode_utf8(text.1@)),
+            Err(_) => true,
+    },
+))]
+pub fn prepare_runtime_sections<E, P, F>(
+    prefix: &[u8], marks: &[crate::audit_rules::RuntimeMark], methods: &[&[u8]; 14],
+    project: P, make_run: F,
+) -> Result<RuntimeRun, RuntimeSectionFault<E>>
+where
+    P: FnOnce() -> Result<(String, String), E>,
+    F: FnOnce(&str, &str) -> Result<(usize, Vec<u8>), E>,
+{
+    let publish = match crate::audit_rules::compare_runtime_methods(prefix, marks, methods) {
+        Ok(publish) => publish,
+        Err(e) => return Err(RuntimeSectionFault::Method(e)),
+    };
+    let publish_marker = "fn publish(&mut self,)->u64{\n".as_bytes();
+    if marks.len() != 19 || prefix.len() - publish < publish_marker.len()
+        || crate::audit_rules::first_difference(
+            publish_marker, &prefix[publish..publish + publish_marker.len()],
+        ).is_some()
+    {
+        return Err(RuntimeSectionFault::PublishBoundary(publish));
+    }
+    let result = project();
+    let (publication, launch) = match result {
+        Ok(text) => text,
+        Err(e) => return Err(RuntimeSectionFault::Projection(e)),
+    };
+    let start = match crate::audit_rules::compare_launch_sections(
+        prefix, publish, publication.as_str().as_bytes(), launch.as_str().as_bytes(),
+    ) {
+        Ok(start) => start,
+        Err(error) => return Err(RuntimeSectionFault::Launch { publish, publication, launch, error }),
+    };
+    let (line, bytes) = match make_run(publication.as_str(), launch.as_str()) {
+        Ok(out) => out,
+        Err(e) => return Err(RuntimeSectionFault::Projection(e)),
+    };
+    let run = RuntimeRun { line, start, bytes };
+    #[cfg(verus_keep_ghost)]
+    vstd::prelude::proof! {
+        assert(project.ensures((), Ok((publication, launch))));
+        assert(prepared_runtime_sections(prefix@, run, marks@, methods@,
+            encode_utf8(publication@), encode_utf8(launch@)));
+    }
+    Ok(run)
+}
+
+pub enum RuntimeSectionFault<E> {
+    Method(crate::audit_rules::RuntimeMethodFault),
+    PublishBoundary(usize),
+    Launch {
+        publish: usize,
+        publication: String,
+        launch: String,
+        error: crate::audit_rules::LaunchSectionFault,
+    },
+    Projection(E),
+}
+
 /// Prepare the runtime and compare its final run on the core audit's split.
 /// A core rejection takes priority over any runtime discrepancy.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -2355,6 +2456,10 @@ pub fn compare_runtime_run(prefix: &[u8], run: &RuntimeRun) -> Result<(), usize>
         Ok((root, seal)) => {
             &&& audited(fs@, bytes@, rust@, split, nodes@, budget, root, seal)
             &&& runtime_checked(rust@, split, check_runtime)
+            &&& forall |prepared: spec_fn(Seq<u8>, RuntimeRun) -> bool|
+                (forall |prefix: &'a [u8], run: RuntimeRun|
+                    #[trigger] check_runtime.ensures((prefix,), Ok(run)) ==> prepared(prefix@, run))
+                ==> #[trigger] runtime_checked_with(rust@, split, check_runtime, prepared)
             &&& bytes@.len() <= 524288 && budget == 500000000 ==>
                 audited_erasure(fs@, bytes@, rust@, split, nodes@, budget, root, seal)
         },
@@ -2404,6 +2509,14 @@ pub fn audit_with_runtime<'a, O: ReplayObserver, E, C: FnOnce(&'a [u8]) -> Resul
                 );
                 assert(check_runtime.ensures((prefix,), Ok(run)));
                 assert(runtime_checked(rust@, split, check_runtime));
+                assert forall |prepared: spec_fn(Seq<u8>, RuntimeRun) -> bool|
+                    (forall |input: &'a [u8], candidate: RuntimeRun|
+                        #[trigger] check_runtime.ensures((input,), Ok(candidate))
+                        ==> prepared(input@, candidate))
+                    implies #[trigger] runtime_checked_with(rust@, split, check_runtime, prepared) by {
+                    assert(prepared(prefix@, run));
+                    assert(runtime_checked_with(rust@, split, check_runtime, prepared));
+                }
                 if bytes@.len() <= 524288 && budget == 500000000 {
                     prove_audited_erasure(fs@, bytes@, rust@, split, nodes@, root, seal);
                 }
