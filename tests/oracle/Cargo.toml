@@ -18,5 +18,9 @@ path = "../../crates/omega64lang-cli/src/main.rs"
 name = "differential"
 path = "differential.rs"
 
+[[test]]
+name = "six_state_segments"
+path = "six_state_segments.rs"
+
 [dev-dependencies]
 omega64lang-core = { path = "../../crates/omega64lang-core" }
