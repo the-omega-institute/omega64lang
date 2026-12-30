@@ -1113,6 +1113,7 @@ proof fn ordinary_indexed_entry<'a, E, C: FnOnce(&'a [u8]) -> Result<render::Run
         &&& first.active.slots.len() == 0 && first.callers.len() == 0
         &&& binary::site(fs, bytes, files, first, 27)
         &&& first == (crate::front_guard::RowPoint { heaps: seq![r], ..root.first_point(fs) })
+        &&& r.valid() && first.heaps.len() == 1 && first.heaps.last().valid()
         &&& v.len() == 2 && crate::front_guard::vm_prefix(fs, bytes, v)
         &&& crate::front_guard::RowTrace::ordinary_edges(fs, bytes, v, seq![root.segment, root.segment])
         &&& render::entry_prefix(fs, bytes, files, main, first.active.vm)
@@ -1222,7 +1223,8 @@ proof fn ordinary_indexed_guard_prefix<'a, E, C: FnOnce(&'a [u8]) -> Result<rend
         &&& binary::ordinary_guard_sites(fs, bytes, files, id)
         &&& crate::front_guard::vm_prefix(fs, bytes, v)
         &&& v[1].active.vm.frame.pc == 1 && v[2].active.vm.frame.pc == 2
-        &&& v[3].active.vm.frame.pc == 3 && v[4].active.vm.frame.pc == 8
+        &&& v[3].active.vm.frame == (crate::control::ReplayFrame { pc: 3, ..v[0].active.vm.frame })
+        &&& v[4].active.vm.frame.pc == 8
         &&& states[1].stack == seq![0u64] && states[1].fuel == 499999995
         &&& states[2] == (HStateProjection { stack: seq![0u64, 3u64], fuel: 499999994, ..states[1] })
         &&& states[3] == (HStateProjection { stack: seq![0u64], fuel: 499999990, ..states[1] })
@@ -1238,6 +1240,9 @@ proof fn ordinary_indexed_guard_prefix<'a, E, C: FnOnce(&'a [u8]) -> Result<rend
         &&& v[4].active.vm.stack.len() == 0 && v[4].active.vm.fuel == states[4].fuel
         &&& forall |i: int| 0 <= i < v.len() ==> {
             let q = #[trigger] v[i];
+            &&& q.active.id == id && q.active.slots == v[0].active.slots
+            &&& q.active.vm.frame.base == 0 && q.active.vm.frame.depth == 1
+            &&& q.callers == v[0].callers && q.heaps == v[0].heaps && q.files == v[0].files
             &&& crate::control::values(q.active.vm.stack) == states[i].stack
             &&& q.active.vm.fuel == states[i].fuel
         }
@@ -1252,7 +1257,15 @@ proof fn ordinary_indexed_guard_prefix<'a, E, C: FnOnce(&'a [u8]) -> Result<rend
     let (first, w, o, states) = ordinary_indexed_entry(source, table, h, fs, bytes, rust, split, nodes, check, root);
     let (v, guard) = binary::indexed_ordinary_guard(fs, bytes, files, first, states.1);
     assert(v[0] == first[0] && v[1] == first[1]);
+    assert(v[0].active.vm.frame == root.frame);
+    assert(v[1].active.vm.frame == (crate::control::ReplayFrame { pc: 1, ..root.frame }));
     assert(v[0].heaps.last().words() == w[0].heap.words());
+    assert(v.take(2) =~= first);
+    assert(w[0].vm == v[0].active.vm && w[1].vm == v[1].active.vm);
+    assert(v[0].heaps.last().valid() && w[0].heap.valid() && w[0].heap.balanced());
+    assert(binary::site(fs, bytes, files, v[0], 27));
+    assert(render::entry_prefix(fs, bytes, files, end.id, v[0].active.vm));
+    assert(binary::ordinary_guard_sites(fs, bytes, files, end.id));
     assert(v[1].active.kind(fs) == crate::procedure::Kind::Local(crate::control::Local::Push(3)));
     assert(v[2].active.vm.stack == crate::control::local_stack(
         crate::control::Local::Push(3), v[1].active.vm.stack, v[1].active.slots));
@@ -1269,8 +1282,15 @@ proof fn ordinary_indexed_guard_prefix<'a, E, C: FnOnce(&'a [u8]) -> Result<rend
     assert(branch.vm_step(fs, bytes, v[4]));
     assert(v[4].active.slots == branch.active.slots);
     let physical = seq![states.0] + guard;
+    assert(physical[0] == states.0 && physical[1] == states.1);
+    assert(v[0].heaps == seq![crate::mode_transfer::rebased(&w[0].heap)]);
+    assert(crate::front_guard::RowTrace::ordinary_edges(fs, bytes, v.take(2),
+        seq![w[0].segment, w[0].segment]));
     assert forall |i: int| 0 <= i < v.len() implies {
         let q = #[trigger] v[i];
+        &&& q.active.id == end.id && q.active.slots == v[0].active.slots
+        &&& q.active.vm.frame.base == 0 && q.active.vm.frame.depth == 1
+        &&& q.callers == v[0].callers && q.heaps == v[0].heaps && q.files == v[0].files
         &&& crate::control::values(q.active.vm.stack) == physical[i].stack
         &&& q.active.vm.fuel == physical[i].fuel
     } by {
@@ -1280,6 +1300,14 @@ proof fn ordinary_indexed_guard_prefix<'a, E, C: FnOnce(&'a [u8]) -> Result<rend
             assert(physical[0] == states.0);
         }
     }
+    assert(binary::relay::ordinary_entry_projection(h, source, table, physical[0]));
+    assert(binary::first_mode_physical_result(h, (physical[0], physical[1])));
+    assert(render::physical_binary(10, physical[2].stack, physical[2].fuel,
+        physical[3].stack, physical[3].fuel, physical[3].fault));
+    assert(render::flow::action(fs, v[3], v[4]) && render::local_effect(fs, v[1], v[2]));
+    assert(v[4].active.vm.fuel == physical[4].fuel && v[4].active.kind(fs) == crate::procedure::Kind::Op(27));
+    assert(w[0].id == end.id && w[0].slots == v[0].active.slots && w[0].files == v[0].files);
+    assert(v[4].callers == v[1].callers && v[4].heaps == v[1].heaps && v[4].files == v[1].files);
     (v, physical, w, o)
 }
 }
@@ -1295,7 +1323,7 @@ use crate::scalar_closure::expansion;
 
 #[verifier::spinoff_prover]
 fn ordinary_indexed_guard<'a, E, C: FnOnce(&'a [u8]) -> Result<render::RuntimeRun, E>>(
-    program: &[procedure::Function], root: procedure::ReplayStart, h: &H,
+    program: &[procedure::Function], root: procedure::ReplayStart, h: &mut H,
     Ghost(source): Ghost<Seq<u8>>, Ghost(table): Ghost<Seq<u8>>, Ghost(bytes): Ghost<Seq<u8>>,
     Ghost(rust): Ghost<Seq<u8>>, Ghost(split): Ghost<usize>, Ghost(nodes): Ghost<Seq<u8>>,
     Ghost(check): Ghost<C>, Ghost(end): Ghost<procedure::ReplayStart>,
@@ -1303,7 +1331,7 @@ fn ordinary_indexed_guard<'a, E, C: FnOnce(&'a [u8]) -> Result<render::RuntimeRu
     Ghost(witness): Ghost<crate::front_guard::DrivePath>,
 ) -> (out: Ghost<(Seq<crate::front_guard::RowPoint>, Seq<HStateProjection>,
     Seq<crate::front_guard::ModeMachine>, Seq<crate::front_guard::ModeAnswer>)>)
-    requires h.ordinary_loaded(source, table),
+    requires old(h).ordinary_loaded(source, table),
         render::runtime_checked(rust, split, check),
         render::audited(program@, bytes, rust, split, nodes, 500_000_000, end, seal),
         crate::front_guard::drive_delivered(witness, &end, program@, bytes, seal),
@@ -1313,9 +1341,27 @@ fn ordinary_indexed_guard<'a, E, C: FnOnce(&'a [u8]) -> Result<render::RuntimeRu
         program@.len() <= usize::MAX,
         (exists |names: usize, render: usize|
             #[trigger] crate::front_guard::main_render_code(program@, bytes, end.id, names, render)),
-    ensures ({
-        let (v, physical, w, o) = out@;
-        &&& v.len() == 5 && physical.len() == 5
+    ensures
+      ({
+        let (rows, states, turns, answers) = out@;
+        &&& rows.len() == 6 && states.len() == 6
+        &&& turns.len() == 6 && answers.len() == 5
+        &&& crate::front_guard::ordinary_second_turn(program@, bytes, turns, answers)
+        &&& states[5] == binary::relay::h_projection(final(h))
+        &&& states[5] == binary::relay::read_mode_projection(states[4])
+        &&& states[5] == (HStateProjection { stack: seq![0u64], fuel: 499999987, ..states[4] })
+        &&& rows[5].active.vm.frame == (crate::control::ReplayFrame { pc: 9, ..rows[4].active.vm.frame })
+        &&& rows[5].active.vm.stack == seq![ReplayWord { value: 0, origin: None }]
+        &&& rows[5].active.vm.fuel == 499999987
+        &&& turns[5] == (ModeMachine { vm: rows[5].active.vm, ..turns[4] })
+        &&& rows[4].vm_step(program@, bytes, rows[5])
+        &&& RowTrace::ordinary_operation(program@, bytes, rows[4], rows[5],
+            turns[4].segment, turns[5].segment)
+      }),
+      ({
+        let (rows, states, turns, answers) = out@;
+        let (v, physical, w, o) = (rows.take(5), states.take(5), turns.take(5), answers.take(4));
+        &&& v.len() == 5 && physical.len() == 5 && w.len() == 5 && o.len() == 4
         &&& crate::front_guard::ordinary_guard_turns(program@, bytes, w, o)
         &&& crate::front_guard::ordinary_first_turn(program@, bytes, w.take(2), o.take(1))
         &&& w[0].segment == witness.start.segment && w[1].segment == w[0].segment
@@ -1347,8 +1393,13 @@ fn ordinary_indexed_guard<'a, E, C: FnOnce(&'a [u8]) -> Result<render::RuntimeRu
             &&& w[i].heap == w[0].heap && w[i].callers.len() == 0
             &&& values(q.active.vm.stack) == physical[i].stack && q.active.vm.fuel == physical[i].fuel
         }
-        &&& binary::relay::ordinary_entry_projection(h, source, table, physical[0])
-        &&& binary::first_mode_physical_result(h, (physical[0], physical[1]))
+      }),
+      ({
+        let (rows, states, _, _) = out@;
+        let v = rows.take(5);
+        let physical = states.take(5);
+        &&& binary::relay::ordinary_entry_projection(old(h), source, table, physical[0])
+        &&& binary::first_mode_physical_result(old(h), (physical[0], physical[1]))
         &&& physical[1].stack == seq![0u64] && physical[1].fuel == 499999995
         &&& physical[2] == (HStateProjection { stack: seq![0u64, 3u64], fuel: 499999994, ..physical[1] })
         &&& physical[3] == (HStateProjection { stack: seq![0u64], fuel: 499999990, ..physical[1] })
@@ -1451,12 +1502,24 @@ fn ordinary_indexed_guard<'a, E, C: FnOnce(&'a [u8]) -> Result<render::RuntimeRu
         assert(base == compared && last.nodes().len() == 8);
         assert(last.number() == 0 && receipt.1.1 == 4);
         assert(expansion::answer(e, receipt.1.0.value) && last.goals().last().out == 0);
+        assert(code@[3].kind == Kind::If(8));
+        assert(frame == (crate::control::ReplayFrame { pc: 8, ..test.frame }));
+        assert(stack@ =~= test.stack.drop_last());
+        assert(stack@ =~= points[4].active.vm.stack);
+        assert(fuel + 1 == test.fuel && fuel == points[4].active.vm.fuel);
         assert(ReplayState { frame, stack: stack@, fuel } == points[4].active.vm);
 
         let m = points[0].heaps.last();
         let p = Operation::Intrinsic(push);
         let n = Operation::Numeric(eq.unwrap());
         let done: Option<procedure::DispatchStatus> = Some((Ok(ReplayProgress::Moved), None));
+        assert(a.vm.frame.pc == 1 && b.vm.frame.pc == 2 && c.vm.frame.pc == 3);
+        assert(a.vm.frame.base == b.vm.frame.base && a.vm.frame.depth == b.vm.frame.depth);
+        assert(b.vm.frame.base == c.vm.frame.base && b.vm.frame.depth == c.vm.frame.depth);
+        assert(code@[1].kind == Kind::Local(crate::control::Local::Push(3)) && code@[2].kind == Kind::Op(10));
+        assert(procedure::recorded_dispatch(b.vm.stack, a.vm.frame, code@.len() as usize,
+            b.vm.fuel, code@[1].kind, b.vm.stack, b.vm.frame, b.vm.fuel, &b.segment, &b.segment,
+            done.unwrap()));
         assert(a.on(m).b.applied(code@[1].kind, procedure::REPLAY_MODE, bytes, b.on(m).b, p));
         assert(a.on(m).b.control(code@[1].kind, code@.len() as usize, b.on(m).b, p, done));
         assert(b.on(m).b.applied(code@[2].kind, procedure::REPLAY_MODE, bytes, c.on(m).b, n));
@@ -1470,17 +1533,39 @@ fn ordinary_indexed_guard<'a, E, C: FnOnce(&'a [u8]) -> Result<render::RuntimeRu
         }
         assert(turns.take(2) =~= first && results.take(1) =~= answers);
         crate::front_guard::ordinary_guard_rounds(fs, bytes, turns, results, m, p, n, branch);
+        assert(logical[2] == points[2] && logical[3] == tagged);
+        assert(logical[2].active.id == root.id && logical[2].active.kind(fs) == Kind::Op(10));
         assert(logical[2].dispatch_input(fs, logical[3]) == (ReplayState {
             frame: logical[2].active.vm.frame, ..test
         }));
-        assert(crate::front_guard::record_result(Kind::Op(10), logical[2].active.vm,
-            logical[2].dispatch_input(fs, logical[3]), &b.segment, &c.segment));
+        let pre = logical[2].active.vm;
+        let ready = logical[2].dispatch_input(fs, logical[3]);
+        assert(pre == b.vm && ready.stack == c.vm.stack && ready.fuel == c.vm.fuel);
+        assert(crate::front_guard::record_result(Kind::Op(10), pre, ready, &b.segment, &c.segment)) by {
+            let status = eq.unwrap();
+            assert(procedure::numeric_instruction(10, &b.segment, &c.segment, pre.frame.base,
+                pre.stack, ready.stack, pre.fuel, ready.fuel, status) && status.0.is_ok());
+        }
         assert(logical[3].active.recorded_control(fs, logical[4].active.vm, &c.segment, &d.segment, branch));
         assert(logical[2].record_step(fs, bytes, logical[3], &b.segment, &c.segment));
         assert(logical[3].record_step(fs, bytes, logical[4], &c.segment, &d.segment));
         assert(logical[2].record_answer(fs, logical[3], &b.segment, &c.segment));
         assert(logical[3].record_answer(fs, logical[4], &c.segment, &d.segment));
         let seg = Seq::new(5, |i: int| turns[i].segment);
+        assert(seg[0] == first[0].segment && seg[1] == first[1].segment);
+        assert(seg[1] == seg[0] && seg[2] == seg[1] && seg[3] == c.segment && seg[4] == d.segment);
+        assert(seg[0].shaped() && seg[3].shaped() && seg[4].shaped());
+        assert(points.take(2)[0] == points[0] && points.take(2)[1] == points[1]);
+        assert(RowTrace::ordinary_operation(fs, bytes, points[0], points[1], seg[0], seg[1]));
+        assert(logical[1].active.kind(fs) == code@[1].kind);
+        assert(RowTrace::ordinary_operation(fs, bytes, logical[1], logical[2], seg[1], seg[2]));
+        assert(b.on(m).b.matches_point(logical[2], seg[2]));
+        assert(c.on(m).b.matches_point(logical[3], seg[3]));
+        assert(b.on(m).b.applied(code@[2].kind, 0, bytes, c.on(m).b, n));
+        assert(RowTrace::ordinary_operation(fs, bytes, logical[2], logical[3], seg[2], seg[3]));
+        assert(logical[3].active.kind(fs) == code@[3].kind);
+        assert(logical[3].record_step(fs, bytes, logical[4], &seg[3], &seg[4]));
+        assert(RowTrace::ordinary_operation(fs, bytes, logical[3], logical[4], seg[3], seg[4]));
         assert forall |i: int| 0 <= i < 4 implies #[trigger]
             RowTrace::ordinary_operation(fs, bytes, logical[i], logical[i+1], seg[i], seg[i+1]) by {
             if i == 0 {
@@ -1524,8 +1609,44 @@ fn ordinary_indexed_guard<'a, E, C: FnOnce(&'a [u8]) -> Result<render::RuntimeRu
         assert(w[3].vm.stack == seq![crate::control::ReplayWord { value: 0, origin: Some((0, 4)) }]);
         assert(w[3].segment.nodes().len() == 5 && w[4].segment.nodes().len() == 8);
         assert(w[4].vm == v[4].active.vm && w[4].vm.frame.pc == 8);
+        assert(crate::front_guard::vm_prefix(fs, bytes, v));
+        assert(RowTrace::ordinary_edges(fs, bytes, v, seg));
+        assert(crate::front_guard::ordinary_first_turn(fs, bytes, w.take(2), o.take(1)));
+        assert(v[4].active.kind(fs) == Kind::Op(27));
     }
-    Ghost((logical, physical, turns, results))
+    let Ghost(after) = binary::ordinary_guard_read(h, Ghost(physical));
+    let ghost extended = {
+        let p = logical[4];
+        let m = turns[4];
+        assert(p.heaps == logical[0].heaps && p.heaps.len() == 1);
+        assert(p.heaps.last().valid() && p.heaps.last().words() == m.heap.words());
+        assert(p.active == (crate::front_guard::RowFrame { id: m.id, vm: m.vm, slots: m.slots }));
+        assert(p.files == m.files && p.callers.len() == 0 && m.callers.len() == 0);
+        assert(procedure::valid_function(fs, procedure::PRIMITIVES@, root.id as int));
+        assert(code@[3].kind == Kind::If(8) && code@[3].depth == 1);
+        procedure::next_depth(fs, procedure::PRIMITIVES@, root.id as int, 3, false, 1, 0);
+        assert(code@[8].kind == Kind::Op(27));
+        procedure::next_depth(fs, procedure::PRIMITIVES@, root.id as int, 8, false, 0, 1);
+        assert(9 < code@.len());
+        assert(code@[8].depth == 0);
+        crate::front_guard::ordinary_second_mode_round(fs, bytes, turns, results, p,
+            after.stack.last(), after.fuel as usize)
+    };
+    let ghost rows = logical.push(extended.0);
+    let ghost states = physical.push(after);
+    let ghost w = extended.1;
+    let ghost o = extended.2;
+    proof {
+        assert(rows.take(5) =~= logical && states.take(5) =~= physical);
+        assert(w.take(5) =~= turns && o.take(4) =~= results);
+        assert(rows[4] == logical[4] && rows[5] == extended.0);
+        assert(states[4] == physical[4] && states[5] == after);
+        assert(w[4] == turns[4] && w[5].segment == w[4].segment);
+        assert(states[5] == binary::relay::h_projection(h));
+        assert(binary::relay::ordinary_entry_projection(old(h), source, table, physical[0]));
+        assert(binary::first_mode_physical_result(old(h), (physical[0], physical[1])));
+    }
+    Ghost((rows, states, w, o))
 }
 }
 

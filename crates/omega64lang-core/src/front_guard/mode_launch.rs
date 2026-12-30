@@ -41,6 +41,21 @@ pub(crate) closed spec fn ordinary_first_turn(fs: Seq<Function>, bytes: Seq<u8>,
     w.len() == 2 && o.len() == 1 && turned(fs, bytes, w, o, 0) && o[0] == moved()
 }
 
+pub(super) proof fn first_turn_in_prefix(fs: Seq<Function>, bytes: Seq<u8>,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>)
+    requires w.len() >= 2, o.len() >= 1,
+        ordinary_first_turn(fs, bytes, w.take(2), o.take(1)),
+    ensures turned(fs, bytes, w, o, 0), o[0] == moved(),
+{
+    assert(w.take(2)[0] == w[0] && w.take(2)[1] == w[1] && o.take(1)[0] == o[0]);
+}
+
+/// The read at PC8 extends an existing prefix and leaves its segment intact.
+pub(crate) closed spec fn ordinary_second_turn(fs: Seq<Function>, bytes: Seq<u8>,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>) -> bool {
+    w.len() == 6 && o.len() == 5 && turned(fs, bytes, w, o, 4) && o[4] == moved()
+}
+
 // Both states come from the root and the output of the first indexed Op27.
 // No earlier replay turn is needed to construct its answer.
 #[verifier::spinoff_prover]
@@ -463,6 +478,69 @@ proof fn launch_data_edge(fs: Seq<Function>, bytes: Seq<u8>, a: ModeMachine, b: 
     }
     assert(p.vm_step(fs, bytes, q));
     assert(RowTrace::ordinary_operation(fs, bytes, p, q, a.segment, b.segment));
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_second_mode_round(fs: Seq<Function>, bytes: Seq<u8>,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, p: RowPoint, value: u64, fuel: usize)
+    -> (out: (RowPoint, Seq<ModeMachine>, Seq<ModeAnswer>))
+    requires w.len() == 5, o.len() == 4,
+        p.active == (RowFrame { id: w[4].id, vm: w[4].vm, slots: w[4].slots }),
+        p.files == w[4].files, p.callers.len() == 0, w[4].callers.len() == 0,
+        p.heaps.len() > 0 && p.heaps.last().valid(),
+        w[4].heap.kind() == 0 && w[4].heap.words() == p.heaps.last().words(),
+        w[4].segment.shaped(), w[4].id < fs.len(),
+        9 < fs[w[4].id as int].code@.len() <= usize::MAX,
+        fs[w[4].id as int].code@[8].kind == Kind::Op(27),
+        fs[w[4].id as int].code@[8].depth == 0,
+        w[4].vm.frame.pc == 8 && w[4].vm.frame.base == 0 && w[4].vm.stack.len() == 0,
+        value == 0 && fuel + 2 == w[4].vm.fuel,
+    ensures ({
+        let (q, turns, answers) = out;
+        &&& turns.len() == 6 && answers.len() == 5
+        &&& ordinary_second_turn(fs, bytes, turns, answers)
+        &&& turns.take(5) == w && answers.take(4) == o
+        &&& q == (RowPoint { active: RowFrame { vm: turns[5].vm, ..p.active }, ..p })
+        &&& turns[5] == (ModeMachine { vm: q.active.vm, ..w[4] })
+        &&& q.active.vm.frame == (crate::control::ReplayFrame { pc: 9, ..p.active.vm.frame })
+        &&& q.active.vm.stack == seq![ReplayWord { value, origin: None }]
+        &&& q.active.vm.fuel == fuel
+        &&& p.vm_step(fs, bytes, q)
+        &&& RowTrace::ordinary_operation(fs, bytes, p, q, w[4].segment, w[4].segment)
+    }),
+{
+    let a = w[4];
+    let k = Kind::Op(27);
+    let stack = a.vm.stack.push(ReplayWord { value, origin: None });
+    let vm = ReplayState { frame: crate::control::ReplayFrame { pc: 9, ..a.vm.frame }, stack, fuel };
+    let b = ModeMachine { vm, ..a };
+    let h = p.heaps.last();
+    let m = a.on(h);
+    let n = b.on(h);
+    let len = fs[a.id as int].code@.len() as usize;
+    let op = Operation::Intrinsic(Ok(()));
+    let done = (Ok(ReplayProgress::Moved), None);
+    crate::audit_rules::mode_row();
+    crate::procedure::value_limit();
+    assert(a.vm.stack.take(0) =~= a.vm.stack);
+    assert(stack =~= seq![ReplayWord { value, origin: None }]);
+    assert(crate::procedure::intrinsic_result(k, value, 0, a.vm.stack, a.slots, a.vm.fuel,
+        stack, a.slots, fuel, Ok(())));
+    assert(m.b.applied(k, value, bytes, n.b, op));
+    assert(m.b.control(k, len, n.b, op, Some(done)));
+    assert(answer(done, vm) == Answer::Moved);
+    assert(mode_read(fs, bytes, value, m, n, Answer::Moved));
+    assert(mode_turn(fs, bytes, a, b, moved()));
+    launch_data_edge(fs, bytes, a, b, p.heaps);
+    let q = b.launch_point(p.heaps);
+    assert(a.launch_point(p.heaps).callers =~= p.callers);
+    assert(p == a.launch_point(p.heaps));
+    assert(q.callers == p.callers);
+    let turns = w.push(b);
+    let answers = o.push(moved());
+    assert(turns.take(5) =~= w && answers.take(4) =~= o);
+    assert(turned(fs, bytes, turns, answers, 4));
+    (q, turns, answers)
 }
 
 #[verifier::spinoff_prover]

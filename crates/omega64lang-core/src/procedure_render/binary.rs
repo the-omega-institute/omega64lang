@@ -662,6 +662,63 @@ pub(super) proof fn indexed_first_mode(fs: Seq<Function>, bytes: Seq<u8>, files:
     (v, w, o, states)
 }
 
+// Execute the indexed ordinary guard on its loaded H. The same receiver
+// supplies both mode reads; the branch observes the result of the real take.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_guard_read(h: &mut H, Ghost(p): Ghost<Seq<relay::HStateProjection>>)
+    -> (out: Ghost<relay::HStateProjection>)
+    requires p.len() == 5, p[0] == relay::h_projection(old(h)),
+        p[0].mode == 0, old(h).mode == 0, old(h).fault == 0,
+        old(h).stack@.len() == 0, old(h).fuel == 499999997,
+        p[1] == relay::read_mode_projection(p[0]),
+        p[2] == (relay::HStateProjection { stack: seq![0u64, 3u64], fuel: 499999994, ..p[1] }),
+        p[3] == (relay::HStateProjection { stack: seq![0u64], fuel: 499999990, ..p[1] }),
+        p[4] == (relay::HStateProjection { stack: Seq::empty(), fuel: 499999989, ..p[1] }),
+    ensures out@ == relay::h_projection(final(h)),
+        out@ == relay::read_mode_projection(p[4]),
+        out@ == (relay::HStateProjection { stack: seq![0u64], fuel: 499999987, ..p[4] }),
+{
+    let ghost entry = *h;
+    h.op(27);
+    proof {
+        relay::read_mode_projection_agrees(&entry, h);
+        assert(relay::h_projection(h) == p[1]);
+        assert(h.stack@ =~= seq![0u64]);
+    }
+    let ghost first = *h;
+    h.p(3);
+    proof {
+        relay::stack_fuel_only(&first, h);
+        assert(h.stack@ =~= seq![0u64, 3u64]);
+        assert(relay::h_projection(h) == p[2]);
+    }
+    let ghost pushed = *h;
+    h.op(10);
+    proof {
+        crate::audit_rules::numeric_row(10);
+        assert(h.fault == 0 && h.fuel == 499999990);
+        assert(h.stack@ =~= seq![0u64]);
+        relay::stack_fuel_only(&pushed, h);
+        assert(relay::h_projection(h) == p[3]);
+    }
+    let ghost compared = *h;
+    let condition = h.take();
+    proof {
+        assert(condition == 0);
+        relay::stack_fuel_only(&compared, h);
+        assert(h.stack@ =~= Seq::<u64>::empty());
+        assert(relay::h_projection(h) == p[4]);
+    }
+    let ghost second = *h;
+    h.op(27);
+    proof {
+        relay::read_mode_projection_agrees(&second, h);
+        assert(relay::h_projection(h) == relay::read_mode_projection(p[4]));
+        assert(p[4].stack.push(p[4].mode) =~= seq![0u64]);
+    }
+    Ghost(relay::h_projection(h))
+}
+
 pub(super) open spec fn ordinary_guard_shape(fs: Seq<Function>, id: usize) -> bool {
     let code = fs[id as int].code@;
     &&& id < fs.len() && 8 < code.len() <= usize::MAX
@@ -733,6 +790,10 @@ pub(super) proof fn indexed_ordinary_guard(fs: Seq<Function>, bytes: Seq<u8>, fi
         &&& crate::front_guard::vm_prefix(fs, bytes, v)
         &&& ordinary_guard_sites(fs, bytes, files, first[1].active.id)
         &&& v[2].active.vm.frame.pc == 2 && v[3].active.vm.frame.pc == 3
+        &&& v[2].active.vm.stack == crate::control::local_stack(
+            crate::control::Local::Push(3), first[1].active.vm.stack, first[1].active.slots)
+        &&& v[3].active.vm.frame == (crate::control::ReplayFrame { pc: 3, ..first[1].active.vm.frame })
+        &&& v[4].active.vm.frame == (crate::control::ReplayFrame { pc: 8, ..first[1].active.vm.frame })
         &&& v[4].active.vm.frame.pc == 8 && v[4].active.kind(fs) == Kind::Op(27)
         &&& h[1] == (relay::HStateProjection { stack: seq![0u64, 3u64], fuel: 499999994, ..initial })
         &&& h[2] == (relay::HStateProjection { stack: seq![0u64], fuel: 499999990, ..initial })

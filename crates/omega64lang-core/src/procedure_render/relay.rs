@@ -573,6 +573,19 @@ pub(in super::super) open spec fn read_mode_projection(p: HStateProjection) -> H
     HStateProjection { stack: p.stack.push(p.mode), fuel: (p.fuel - 2) as u64, ..p }
 }
 
+pub(super) proof fn stack_fuel_only(before: &H, after: &H)
+    requires before.env(after), before.heap@ == after.heap@, before.fault == after.fault,
+    ensures h_projection(after) == (HStateProjection {
+        stack: after.stack@, fuel: after.fuel, ..h_projection(before)
+    }),
+{
+    let p = h_projection(before);
+    let q = h_projection(after);
+    vstd::assert_seqs_equal!(q.heap, p.heap, i => {
+        assert(after.heap@[i] == before.heap@[i]);
+    });
+}
+
 pub(super) proof fn read_mode_projection_agrees(before: &H, after: &H)
     requires before.fault == 0, before.fuel >= 2, before.stack@.len() < 16384,
         before.read_mode(after),

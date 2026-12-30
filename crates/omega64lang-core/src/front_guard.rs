@@ -80574,7 +80574,9 @@ mod leaf_buffers;
 #[cfg(verus_keep_ghost)]
 mod mode_launch;
 #[cfg(verus_keep_ghost)]
-pub(crate) use mode_launch::{ordinary_first_mode_round, ordinary_first_turn};
+pub(crate) use mode_launch::{
+    ordinary_first_mode_round, ordinary_first_turn, ordinary_second_mode_round, ordinary_second_turn,
+};
 #[cfg(verus_keep_ghost)]
 pub(crate) use replay_link::{ModeAnswer, ModeMachine};
 
@@ -80626,7 +80628,7 @@ pub(crate) proof fn ordinary_guard_rounds(fs: Seq<Function>, bytes: Seq<u8>,
         o[1] == o[0] && o[2] == o[0] && o[3] == o[0],
     ensures ordinary_guard_turns(fs, bytes, w, o),
 {
-    reveal(ordinary_first_turn);
+    mode_launch::first_turn_in_prefix(fs, bytes, w, o);
     crate::procedure::value_limit();
     let code = fs[w[0].id as int].code@;
     let done: DispatchStatus = (Ok(ReplayProgress::Moved), None);
