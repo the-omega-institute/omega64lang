@@ -557,6 +557,17 @@
       }
     },
     {
+      "path": ".chrono-harness/cleanup.json",
+      "owner": "host",
+      "surface": "judge-policy",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
       "path": ".config/mise/conf.d/.gitignore",
       "owner": "host",
       "surface": "membership",
