@@ -18,7 +18,10 @@ mod tests;
 #[path = "audit/meter.rs"]
 mod meter;
 
-use omega64lang_core::audit_rules::{compare_next, first_difference, scan_runtime_markers, RUNTIME_MARKERS};
+use omega64lang_core::audit_rules::{
+    compare_launch_sections, compare_next, first_difference, scan_runtime_markers,
+    LaunchSectionFault, RUNTIME_MARKERS,
+};
 use omega64lang_core::procedure::ARTIFACT_LIMIT;
 use omega64lang_core::procedure_render::RuntimeRun;
 use std::fs::File;
@@ -478,7 +481,7 @@ fn check_stops(methods: &str, calls: &[&str]) -> Result<(), String> {
 }
 
 // Recognize the generator's standalone boundary lines, not arbitrary Rust.
-// verus-boundary 4fac6da3888a3d985751c4fb1177813ff76f278bae1ff31ba9a163535b8c3bf4 保留前序宿主投影和比较，将同次 run 缓冲和原坐标交还核心做末段比较。
+// verus-boundary b10db83be83835f4359b4b6f92d327540440ec0abd322cc8f1388e70de871986 保留前序宿主投影和比较，将同次 run 缓冲和原坐标交还核心做末段比较。
 fn prepare_runtime(prefix: &[u8]) -> Result<RuntimeRun, String> {
     // The bootstrap shares the numeric methods up to the business-only row wrapper.
     let proved = omega64lang_core::business_runtime::proved_prefix()?;
@@ -525,16 +528,21 @@ fn prepare_runtime(prefix: &[u8]) -> Result<RuntimeRun, String> {
     // Use the projected lengths, not a search for launch/run in unverified text.
     let buffers = include_str!("../crates/omega64lang-core/src/procedure_render/buffers.rs");
     let binary = include_str!("../crates/omega64lang-core/src/procedure_render/binary.rs");
-    let mut line = publish.0;
-    for (subject, text) in [
-        ("program.rs H::publish", project_publish(buffers)?),
-        ("program.rs H::launch", project_launch(buffers)?),
-    ] {
-        let last = at.saturating_add(text.len()).min(prefix.len());
-        compare_at(subject, text.as_bytes(), prefix, line, &mut at, last)?;
-        line += text.lines().count();
-    }
-    Ok(RuntimeRun { line, start: at, bytes: project_run(binary)? })
+    let publication = project_publish(buffers)?;
+    let launch = project_launch(buffers)?;
+    let line = publish.0;
+    let run = compare_launch_sections(prefix, at, publication.as_bytes(), launch.as_bytes())
+        .map_err(|fault| match fault {
+            LaunchSectionFault::Publish { end, first } => comparison_error(
+                "program.rs H::publish", publication.as_bytes(), prefix, line, at, end, first,
+            ),
+            LaunchSectionFault::Launch { start, end, first } => comparison_error(
+                "program.rs H::launch", launch.as_bytes(), prefix,
+                line + publication.lines().count(), start, end, first,
+            ),
+        })?;
+    let line = line + publication.lines().count() + launch.lines().count();
+    Ok(RuntimeRun { line, start: run, bytes: project_run(binary)? })
 }
 
 // verus-boundary 81f9339b7fa7f76103d6b64b9bcfd89f0e5749a7ee2ecb64c14b8d529b6b3741 用末段原比较位置格式化宿主首错。

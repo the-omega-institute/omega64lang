@@ -859,3 +859,47 @@ pub fn scan_runtime_markers(prefix: &[u8]) -> Result<Vec<RuntimeMark>, usize> {
     if positions.len() < 18 { return Err(offset); }
     Ok(positions)
 }
+
+pub enum LaunchSectionFault {
+    Publish { end: usize, first: usize },
+    Launch { start: usize, end: usize, first: usize },
+}
+
+/// Compare publication and launch in their original order on the same prefix.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires start <= prefix.len(),
+    ensures match result {
+        Ok(run) => {
+            &&& start <= start + publish.len() <= run <= prefix.len()
+            &&& prefix@.subrange(start as int, start + publish.len() as int) == publish@
+            &&& prefix@.subrange(start + publish.len() as int, run as int) == launch@
+        },
+        Err(LaunchSectionFault::Publish { end, first }) => {
+            &&& start <= end <= prefix.len()
+            &&& first <= publish.len() && first <= end - start
+        },
+        Err(LaunchSectionFault::Launch { start: launch_start, end, first }) => {
+            &&& start <= launch_start <= end <= prefix.len()
+            &&& prefix@.subrange(start as int, launch_start as int) == publish@
+            &&& first <= launch.len() && first <= end - launch_start
+        },
+    },
+))]
+pub fn compare_launch_sections(
+    prefix: &[u8], start: usize, publish: &[u8], launch: &[u8],
+) -> Result<usize, LaunchSectionFault> {
+    let publish_end = start + publish.len().min(prefix.len() - start);
+    let launch_start = match compare_next(prefix, start, publish_end, publish) {
+        Ok(next) => next,
+        Err(first) => return Err(LaunchSectionFault::Publish { end: publish_end, first }),
+    };
+
+    let launch_end = launch_start + launch.len().min(prefix.len() - launch_start);
+    let run = match compare_next(prefix, launch_start, launch_end, launch) {
+        Ok(next) => next,
+        Err(first) => return Err(LaunchSectionFault::Launch {
+            start: launch_start, end: launch_end, first,
+        }),
+    };
+    Ok(run)
+}
