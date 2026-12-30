@@ -3406,6 +3406,118 @@ proof fn ordinary_slot_child_context(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<R
     }
 }
 
+/// The decoded child graph permits a buffer instruction only when its
+/// next instruction fails before dispatch.
+pub(super) closed spec fn ordinary_slot_call_graph(fs: Seq<Function>, slots: usize,
+    reachable: vstd::prelude::Set<usize>) -> bool
+{
+    &&& reachable.contains(slots)
+    &&& forall |id: usize, pc: int| id < fs.len() && reachable.contains(id)
+        && 0 <= pc < fs[id as int].code@.len() ==> {
+        let code = fs[id as int].code@;
+        let op = (#[trigger] fs[id as int].code@[pc]).kind;
+        &&& match op {
+            Kind::Call(child) => reachable.contains(child),
+            _ => true,
+        }
+        &&& crate::procedure::buffer_kind(op) ==>
+            op is Text && pc + 1 < code.len() && code[pc + 1].kind == Kind::Op(23)
+    }
+}
+
+proof fn ordinary_slot_graph_frame(fs: Seq<Function>, slots: usize, reachable: vstd::prelude::Set<usize>, a: RowFrame)
+    requires ordinary_slot_call_graph(fs, slots, reachable), reachable.contains(a.id),
+        a.id < fs.len(), a.vm.frame.pc < fs[a.id as int].code@.len(),
+    ensures ({
+        let op = a.kind(fs);
+        let code = fs[a.id as int].code@;
+        let pc = a.vm.frame.pc as int;
+        &&& match op {
+            Kind::Call(child) => reachable.contains(child),
+            _ => true,
+        }
+        &&& crate::procedure::buffer_kind(op) ==>
+            op is Text && pc + 1 < code.len() && code[pc + 1].kind == Kind::Op(23)
+    }),
+{
+    reveal(ordinary_slot_call_graph);
+    assert(fs[a.id as int].code@[a.vm.frame.pc as int].kind == a.kind(fs));
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_slot_graph_active(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    first: int, last: int, slots: usize, reachable: vstd::prelude::Set<usize>)
+    requires vm_prefix(fs, bytes, v), ordinary_slot_call_graph(fs, slots, reachable),
+        0 <= first <= last < v.len(), v[first].active.id == slots,
+        forall |i: int| first <= i <= last ==> v[first].callers.len() <= (#[trigger] v[i]).callers.len(),
+    ensures reachable.contains(v[last].active.id),
+        forall |j: int| v[first].callers.len() <= j < v[last].callers.len() ==>
+            reachable.contains((#[trigger] v[last].callers[j]).id),
+    decreases last - first,
+{
+    reveal(ordinary_slot_call_graph);
+    if first < last {
+        let i = last - 1;
+        let a = v[i];
+        let b = v[last];
+        let depth = v[first].callers.len();
+        ordinary_slot_graph_active(fs, bytes, v, first, i, slots, reachable);
+        vm_project(fs, bytes, v, i as nat);
+        vm_trace(fs, v, i as nat).nested_progress(fs, bytes, i as nat);
+        assert(a.active.linked(fs, a.callers, v[0].active));
+        ordinary_slot_graph_frame(fs, slots, reachable, a.active);
+        RowTrace::launch_vm_step(fs, bytes, v, i);
+        match a.active.kind(fs) {
+            Kind::Call(child) => {
+                assert(b.active.id == child && a.call(fs, b));
+            },
+            Kind::Return | Kind::Finish => {
+                assert(a.resume(fs, b) && a.callers.len() - 1 >= depth);
+                assert(reachable.contains(a.callers.last().id));
+            },
+            _ => {},
+        }
+        assert forall |j: int| depth <= j < b.callers.len() implies
+            reachable.contains((#[trigger] b.callers[j]).id) by {
+            if j < a.callers.len() {
+                assert(b.callers[j] == a.callers[j]);
+            } else {
+                assert(b.callers[j] == a.active);
+            }
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_slot_graph_no_buffer(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    first: int, last: int, slots: usize, reachable: vstd::prelude::Set<usize>)
+    requires vm_prefix(fs, bytes, v), ordinary_slot_call_graph(fs, slots, reachable),
+        0 <= first <= last < v.len(), v[first].active.id == slots,
+        matches!(v.index(last).active.kind(fs), Kind::Return | Kind::Finish),
+        forall |i: int| first <= i <= last ==> v[first].callers.len() <= (#[trigger] v[i]).callers.len(),
+    ensures forall |i: int| first <= i < last ==>
+        !crate::procedure::buffer_kind((#[trigger] v[i]).active.kind(fs)),
+{
+    assert forall |i: int| first <= i < last implies
+        !crate::procedure::buffer_kind((#[trigger] v[i]).active.kind(fs)) by {
+        let a = v[i];
+        let b = v[i + 1];
+        if crate::procedure::buffer_kind(a.active.kind(fs)) {
+            ordinary_slot_graph_active(fs, bytes, v, first, i, slots, reachable);
+            vm_project(fs, bytes, v, i as nat);
+            vm_trace(fs, v, i as nat).nested_progress(fs, bytes, i as nat);
+            assert(a.active.linked(fs, a.callers, v[0].active));
+            ordinary_slot_graph_frame(fs, slots, reachable, a.active);
+            RowTrace::launch_vm_step(fs, bytes, v, i);
+            a.launch_vm_data(fs, bytes, b);
+            assert(b.active.kind(fs) == Kind::Op(23));
+            if i + 1 < last {
+                RowTrace::launch_vm_step(fs, bytes, v, i + 1);
+            }
+        }
+    }
+}
+
 /// Recover the short slot call and its mask store from an ordinary
 /// execution. The return index is selected by saved frame depth.
 #[verifier::spinoff_prover]
@@ -3449,6 +3561,8 @@ pub(super) proof fn ordinary_short_slot_return(fs: Seq<Function>, bytes: Seq<u8>
         &&& path.seg[start] == path.seg[call] && path.seg[call] == path.seg[call + 1]
         &&& exit.active.id == slots && exit.callers == c.callers.push(c.active)
         &&& exit.callers == entered.callers
+        &&& (forall |j: int| call + 1 <= j < back ==>
+            entered.callers.len() <= (#[trigger] v[j]).callers.len())
         &&& exit.active.vm.frame.base == entered.active.vm.frame.base
         &&& exit.active.vm.frame.depth == entered.active.vm.frame.depth
         &&& exit.active.vm.stack == entered.active.vm.stack.push(exit.active.vm.stack.last())
@@ -3650,9 +3764,11 @@ proof fn ordinary_trial_short_tail(fs: Seq<Function>, bytes: Seq<u8>, path: Driv
 /// the restored caller, onto the existing dispatch certificate.
 #[verifier::spinoff_prover]
 pub(super) proof fn ordinary_trial_short_dispatch(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
-    first: int, limit: int, trial: usize, slots: usize, hard: usize) -> (out: (int, TrialDispatch))
+    first: int, limit: int, trial: usize, slots: usize, hard: usize, reachable: vstd::prelude::Set<usize>)
+    -> (out: (int, TrialDispatch))
     requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
         trial_dispatch_code(fs, trial, slots, hard),
+        ordinary_slot_call_graph(fs, slots, reachable),
         0 <= first <= limit < path.v.len(),
         ({
             let a = path.v[first];
@@ -3660,12 +3776,6 @@ pub(super) proof fn ordinary_trial_short_dispatch(fs: Seq<Function>, bytes: Seq<
             &&& a.active.id == trial && a.active.vm.frame.pc == 138 && a.active.slots.len() == 14
             &&& a.active.slots[2].value < 4 && end.callers.len() <= a.callers.len()
             &&& matches!(end.active.kind(fs), Kind::Return | Kind::Finish)
-        }),
-        ({
-            let v = path.v;
-            let visit = RowTrace::ordinary_shallower(v, first + 9).index_of_first(true);
-            forall |j: int| first + 9 <= j < first + 8 + visit.unwrap_or(0) ==>
-                !crate::procedure::buffer_kind((#[trigger] v[j]).active.kind(fs))
         }),
     ensures ({
         let (back, dispatch) = out;
@@ -3691,11 +3801,7 @@ pub(super) proof fn ordinary_trial_short_dispatch(fs: Seq<Function>, bytes: Seq<
     ordinary_trial_short_tail(fs, bytes, path, back, limit, trial, slots, hard);
     let entered = v[first + 9];
     let exit = v[back - 1];
-    assert forall |j: int| first + 9 <= j < back - 1 implies
-        !crate::procedure::buffer_kind((#[trigger] v[j]).active.kind(fs)) by {
-        assert(RowTrace::ordinary_shallower(v, first + 9).index_of_first(true)
-            == Some(back - first - 9));
-    }
+    ordinary_slot_graph_no_buffer(fs, bytes, v, first + 9, back - 1, slots, reachable);
     assert(entered.heaps == exit.heaps);
 
     // Slots for unvisited PCs cannot witness any edge of the short branch.
