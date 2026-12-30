@@ -1411,7 +1411,7 @@ fn ordinary_indexed_guard<'a, E, C: FnOnce(&'a [u8]) -> Result<render::RuntimeRu
         assert(root.initial(fs, bytes, 500_000_000));
         ordinary_indexed_guard_prefix(source, table, h, fs, bytes, rust, split, nodes, check, end, seal, root)
     };
-    proof! {
+    proof {
         crate::audit_rules::k5_row_limit();
         crate::audit_rules::mode_row();
         crate::audit_rules::numeric_row(10);
@@ -1433,19 +1433,19 @@ fn ordinary_indexed_guard<'a, E, C: FnOnce(&'a [u8]) -> Result<render::RuntimeRu
     let mut segment = root.segment;
     let mut fuel = root.fuel - 2;
     stack.push(ReplayWord { value: h.mode, origin: None });
-    proof! {
+    proof {
         assert(stack@ =~= points[1].active.vm.stack && fuel == points[1].active.vm.fuel);
         assert(segment == first[1].segment);
     }
     let mut slots = Vec::<ReplayWord>::new();
     let push = procedure::intrinsic_step(code[1].kind, h.mode, &mut stack, slots.as_mut_slice(), 0, &mut fuel);
-    proof! {
+    proof {
         assert(push.is_ok());
         assert(stack@ == points[2].active.vm.stack && fuel == points[2].active.vm.fuel);
     }
     let eq = procedure::numeric_step(code[2].kind, &mut segment, &mut stack, 0, &mut fuel);
     let ghost compared = segment;
-    proof! {
+    proof {
         let a = points[2].active.vm;
         let s = first[1].segment;
         let e = procedure::operands(10, a.stack);
@@ -1487,7 +1487,7 @@ fn ordinary_indexed_guard<'a, E, C: FnOnce(&'a [u8]) -> Result<render::RuntimeRu
     let ghost d = ModeMachine { vm: logical[4].active.vm, segment: last, ..a };
     let ghost turns = first.push(b).push(c).push(d);
     let ghost results = answers.push(answers[0]).push(answers[0]).push(answers[0]);
-    proof! {
+    proof {
         assert(test.frame == points[3].active.vm.frame);
         assert(test.stack.last().value == 0 && test.fuel == points[3].active.vm.fuel);
         assert(procedure::dispatched(test.stack, test.frame, code@.len() as usize, test.fuel,
