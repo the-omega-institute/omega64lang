@@ -3766,6 +3766,7 @@ pub(super) proof fn ordinary_trial_short_dispatch(fs: Seq<Function>, bytes: Seq<
         let after = v[back + 6].active.slots;
         &&& first + 9 < back && back + 6 <= limit
         &&& RowTrace::ordinary_shallower(v, first + 9).index_of_first(true) == Some(back - first - 9)
+        &&& dispatch.code.at.len() == 160 && dispatch.code.ready.len() == 160
         &&& dispatch.start() == v[first] && dispatch.end() == v[back + 6]
         &&& dispatch.code.at[146] == v[first + 8] && dispatch.code.at[147] == v[back]
         &&& dispatch.entered == v[first + 9] && dispatch.exit == v[back - 1]
@@ -3825,6 +3826,160 @@ pub(super) proof fn ordinary_trial_short_dispatch(fs: Seq<Function>, bytes: Seq<
     assert(dispatch.steps(fs, trial, slots, hard));
     dispatch.advance(fs, trial, slots, hard);
     (back, dispatch)
+}
+
+spec fn ordinary_proper_scalar_edge(fs: Seq<Function>, v: Seq<RowPoint>, first: int, id: usize,
+    lo: int, pc: int) -> bool
+{
+    let at = first + pc - lo;
+    let a = v[at];
+    let b = v[at + 1];
+    &&& a.active.id == id && a.active.vm.frame.pc == pc
+    &&& b.active.id == id && b.active.vm.frame.pc == pc + 1
+    &&& match a.active.kind(fs) {
+        Kind::Local(_) => string_local(fs, id, a, b),
+        Kind::Op(_) => a.heaps == b.heaps && a.callers == b.callers
+            && a.active.slots == b.active.slots && blank_op(fs, id, a.active.vm, b.active.vm),
+        _ => false,
+    }
+}
+
+/// Recover a straight sequence of scalar instructions before the
+/// terminal snapshot. Its points retain the original trace indices.
+#[verifier::spinoff_prover]
+proof fn ordinary_proper_scalar_run(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, lo: int, hi: int)
+    requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        0 <= first <= limit < path.v.len(), 0 <= lo <= hi < fs[id as int].code@.len(),
+        id < fs.len(), path.v[first].active.id == id, path.v[first].active.vm.frame.pc == lo,
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        forall |pc: int| lo <= pc < hi ==> {
+            let op = (#[trigger] fs[id as int].code@[pc]).kind;
+            matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+        },
+    ensures first + hi - lo <= limit,
+        path.v[first + hi - lo].active.vm.frame.pc == hi,
+        path.v[first + hi - lo].active.id == id,
+        forall |pc: int| lo <= pc < hi ==> #[trigger] ordinary_proper_scalar_edge(fs, path.v, first, id, lo, pc),
+    decreases hi - lo,
+{
+    let v = path.v;
+    if lo < hi {
+        ordinary_proper_scalar_run(fs, bytes, path, first, limit, id, lo, hi - 1);
+        let at = first + hi - 1 - lo;
+        assert(v[at].active.kind(fs) == fs[id as int].code@[hi - 1].kind);
+        assert(at < limit);
+        ordinary_trial_operand(fs, bytes, path, at);
+        assert(ordinary_proper_scalar_edge(fs, v, first, id, lo, hi - 1));
+    }
+}
+
+/// Link the selected mask branch to its actual next Euclidean guard or
+/// to the shared return path. The result uses the production tail contract.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_proper_trial_tail(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize, slots: usize, hard: usize,
+    dispatch: TrialDispatch) -> (out: (int, TrialDispatch))
+    requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        proper_scan_code(fs, id, neg), 0 <= first <= limit < path.v.len(),
+        dispatch.steps(fs, id, slots, hard),
+        dispatch.code.at.len() == 160, dispatch.code.ready.len() == 160,
+        dispatch.end() == path.v[first],
+        ({
+            let a = path.v[first].active;
+            &&& a.id == id && a.vm.frame.pc == 159
+            &&& a.slots.len() == 14 && a.slots[1].value > 0
+            &&& matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish)
+        }),
+    ensures ({
+        let v = path.v;
+        let (next, certified) = out;
+        let a = v[first];
+        let b = v[next];
+        let full = a.active.slots[8].value == 65280;
+        &&& next == first + if full {5int} else {13int}
+        &&& next <= limit
+        &&& certified.code.at.take(160) == dispatch.code.at
+        &&& certified.code.ready.take(160) == dispatch.code.ready
+        &&& certified.entered == dispatch.entered && certified.exit == dispatch.exit
+        &&& certified.steps(fs, id, slots, hard)
+        &&& certified.tail_steps(fs, id, b, full)
+        &&& b.active.id == id && b.heaps == a.heaps
+        &&& if full {
+            sum_frame(a, b, 174, 7) && b.active.slots == a.active.slots
+        } else {
+            let l = a.active.slots;
+            let m = b.active.slots;
+            &&& sum_frame(a, b, 132, 18) && m.len() == 14
+            &&& m == l.update(0, l[1]).update(1, m[5]).update(5, m[5])
+            &&& m[5].value == l[0].value % l[1].value
+        }
+    }),
+{
+    reveal(proper_scan_code);
+    let v = path.v;
+    let c = fs[id as int].code@;
+    let a = v[first];
+    assert forall |p: int| 159 <= p < 162 || 165 <= p < 173 implies {
+        let op = (#[trigger] c[p]).kind;
+        matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+    } by {};
+    ordinary_proper_scalar_run(fs, bytes, path, first, limit, id, 159, 162);
+    let check = v[first + 2];
+    let branch = v[first + 3];
+    assert(ordinary_proper_scalar_edge(fs, v, first, id, 159, 159));
+    assert(ordinary_proper_scalar_edge(fs, v, first, id, 159, 160));
+    assert(ordinary_proper_scalar_edge(fs, v, first, id, 159, 161));
+    assert(check.active.vm.stack == a.active.vm.stack.push(a.active.slots[8]).push(arg(65280)));
+    reveal(blank_op);
+    assert(crate::audit_rules::word_result(10, a.active.slots[8].value, 65280, branch.active.vm.stack.last().value));
+    RowTrace::parse_recover_line_control(fs, bytes, v, first + 3, limit);
+    let full = a.active.slots[8].value == 65280;
+    let next = if full { first + 5 } else { first + 13 };
+    if full {
+        assert(v[first + 4].active.vm.frame.pc == 163 && first + 4 < limit);
+        RowTrace::launch_vm_step(fs, bytes, v, first + 4);
+    } else {
+        assert(v[first + 4].active.vm.frame.pc == 165);
+        ordinary_proper_scalar_run(fs, bytes, path, first + 4, limit, id, 165, 173);
+        RowTrace::parse_recover_line_control(fs, bytes, v, first + 12, limit);
+    }
+    let extra = Seq::new(14, |i: int| {
+        let pc = 160 + i;
+        if pc <= 162 { v[first + pc - 159] }
+        else if pc == 163 && full { v[first + 4] }
+        else if pc >= 165 && !full { v[first + 4 + pc - 165] }
+        else { a }
+    });
+    let code = SumPart {
+        at: dispatch.code.at + extra,
+        ready: dispatch.code.ready + Seq::new(14, |i: int| extra[i].active.vm),
+    };
+    assert(code.at.take(160) =~= dispatch.code.at);
+    assert(code.ready.take(160) =~= dispatch.code.ready);
+    reveal(SumPart::steps);
+    reveal(SumPart::edge);
+    assert forall |pc: int| 159 <= pc < 162 || !full && 165 <= pc < 173
+        implies #[trigger] code.edge(fs, id, pc) by {
+        let (start, lo) = if pc < 162 { (first, 159int) } else { (first + 4, 165int) };
+        assert(ordinary_proper_scalar_edge(fs, v, start, id, lo, pc));
+        let index = start + pc - lo;
+        assert(code.at[pc] == v[index] && code.at[pc + 1] == v[index + 1]);
+        assert(v[index].active.vm.frame.pc == pc);
+    }
+    let certified = TrialDispatch { code, ..dispatch };
+    reveal(TrialDispatch::steps);
+    assert forall |pc: int| 138 <= pc < 159 && dispatch.code.edge(fs, id, pc)
+        implies #[trigger] code.edge(fs, id, pc) by {
+        assert(code.at[pc] == dispatch.code.at[pc]);
+        assert(code.at[pc + 1] == dispatch.code.at[pc + 1]);
+        assert(code.ready[pc] == dispatch.code.ready[pc]);
+    }
+    assert(certified.steps(fs, id, slots, hard));
+    reveal(TrialDispatch::tail_steps);
+    assert(certified.tail_steps(fs, id, v[next], full));
+    certified.tail(fs, id, neg, v[next], full);
+    (next, certified)
 }
 
 /// Fetch the two actual table indices and build the six digit-sum arguments.
