@@ -716,6 +716,11 @@ pub proof fn arrived_height(fs: Seq<Function>, ops: Seq<(&str, usize, usize)>, i
     ensures p.height <= 128,
 {}
 
+/// Share the executable height limit with the proof of a moved answer.
+pub(crate) proof fn value_limit()
+    ensures VALUE_LIMIT == 128,
+{}
+
 pub proof fn destination_arrived(fs: Seq<Function>, ops: Seq<(&str, usize, usize)>, id: int, p: Point)
     requires valid_program(fs, ops), 0 <= id < fs.len(),
         destination(fs[id].code@, p.pc as int, p.height as int),
@@ -1909,6 +1914,10 @@ pub struct ReplayOutputs {
 verus! {
 pub(crate) proof fn rust_output_name()
     ensures RUST_NAME@ == seq![b'p', b'r', b'o', b'g', b'r', b'a', b'm', b'.', b'r', b's'],
+{}
+
+pub(crate) proof fn bootstrap_output_bounds()
+    ensures ARTIFACT_LIMIT == 16777216, NODES_NAME@ == b"program.nodes"@,
 {}
 
 /// Erased view shared with the instruction trace.

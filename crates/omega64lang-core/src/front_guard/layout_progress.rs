@@ -82,6 +82,35 @@ pub(super) open spec fn seeing(p: Plain, w: Parser, pc: int) -> bool {
         && 0 <= p.depth && p.depth + p.id < 128
 }
 
+/// Preserve the equality flag below the three arguments passed to between.
+#[verifier::spinoff_prover]
+proof fn join_arguments(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, b: u64) -> (a: Plain)
+    requires 0 < p.l.len(), p.pc + 6 <= usize::MAX, ({
+            let c = code_of(fs, p);
+            &&& c[p.pc as int].kind == Kind::Local(Local::Get(0))
+            &&& c[p.pc + 1].kind == Kind::Local(Local::Push(21)) && c[p.pc + 2].kind == Kind::Op(10)
+            &&& c[p.pc + 3].kind == Kind::Local(Local::Get(0)) && c[p.pc + 4].kind == Kind::Local(Local::Push(25))
+            &&& c[p.pc + 5].kind == Kind::Local(Local::Push(b))
+        }),
+    ensures p.leads(fs, bytes, Turn::Go(a)), ({
+        let x = Words::Put(bit(p.l[0] == 21), Box::new(p.x));
+        a == (Plain { pc: (p.pc + 6) as usize, x: Words::Put(b, Box::new(Words::Put(25,
+            Box::new(Words::Put(p.l[0], Box::new(x)))))), paid: p.paid + 9, ..p })
+    }),
+{
+    hide(numeric);
+    let op = p.l[0];
+    assert(numeric(10, op, 21) == Some(bit(op == 21))) by { reveal(numeric); }
+    let x = Words::Put(bit(op == 21), Box::new(p.x));
+    let m = Plain { pc: (p.pc + 3) as usize, x, paid: p.paid + 6, ..p };
+    assert(p.run(fs, bytes, 3) == Turn::Go(m)) by { reveal_with_fuel(Plain::run, 4); }
+    let a = Plain { pc: (p.pc + 6) as usize, x: Words::Put(b, Box::new(Words::Put(25, Box::new(Words::Put(op,
+        Box::new(x)))))), paid: p.paid + 9, ..p };
+    assert(m.run(fs, bytes, 3) == Turn::Go(a)) by { reveal_with_fuel(Plain::run, 4); }
+    p.follow(fs, bytes, m, Turn::Go(a));
+    a
+}
+
 /// Test of the form op == v or a <= op <= b, in this order.
 proof fn test_join(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, b: u64, to: usize) -> (q: Plain)
     requires helper_code(fs, bytes, w), seeing(p, w, p.pc as int), p.pc + 9 <= usize::MAX, ({
@@ -97,11 +126,8 @@ proof fn test_join(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, b: u6
 {
     hide(numeric);
     let op = p.l[0];
-    assert(numeric(10, op, 21) == Some(bit(op == 21))) by { reveal(numeric); }
     let x = Words::Put(bit(op == 21), Box::new(p.x));
-    let a = Plain { pc: (p.pc + 6) as usize, x: Words::Put(b, Box::new(Words::Put(25, Box::new(Words::Put(op,
-        Box::new(x)))))), paid: p.paid + 9, ..p };
-    assert(p.run(fs, bytes, 6) == Turn::Go(a)) by { reveal_with_fuel(Plain::run, 7); }
+    let a = join_arguments(fs, bytes, p, b);
     between_call(fs, bytes, w, a, x, op, 25, b);
     let c = gave(a, bit(25 <= op <= b), x, a.paid + 33);
     p.follow(fs, bytes, a, Turn::Go(c));

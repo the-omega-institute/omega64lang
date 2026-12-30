@@ -286,22 +286,30 @@ pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> 
     Ok(report(root, seal, fuel, observe))
 }
 
-// verus-boundary b1b03483738daa151974d765cc159b1478265bdd8e8dbe298043d0ce62a92f73 将同一份源与产物交给 core 绑定、重放并比较保存字节，将拒绝原因转成宿主首错诊断。
+// verus-boundary eec175c8cbb81f3ac8d70c33efb72a7b81696ea7d5a104daf1094462da15e427 传入原宿主投影准备并消费同次联合审计，按原优先次序报告核心、宿主和 run 末段拒绝。
 pub(super) fn audit(functions: &[Function], bytes: &[u8], rust: &[u8], split: usize, nodes: &[u8])
     -> Result<Run>
 {
-    use omega64lang_core::procedure_render::{self, AuditError};
+    use omega64lang_core::procedure_render::{self, AuditError, RuntimeAuditError};
     let mut observe = RunObserver::default();
-    match procedure_render::audit(functions, bytes, super::ARTIFACT_LIMIT, rust, split, nodes,
-        TICK_LIMIT, &mut observe)
-    {
-        Ok((root, seal)) => Ok(report(root, seal, TICK_LIMIT, observe)),
-        Err(AuditError::Marker) => Err("program.rs: invalid user function offset".into()),
-        Err(AuditError::Binding(e)) => Err(super::binding_error(e, &rust[split..], nodes)),
-        Err(AuditError::Start(e)) => Err(start_error(e)),
-        Err(AuditError::Drive(fault, heap, ordinal)) =>
+    let error = match procedure_render::audit_with_runtime(
+        functions, bytes, super::ARTIFACT_LIMIT, rust, split, nodes, TICK_LIMIT, &mut observe,
+        super::prepare_runtime,
+    ) {
+        Ok((root, seal)) => return Ok(report(root, seal, TICK_LIMIT, observe)),
+        Err(RuntimeAuditError::Runtime(e)) => return Err(e),
+        Err(RuntimeAuditError::Run(run, first)) => {
+            return Err(super::runtime_run_error(&rust[..split], &run, first));
+        },
+        Err(RuntimeAuditError::Core(e)) => e,
+    };
+    match error {
+        AuditError::Marker => Err("program.rs: invalid user function offset".into()),
+        AuditError::Binding(e) => Err(super::binding_error(e, &rust[split..], nodes)),
+        AuditError::Start(e) => Err(start_error(e)),
+        AuditError::Drive(fault, heap, ordinal, _) =>
             Err(drive_error(fault, &heap, ordinal, &mut observe.stats)),
-        Err(AuditError::Files(files)) => {
+        AuditError::Files(files) => {
             for (name, actual, saved) in [
                 ("program.rs", rust, &files.rust),
                 ("program.nodes", nodes, &files.nodes),
@@ -3095,6 +3103,72 @@ mod call_regressions {
         }
     }
 
+    fn assert_accumulation_returns_first(fs: &[Function], id: usize, a: u64, seed: u64, write: usize) {
+        let trial = front_id(fs, "fn clock_trials ");
+        let parent = ReplayFrame { pc: 146, ..ROOT_FRAME };
+        assert_eq!(fs[trial].code[parent.pc].kind, Kind::Call(id));
+        let prefix = [Word { value: 42, origin: Some((1, 7)) }];
+        let frame = ReplayFrame { pc: 0, depth: parent.depth + 1, base: prefix.len() };
+        let run = |fuel| {
+            let mut vm = traced_interpreter(fs, fuel);
+            let trace = vm.stats.selector.as_mut().unwrap();
+            trace.parent = id;
+            trace.cuts.extend([909, 933]);
+            let mut stack = prefix.to_vec();
+            stack.extend([seed, a, 5, 0].map(literal));
+            let result = vm.call(trial, id, parent, &mut stack, |reason| reason);
+            (vm, stack, result)
+        };
+
+        let (vm, _, result) = run(29240);
+        result.unwrap();
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        let (end, budget) = checked_selector_frame(fs, steps, 0, id, frame, fs[id].args).unwrap();
+        assert_eq!(end, steps.len());
+        let at_pc = |pc| steps.iter().position(|s| s.id == id && s.frame_start == 0 && s.frame.pc == pc)
+            .unwrap_or_else(|| panic!("{a}/5: clock_slots did not reach PC{pc}"));
+        let (gate, branch, accum, write) = (at_pc(909), at_pc(915), at_pc(933), at_pc(write));
+        assert!(gate < branch && branch < accum && accum < write && write < end - 1);
+        assert_eq!(steps[branch].after.unwrap().next, Some(933));
+        assert_eq!(steps[accum].ticks - steps[gate].ticks, 19);
+        for i in [gate, accum] {
+            assert_eq!(steps[i].cut.as_ref().unwrap().stack, prefix);
+        }
+        assert_eq!(steps[gate].cut.as_ref().unwrap().table.value & 20224, 20224);
+        assert!(steps[gate..end].iter().all(|s| s.frame.depth > frame.depth
+            || (s.frame.depth == frame.depth && s.id == id && s.frame_start == 0 && s.frame.base == frame.base)));
+        let ret = &steps[end - 1];
+        assert_eq!((ret.id, ret.frame.pc, fs[id].code[ret.frame.pc].kind), (id, 981, Kind::Return));
+        assert_eq!(ret.after.unwrap().next, None);
+
+        let want = (0..64).fold(seed, |mask, shift| mask | scalar_final(a >> shift, 5, true).1);
+        let (exact, stack, result) = run(budget);
+        result.unwrap();
+        assert_eq!((exact.stats.ticks, exact.fuel), (budget, 0));
+        assert_eq!(stack.len(), prefix.len() + 1);
+        assert_eq!(stack[..prefix.len()], prefix);
+        assert_eq!(stack[prefix.len()].value, want);
+
+        // Return and Finish are free. The short run must stop at the last
+        // charged instruction in the successful trace, before the return.
+        let last_paid = steps.iter().rposition(|s| s.after.unwrap().ticks > s.ticks).unwrap();
+        let paid = &steps[last_paid];
+        let (short, stack, result) = run(budget - 1);
+        let short_steps = &short.stats.selector.as_ref().unwrap().steps;
+        assert_eq!(short_steps.len(), last_paid + 1);
+        let stopped = &short_steps[last_paid];
+        assert_eq!((stopped.id, stopped.frame_start, stopped.frame, stopped.ticks),
+            (paid.id, paid.frame_start, paid.frame, paid.ticks));
+        assert!(stopped.after.is_none());
+        assert_eq!(result.unwrap_err(),
+            at_instruction(paid.id, fs[paid.id].code[paid.frame.pc].pos, "tick limit exceeded".into()));
+        assert_eq!((short.stats.ticks, short.fuel), (budget - 1, 0));
+        assert_eq!(stack, prefix);
+        println!("{a}/5: PC909 -> PC933, write PC{}, first return PC{}, mask {want:#06x}, \
+            {budget} ticks ({} from PC909), short at fn {} PC{}",
+            steps[write].frame.pc, ret.frame.pc, budget - steps[gate].ticks, paid.id, paid.frame.pc);
+    }
+
     #[test]
     fn accumulated_trials_and_tail_use_the_actual_remaining_prefix() {
         use omega64lang_core::{control::Local,front_guard::check_slots_ones};
@@ -3127,6 +3201,9 @@ mod call_regressions {
         for (pc,a,seed,want,bad) in [(969,8,0x6f00,0xef00,0x6f00),
             (970,24,0xcf00,0xff00,0xdf00),(977,u64::MAX-1,0xf700,0xf700,0xff00),
             (979,10,0x4f00,0x6f00,0x4f00)] {
+            if matches!(pc, 969 | 970) {
+                assert_accumulation_returns_first(&fs, id, a, seed, pc);
+            }
             assert_eq!(run(&fs,a,5,seed),want);
             let old=std::mem::replace(&mut fs[id].code[pc].kind,Kind::Local(Local::Push(0)));
             assert_eq!(run(&fs,a,5,seed),bad,"pc {pc}");
@@ -9412,6 +9489,210 @@ mod call_regressions {
         let mut stack = vec![];
         let err = vm.function(fs.len() - 1, &mut [Word::default(); 64], ROOT_FRAME, &mut stack).unwrap_err();
         (vm, stack, err)
+    }
+
+    #[test]
+    fn parse_line_walk_charges_eof_and_parent_frame_separately() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parse = front_id(&fs, "fn parse ");
+        let line_end = front_id(&fs, "fn line_end ");
+        assert_eq!(fs[parse].code[19].kind, Kind::Call(line_end));
+
+        for (src, lines, visits, child_ticks, parent_ticks) in [
+            (b"".as_slice(), 0, 0, 0, 0),
+            (b"\n", 1, 1, 26, 2),
+            (b"plus 0 0 0", 1, 11, 314, 2),
+            (b"plus 0 0 0\n", 1, 11, 326, 2),
+            (b"\nplus 0 0 0", 2, 12, 340, 4),
+            (b"\nplus 0 0 0\n", 2, 12, 352, 4),
+        ] {
+            let (vm, _, error) = ordinary_render(traced_interpreter(&fs, TICK_LIMIT), COMPILER, src);
+            if src.is_empty() || src == b"\n" {
+                assert!(error.ends_with("empty program"), "{error}");
+            } else {
+                assert!(error.ends_with("unexpected self output name"), "{error}");
+            }
+            let steps = &vm.stats.selector.as_ref().unwrap().steps;
+            let mut totals = (0, 0, 0, 0);
+            for (i, call) in steps.iter().enumerate()
+                .filter(|(_, step)| step.id == parse && step.frame.pc == 19)
+            {
+                let setup = &steps[i - 2];
+                let resumed = &steps[call.after.unwrap().end];
+                assert_eq!((setup.id, setup.frame.pc), (parse, 17));
+                assert_eq!((resumed.id, resumed.frame.pc), (parse, 20));
+                assert_eq!(setup.frame_start, call.frame_start);
+                assert_eq!(resumed.frame_start, call.frame_start);
+                totals.0 += 1;
+                totals.1 += steps[i + 1..call.after.unwrap().end].iter()
+                    .filter(|step| step.id == line_end && step.frame.pc == 0).count();
+                totals.2 += resumed.ticks - call.ticks;
+                totals.3 += call.ticks - setup.ticks;
+            }
+            assert_eq!(totals, (lines, visits, child_ticks, parent_ticks), "{src:?}");
+            assert_eq!(
+                steps.iter().filter(|step| step.id == parse && step.frame.pc == 4).count(),
+                lines + 1,
+                "the final parse guard is outside the child calls"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_cost_partitions_the_recorded_child_calls() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parse = front_id(&fs, "fn parse ");
+        let render = front_id(&fs, "fn render ");
+        let line_end = front_id(&fs, "fn line_end ");
+        let fields = front_id(&fs, "fn fields_of ");
+        assert_eq!(fs[parse].code[19].kind, Kind::Call(line_end));
+        assert_eq!(fs[parse].code[25].kind, Kind::Call(fields));
+
+        // A blank line spends 7 in the field loop; a leading comment spends 26.
+        // The four-token row spends 528 + 353 + 353 + 282 and a final 7.
+        for (src, expected_line, expected_body) in [
+            (b"plus 0 0 0".as_slice(), &[314][..], &[1523][..]),
+            (b"\nplus 0 0 0\n", &[26, 326][..], &[7, 1523][..]),
+            (b"#\nplus 0 0 0", &[56, 314][..], &[26, 1523][..]),
+            (b"plus 0 0 0\n#", &[326, 44][..], &[1523, 26][..]),
+        ] {
+            let tail_comment = src == b"plus 0 0 0\n#";
+            let mut input = traced_interpreter(&fs, TICK_LIMIT);
+            if tail_comment {
+                let trace = input.stats.selector.as_mut().unwrap();
+                trace.parent = render;
+                trace.parent_frame_start = 116;
+                trace.cuts = vec![3, 4, 31, 32, 33, 34, 35];
+            }
+            let (vm, _, error) = ordinary_render(input, COMPILER, src);
+            assert!(error.ends_with("unexpected self output name"), "{error}");
+            let steps = &vm.stats.selector.as_ref().unwrap().steps;
+            let entry = steps.iter().position(|s| s.id == parse && s.frame.pc == 0).unwrap();
+            let exit = steps.iter().position(|s| s.id == parse && s.frame.pc == 50).unwrap();
+            let owner = steps[entry].frame_start;
+            assert_eq!(steps[exit].frame_start, owner);
+            let mut gap_start = steps[entry].ticks;
+            let (mut line_ticks, mut field_ticks, mut other_ticks, mut n) = (0, 0, 0, 0);
+            for (i, line) in steps.iter().enumerate().take(exit).skip(entry)
+                .filter(|(_, s)| s.frame_start == owner && s.id == parse && s.frame.pc == 19)
+            {
+                let line_return = line.after.unwrap().end;
+                let field_call = line_return + 5;
+                let field = &steps[field_call];
+                let field_return = field.after.unwrap().end;
+                assert!(entry < i && i < line_return && field_call < field_return && field_return <= exit);
+                for (at, pc) in [(line_return, 20), (field_call, 25), (field_return, 26)] {
+                    assert_eq!((steps[at].id, steps[at].frame_start, steps[at].frame.pc), (parse, owner, pc));
+                }
+                let child = &steps[field_call + 1..field_return];
+                assert_eq!((child[0].id, child[0].frame.pc), (fields, 0));
+                let first = child.iter().find(|s| s.id == fields && s.frame.pc == 3).unwrap();
+                let load = child.iter().find(|s| s.id == fields && s.frame.pc == 83).unwrap();
+                assert_eq!(load.ticks - first.ticks, expected_body[n], "{src:?}");
+                let line_paid = steps[line_return].ticks - line.ticks;
+                let field_paid = steps[field_return].ticks - field.ticks;
+                assert_eq!(line_paid, expected_line[n], "{src:?}");
+                assert_eq!(field_paid, 9 + expected_body[n], "{src:?}");
+                line_ticks += line_paid;
+                field_ticks += field_paid;
+                other_ticks += line.ticks - gap_start + field.ticks - steps[line_return].ticks;
+                gap_start = steps[field_return].ticks;
+                n += 1;
+            }
+            assert_eq!(n, expected_line.len(), "{src:?}");
+            other_ticks += steps[exit].ticks - gap_start;
+            assert_eq!(steps[exit].ticks - steps[entry].ticks, line_ticks + field_ticks + other_ticks);
+            if tail_comment {
+                check_tail_comment_render(&vm, src, entry, exit, &error);
+            }
+        }
+    }
+
+    // Use the same run as the child-cost checks, including the failing save.
+    fn check_tail_comment_render(
+        vm: &Interpreter<'_>, src: &[u8], entry: usize, exit: usize, error: &str,
+    ) {
+        use omega64lang_core::control::Local;
+
+        let fs = vm.functions;
+        let render = front_id(fs, "fn render ");
+        let parse = front_id(fs, "fn parse ");
+        let publish = front_id(fs, "fn publish ");
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        assert_eq!(vm.stats.physical, [
+            (4, 0, 0, None), (13, 0, 0, None), (26, 1, 0, Some(4)),
+            (30, 1, 0, None), (38, 1, 0, None), (4, 1, 11, None),
+            (13, 1, 11, None), (26, 2, 11, Some(0)), (38, 2, 11, None),
+            (4, 2, 13, None), (43, 2, 13, None),
+        ]);
+        assert_eq!(vm.stats.parse_args.len(), 1);
+        let table = literal(vm.stats.parse_args[0].table);
+        assert_eq!(table, literal(42));
+        let rows = &vm.heap.buffers()[table.value as usize];
+        assert_eq!(rows.len(), 11);
+        assert_eq!(rows[10], 1);
+        assert!(bound_parse(src, rows));
+
+        let call = &steps[entry - 1];
+        let parent = call.frame_start;
+        assert_eq!((parent, entry, call.id, call.frame.pc), (116, 119, render, 2));
+        assert_eq!(fs[steps[parent - 1].id].code[steps[parent - 1].frame.pc].kind, Kind::Call(render));
+        assert_eq!(fs[render].code[2].kind, Kind::Call(parse));
+        let child = ReplayFrame { pc: 0, depth: 3, base: 0 };
+        let (resume, returned) = checked_selector_frame(fs, steps, entry, parse, child, 197).unwrap();
+        assert_eq!(first_shallower(steps, entry + 1), Some(resume));
+        assert_eq!(resume, exit + 2);
+        assert_eq!(steps[exit].frame_start, entry);
+        assert_eq!(fs[parse].code[50].kind, Kind::Local(Local::Get(2)));
+        assert_eq!(steps[exit + 1].frame.pc, 51);
+        assert_eq!(fs[parse].code[51].kind, Kind::Finish);
+        let done = call.after.unwrap();
+        assert_eq!((done.end, done.next, done.ticks), (resume, Some(3), returned));
+
+        let cut = |i: usize| steps[i].cut.as_ref().unwrap().stack.as_slice();
+        let store = &steps[resume];
+        assert_eq!((store.id, store.frame_start, store.frame, store.ticks),
+            (render, parent, ReplayFrame { pc: 3, ..call.frame }, returned));
+        assert_eq!(fs[render].code[3].kind, Kind::Local(Local::Set(4)));
+        assert_eq!(cut(resume), [table]);
+        let stored = store.after.unwrap();
+        assert_eq!((stored.end, stored.next, stored.ticks), (resume + 1, Some(4), returned + 1));
+        assert!(cut(resume + 1).is_empty());
+
+        let head = steps.iter().position(|s| {
+            s.id == render && s.frame_start == parent && s.frame.pc == 31
+        }).unwrap();
+        assert!(head > resume + 1);
+        assert_eq!(fs[render].code[31].kind, Kind::Loop);
+        assert_eq!(fs[render].code[32].kind, Kind::Local(Local::Get(9)));
+        assert_eq!(fs[render].code[33].kind, Kind::Local(Local::Get(4)));
+        assert_eq!(fs[render].code[34].kind, Kind::Op(13));
+        for (offset, ticks) in [0, 1, 2, 3, 6].into_iter().enumerate() {
+            let s = &steps[head + offset];
+            assert_eq!((s.id, s.frame_start, s.frame, s.ticks),
+                (render, parent, ReplayFrame { pc: 31 + offset, ..call.frame }, steps[head].ticks + ticks));
+            if offset != 0 {
+                let after = steps[head + offset - 1].after.unwrap();
+                assert_eq!((after.end, after.next, after.ticks), (head + offset, Some(s.frame.pc), s.ticks));
+            }
+        }
+        assert!(cut(head).is_empty() && cut(head + 1).is_empty());
+        assert_eq!(cut(head + 2), [literal(0)]);
+        assert_eq!(cut(head + 3), [literal(0), table]);
+        assert_eq!(cut(head + 4), [literal(0), literal(rows.len() as u64)]);
+
+        let failed = steps.last().unwrap();
+        let writer = &steps[failed.frame_start - 1];
+        assert_eq!((writer.id, writer.frame_start), (render, parent));
+        assert_eq!(fs[render].code[writer.frame.pc].kind, Kind::Call(publish));
+        assert_eq!((failed.id, failed.frame.pc), (publish, 10));
+        assert_eq!(fs[publish].code[10].kind, Kind::Op(24));
+        assert!(writer.after.is_none() && failed.after.is_none());
+        let name = (vm.heap.buffers().len() - 1) as u64;
+        assert_eq!(vm.bytes(name).unwrap(), b"program.mm0");
+        assert_eq!(error, format!("fn {publish}, source byte {}: unexpected self output name",
+            fs[publish].code[10].pos));
+        assert!(vm.files.rust.is_some() && vm.files.nodes.is_some());
     }
 
     fn saved_render(code: &str, src: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u64>) {

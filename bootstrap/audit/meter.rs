@@ -3160,6 +3160,27 @@ fn clock_hard_skips_runs_with_an_arbitrary_low_tail() {
 }
 
 #[test]
+fn clock_hard_zero_divisor_stops_at_pc83() {
+    let compiler = Meter::new();
+    let start = compiler.functions.last().unwrap().pos;
+    let source = format!(
+        "{}fn main | out : buf >out out 20224 1 0 clock_hard append_word drop \
+         `program.rs` out save `program.nodes` buf save 0 ;",
+        &COMPILER[..start],
+    );
+    let test = Meter::parse(&source);
+    let hard = test.indices["clock_hard"];
+    let code = &test.functions[hard].code;
+    assert_eq!(code.len(), 386);
+    assert_eq!(code[83].kind, Kind::Op(4));
+    let pos = code[83].pos;
+    let error = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
+        .err().expect("clock_hard accepted a zero divisor");
+    assert_eq!(error, format!("fn {hard}, source byte {pos}: remainder by zero"));
+    println!("clock_hard(20224, 1, 0) first fault at PC83: {error}");
+}
+
+#[test]
 fn clock_hard_finishes_101_after_reduced_prefixes() {
     let compiler = Meter::new();
     let start = compiler.functions.last().unwrap().pos;

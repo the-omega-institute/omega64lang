@@ -1,9 +1,11 @@
 //! Translation validation for the scalar machine prefix, using the independent
 //! source parser and concrete target byte comparison.
 
-use super::source::{self, Kind, PRIMITIVES, REQUIRE_ROW, SHOW_ROW};
-use omega64lang_core::audit_rules::{append_word_instruction, word_lowering, WORD_RULES};
-use omega64lang_core::control::Local;
+use super::source::{self, Kind, PRIMITIVES, REQUIRE_ROW, SHOW_ROW, VALUE_LIMIT};
+use omega64lang_core::audit_rules::{
+    append_machine_call, append_machine_local, append_word_instruction, stack_after, word_lowering,
+    WORD_RULES,
+};
 use std::io::Write as _;
 
 const PREDICATES: &[u8] = include_bytes!("../predicates.o64");
@@ -21,7 +23,7 @@ pub(super) fn bind_machine(target: &[u8]) -> Result<(), String> {
 
 /// Reconstruct each target instruction from source identity and stack slots.
 /// This uses the audit parser's resolved calls and checked control structure.
-// verus-boundary 223f8c900c5b7b58e9a450d19cde3aa80a44c97f59d3170054505b714760cf1d 独立解析机器和包装，调用已证的二元原语槽映射与字节写入，串接其余目标语句，再比较实际前缀。
+// verus-boundary 5f49c2ea019b04c3f8ac494f2fe6d0121d7c5a4d04eddf75326f33f186e28c0f 独立解析机器和包装，用同一指令的栈深调用已证的字节写入，串接其余目标语句，再比较实际前缀。
 pub(super) fn validate(
     predicates: &[u8],
     machine: &[u8],
@@ -45,8 +47,7 @@ pub(super) fn validate(
         .iter()
         .map(|function| source::function_name(&source, function))
         .collect::<Result<Vec<_>, _>>()?;
-    // Binary instructions use the same expressions as word_binary and the
-    // verified instruction writer. Other instructions follow the parsed graph.
+    // Local instructions, calls and binary operations use the checked operand stack.
     let mut expected = HEADER.as_bytes().to_vec();
     for (function, name) in functions.iter().zip(&names) {
         write!(expected, "fn {name}(").unwrap();
@@ -60,30 +61,28 @@ pub(super) fn validate(
         for slot in function.args..function.slots {
             writeln!(expected, "let mut r{slot}=0u64;").unwrap();
         }
-        let mut depth = 0;
         for instruction in &function.code {
+            let depth = instruction.depth;
             match instruction.kind {
-                Kind::Local(Local::Push(value)) => {
-                    writeln!(expected, "let s{depth}={value}u64;").unwrap();
-                    depth += 1;
-                }
-                Kind::Local(Local::Get(slot)) => {
-                    writeln!(expected, "let s{depth}=r{slot};").unwrap();
-                    depth += 1;
-                }
-                Kind::Local(Local::Set(slot)) => {
-                    depth -= 1;
-                    writeln!(expected, "r{slot}=s{depth};").unwrap();
+                Kind::Local(local) => {
+                    append_machine_local(&mut expected, local, depth, VALUE_LIMIT)
+                        .ok_or_else(|| format!(
+                            "machine source byte {}: local stack depth differs",
+                            instruction.pos
+                        ))?;
                 }
                 Kind::Call(callee) => {
-                    let argc = functions[callee].args;
-                    depth -= argc;
-                    write!(expected, "let s{depth}={}(", names[callee]).unwrap();
-                    for arg in depth..depth + argc {
-                        write!(expected, "s{arg},").unwrap();
-                    }
-                    expected.extend_from_slice(b");\n");
-                    depth += 1;
+                    append_machine_call(
+                        &mut expected,
+                        names[callee].as_bytes(),
+                        depth,
+                        functions[callee].args,
+                        VALUE_LIMIT,
+                    )
+                    .ok_or_else(|| format!(
+                        "machine source byte {}: call stack depth differs",
+                        instruction.pos
+                    ))?;
                 }
                 Kind::Op(op) => {
                     if op < WORD_RULES.len() {
@@ -99,14 +98,13 @@ pub(super) fn validate(
                             rule.right,
                             rule.expression.as_bytes(),
                         );
-                        depth = rule.right;
                         continue;
                     }
-                    let (take, give, expr) = match op {
-                        REQUIRE_ROW => (2, 0, REQUIRE_EXPR),
-                        SHOW_ROW => (4, 0, SHOW_EXPR),
+                    let (take, expr) = match op {
+                        REQUIRE_ROW => (2, REQUIRE_EXPR),
+                        SHOW_ROW => (4, SHOW_EXPR),
                         _ if PRIMITIVES.get(op).is_some_and(|entry| entry.0 == "drop") => {
-                            (1, 0, "let _=a")
+                            (1, "let _=a")
                         }
                         _ => {
                             return Err(format!(
@@ -121,28 +119,21 @@ pub(super) fn validate(
                             instruction.pos
                         ));
                     }
-                    depth -= take;
-                    for (argument, slot) in ["a", "b", "c", "d"].iter().zip(depth..depth + take) {
+                    let start = stack_after(depth, take, 0, VALUE_LIMIT).ok_or_else(|| format!(
+                        "machine source byte {}: primitive stack depth differs",
+                        instruction.pos
+                    ))?;
+                    for (argument, slot) in ["a", "b", "c", "d"].iter().zip(start..depth) {
                         write!(expected, "let {argument}=s{slot};").unwrap();
                     }
-                    if give != 0 {
-                        write!(expected, "let s{depth}=").unwrap();
-                    }
                     writeln!(expected, "{expr};").unwrap();
-                    depth += give;
                 }
-                Kind::If(_) => {
-                    expected.extend_from_slice(b"if s0!=0{\n");
-                    depth = 0;
-                }
+                Kind::If(_) => expected.extend_from_slice(b"if s0!=0{\n"),
                 Kind::Else(_) => expected.extend_from_slice(b"}else{\n"),
                 Kind::End(_) => expected.extend_from_slice(b"}\n"),
                 Kind::Loop => expected.extend_from_slice(b"loop{\n"),
                 Kind::Break(_) => expected.extend_from_slice(b"break;\n"),
-                Kind::Return => {
-                    expected.extend_from_slice(b"return s0;\n");
-                    depth = 0;
-                }
+                Kind::Return => expected.extend_from_slice(b"return s0;\n"),
                 Kind::Finish => expected.extend_from_slice(b"s0}\n"),
                 Kind::Text { .. } => {
                     return Err(format!(

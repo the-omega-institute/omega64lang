@@ -20,6 +20,8 @@ pub struct Plan {
 #[cfg(verus_keep_ghost)]
 use super::plain::*;
 #[cfg(verus_keep_ghost)]
+use super::leaf_scalars::at;
+#[cfg(verus_keep_ghost)]
 use alloc::boxed::Box;
 
 #[cfg(verus_keep_ghost)]
@@ -492,6 +494,219 @@ pub open spec fn stays(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, n: nat, dept
         Turn::Go(q) => stays(fs, bytes, q, (n - 1) as nat, depth, id, stop),
         _ => true,
     })
+}
+
+pub(super) proof fn join_stays(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, mid: Plain,
+    before: nat, after: nat, depth: int, id: usize)
+    requires p.run(fs, bytes, before) == Turn::Go(mid),
+        stays(fs, bytes, p, before, depth, id, -1),
+        stays(fs, bytes, mid, after, depth, id, -1),
+    ensures stays(fs, bytes, p, before + after, depth, id, -1),
+    decreases before,
+{
+    reveal_with_fuel(Plain::run, 2);
+    reveal_with_fuel(stays, 2);
+    if before > 0 {
+        let next = p.turn(fs, bytes)->Go_0;
+        join_stays(fs, bytes, next, mid, (before - 1) as nat, after, depth, id);
+    }
+}
+
+// Replace one suspended caller in a proof of the run. The machine stops
+// at Finish in that caller because it has no suspended frame of its own.
+pub(super) open spec fn stopping_parent(rest: Frames, nested: nat, id: usize, stop: usize) -> Frames
+    decreases nested,
+{
+    if nested == 0 {
+        Frames::Above { id, pc: (stop - 1) as usize, x: Words::Empty, l: Seq::empty(),
+            rest: Box::new(Frames::Bottom) }
+    } else if let Frames::Above { id: caller, pc, x, l, rest } = rest {
+        Frames::Above { id: caller, pc, x, l,
+            rest: Box::new(stopping_parent(*rest, (nested-1) as nat, id, stop)) }
+    } else {
+        rest
+    }
+}
+
+spec fn saved_parent(rest: Frames, nested: nat) -> Frames
+    decreases nested,
+{
+    if nested == 0 { rest }
+    else if let Frames::Above { rest, .. } = rest { saved_parent(*rest, (nested - 1) as nat) }
+    else { Frames::Bottom }
+}
+
+spec fn frame_at_depth(p: Plain, depth: int) -> usize {
+    if p.depth == depth { p.id }
+    else {
+        match saved_parent(p.rest, (p.depth - depth - 1) as nat) {
+            Frames::Above { id, .. } => id,
+            Frames::Bottom => 0,
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn matching_step(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, id: usize, stop: usize,
+    depth: int, step: Plain) -> (q: Plain)
+    requires p.depth >= depth, p.depth > depth || !leaving(at(fs, p, 0)),
+        (Plain { rest: stopping_parent(p.rest, (p.depth - depth) as nat, id, stop), ..p })
+            .turn(fs, bytes) == Turn::Go(step),
+    ensures p.turn(fs, bytes) == Turn::Go(q), q.depth >= depth,
+        step == (Plain { rest: stopping_parent(q.rest, (q.depth - depth) as nat, id, stop), ..q }),
+        saved_parent(q.rest, (q.depth - depth) as nat) == saved_parent(p.rest, (p.depth - depth) as nat),
+        frame_at_depth(q, depth) == frame_at_depth(p, depth),
+{
+    let nested = (p.depth - depth) as nat;
+    let fenced = Plain { rest: stopping_parent(p.rest, nested, id, stop), ..p };
+    let q = p.turn(fs, bytes)->Go_0;
+    match at(fs, p, 0) {
+        Kind::Return | Kind::Finish => {
+            assert(nested > 0);
+            assert(p.rest is Above) by {
+                reveal_with_fuel(stopping_parent, 2);
+                if p.rest is Bottom { assert(fenced.turn(fs, bytes) == Turn::Stuck); }
+            }
+            assert(p.turn(fs, bytes) == Turn::Go(q) && q.depth == p.depth - 1);
+            assert(step == (Plain { rest: stopping_parent(q.rest, (nested - 1) as nat, id, stop), ..q })) by {
+                reveal_with_fuel(stopping_parent, 2);
+            }
+            reveal_with_fuel(saved_parent, 2);
+        },
+        Kind::Call(_) => {
+            assert(p.turn(fs, bytes) == Turn::Go(q) && q.depth == p.depth + 1);
+            assert(step == (Plain { rest: stopping_parent(q.rest, nested + 1, id, stop), ..q })) by {
+                reveal_with_fuel(stopping_parent, 2);
+            }
+            reveal_with_fuel(saved_parent, 2);
+        },
+        _ => {
+            assert(p.turn(fs, bytes) == Turn::Go(q) && q.id == p.id && q.depth == p.depth && q.rest == p.rest);
+            assert(step == (Plain { rest: fenced.rest, ..q }));
+        },
+    }
+    q
+}
+
+// A prefix that reaches the cut with that caller cannot have left the frame.
+// Calls push above the replaced caller, and only a return can read it.
+#[verifier::spinoff_prover]
+pub(super) proof fn prefix_stays_with_stopping_parent(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, id: usize, depth: int,
+    stop: usize, n: nat, cut: Plain)
+    requires p.depth >= depth, cut.depth >= depth, stop > 0, fs[id as int].code@[stop as int].kind == Kind::Finish,
+        (Plain { rest: stopping_parent(p.rest, (p.depth-depth) as nat, id, stop), ..p })
+            .run(fs, bytes, n) == Turn::Go(cut),
+    ensures stays(fs, bytes, p, n, depth, id, -1),
+    decreases n,
+{
+    reveal_with_fuel(stays, 2);
+    if n == 0 { return; }
+    let nested = (p.depth-depth) as nat;
+    let fenced = Plain { rest: stopping_parent(p.rest, nested, id, stop), ..p };
+    let step = fenced.turn(fs, bytes)->Go_0;
+    let remaining = (n-1) as nat;
+    assert(fenced.turn(fs, bytes) == Turn::Go(step)
+        && step.run(fs, bytes, remaining) == Turn::Go(cut)) by {
+        reveal_with_fuel(Plain::run, 2);
+    }
+    let kind = at(fs, p, 0);
+    if nested == 0 && (kind is Return || kind is Finish) {
+        assert(step.id == id && step.pc == stop && step.rest == Frames::Bottom
+            && step.depth == depth-1);
+        if remaining == 0 {
+            assert(step == cut);
+        } else {
+            assert(step.turn(fs, bytes) == Turn::Stuck);
+            assert(step.run(fs, bytes, remaining) == Turn::Stuck) by {
+                reveal_with_fuel(Plain::run, 2);
+            }
+        }
+        assert(false);
+        return;
+    }
+    let q = matching_step(fs, bytes, p, id, stop, depth, step);
+    prefix_stays_with_stopping_parent(fs, bytes, q, id, depth, stop, remaining, cut);
+}
+
+/// Lift a returning run to its real saved caller. The resumed shadow caller
+/// can take no steps, so the original frame's return occurs at the last step.
+#[verifier::spinoff_prover]
+proof fn lift_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, depth: int, id: usize,
+    stop: usize, n: nat, end: Plain) -> (out: (Plain, Plain))
+    requires p.depth >= depth, n > 0, stop > 0, fs[id as int].code@[stop as int].kind == Kind::Finish,
+        saved_parent(p.rest, (p.depth - depth) as nat) is Above,
+        end.depth == depth - 1, end.id == id, end.pc == stop, end.rest is Bottom, end.x is Put,
+        (Plain { rest: stopping_parent(p.rest, (p.depth - depth) as nat, id, stop), ..p })
+            .run(fs, bytes, n) == Turn::Go(end),
+    ensures ({
+        let (cut, returned) = out;
+        let saved = saved_parent(p.rest, (p.depth - depth) as nat);
+        let root = Plain { rest: saved, depth, h: end.h, used: end.used, ..p };
+        &&& stays(fs, bytes, p, (n - 1) as nat, depth, id, -1)
+        &&& p.run(fs, bytes, (n - 1) as nat) == Turn::Go(cut)
+        &&& p.run(fs, bytes, n) == Turn::Go(returned)
+        &&& cut.id == frame_at_depth(p, depth) && cut.depth == depth && leaving(at(fs, cut, 0))
+        &&& (Plain { rest: stopping_parent(p.rest, (p.depth - depth) as nat, id, stop), ..p })
+            .run(fs, bytes, (n - 1) as nat)
+            == Turn::Go(Plain { rest: stopping_parent(cut.rest, 0, id, stop), ..cut })
+        &&& cut.turn(fs, bytes) == Turn::Go(returned)
+        &&& returned == super::helper_progress::leaves(root, end.x->Put_0, end.paid)
+    }),
+    decreases n,
+{
+    let nested = (p.depth - depth) as nat;
+    let shadow = Plain { rest: stopping_parent(p.rest, nested, id, stop), ..p };
+    let step = shadow.turn(fs, bytes)->Go_0;
+    let rest = (n - 1) as nat;
+    assert(shadow.turn(fs, bytes) == Turn::Go(step) && step.run(fs, bytes, rest) == Turn::Go(end)) by {
+        reveal_with_fuel(Plain::run, 2);
+    }
+
+    if nested == 0 && leaving(at(fs, p, 0)) {
+        assert(step.id == id && step.pc == stop && step.rest is Bottom && step.depth == depth - 1);
+        if rest > 0 {
+            assert(step.turn(fs, bytes) == Turn::Stuck);
+            assert(step.run(fs, bytes, rest) == Turn::Stuck) by { reveal_with_fuel(Plain::run, 2); }
+            assert(false);
+        }
+        assert(step == end);
+        assert(p.rest is Above && p.x is Put);
+        let q = p.turn(fs, bytes)->Go_0;
+        assert(p.turn(fs, bytes) == Turn::Go(q));
+        reveal_with_fuel(stays, 2);
+        reveal_with_fuel(Plain::run, 2);
+        return (p, q);
+    }
+
+    let q = matching_step(fs, bytes, p, id, stop, depth, step);
+    assert(rest > 0) by {
+        if rest == 0 { assert(step == end); }
+    }
+    let out = lift_return(fs, bytes, q, depth, id, stop, rest, end);
+    reveal_with_fuel(stays, 2);
+    reveal_with_fuel(Plain::run, 2);
+    out
+}
+
+pub(super) proof fn first_return_from_shadow(fs: Seq<Function>, bytes: Seq<u8>, p: Plain,
+    stop: usize, n: nat, end: Plain) -> (out: (Plain, Plain))
+    requires n > 0, p.rest is Above, stop > 0, fs[p.id as int].code@[stop as int].kind == Kind::Finish,
+        (Plain { rest: stopping_parent(p.rest, 0, p.id, stop), ..p }).run(fs, bytes, n) == Turn::Go(end),
+        end.depth == p.depth - 1, end.id == p.id, end.pc == stop, end.rest is Bottom, end.x is Put,
+        end.h == p.h, end.used == p.used,
+    ensures ({
+        let (cut, returned) = out;
+        &&& stays(fs, bytes, p, (n - 1) as nat, p.depth, p.id, -1)
+        &&& p.run(fs, bytes, (n - 1) as nat) == Turn::Go(cut) && p.run(fs, bytes, n) == Turn::Go(returned)
+        &&& cut.id == p.id && cut.depth == p.depth && leaving(at(fs, cut, 0))
+        &&& (Plain { rest: stopping_parent(p.rest, 0, p.id, stop), ..p })
+            .run(fs, bytes, (n - 1) as nat)
+            == Turn::Go(Plain { rest: stopping_parent(cut.rest, 0, p.id, stop), ..cut })
+        &&& cut.turn(fs, bytes) == Turn::Go(returned)
+        &&& returned == super::helper_progress::leaves(p, end.x->Put_0, end.paid)
+    }),
+{
+    lift_return(fs, bytes, p, p.depth, p.id, stop, n, end)
 }
 
 proof fn heap_grows(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, q: Plain, n: nat)

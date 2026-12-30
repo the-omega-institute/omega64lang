@@ -1,11 +1,23 @@
-//! Independent model of the generated numeric dispatch (operation IDs 0..11).
-//! The auditor compares tick through take, then binary through the first
-//! return arm of op. Fault returns model the diagnostic followed by exit.
+//! Generated operations 0 through 27 on the same stack, heap and buffer views.
+//! The replay access and edit contracts use mode 3. Ordinary Len and word
+//! append can also use the dispatcher with no pending table load.
+//! Each modeled fault corresponds to the first diagnostic followed by exit.
 #![allow(unused_mut, unused_variables, unused_assignments, dead_code)]
-use super::physical_binary;
+use super::{H,packed,correspondence};
+use crate::procedure::{fail_step,byte_cells,byte_values,replay_bytes};
+use super::super::physical_binary;
 use crate::audit_rules::word_result;
+use crate::control::{Fault,ReplayWord,values};
+use crate::buffer_rules::{ReplayHeap,HeapFault};
+use crate::procedure::{self,Kind,buffer_step,BufferFault,DataFault};
 use alloc::vec::Vec;
 use vstd::prelude::*;
+
+#[path = "save.rs"]
+mod save;
+#[path = "raw.rs"]
+mod raw;
+use crate::native_proof::{dispatch_eval as m_eval, dispatch_valid as m_valid};
 
 verus! {
 pub open spec fn zero(i:u64,s:Seq<u64>)->bool {
@@ -36,9 +48,2593 @@ pub open spec fn effect(i:u64,s:Seq<u64>,f:u64,t:Seq<u64>,left:u64,fault:u8)->bo
     }
 }
 }
-struct H { stack:Vec<u64>,fuel:u64,fault:u8 }
+verus! {
+spec fn arity(op:u64)->int {op as int-12}
+spec fn consumed(op:u64,f:u64)->int {
+    if f==0 {0} else if f<=arity(op) {f as int-1} else {arity(op)}
+}
+}
 impl H {
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0, ensures final(self).fault==(if old(self).fuel==0 {1u8}else{0u8}),final(self).fuel as int==if old(self).fuel==0 {0int}else{old(self).fuel-1},final(self).stack@==old(self).stack@,out==0,))]
+verus! {
+pub(super) open spec fn env(&self,end:&H)->bool {
+    end.files==self.files && end.name==self.name &&
+    end.budget==self.budget && end.pending==self.pending &&
+    end.memory==self.memory && end.table==self.table && end.mode==self.mode && end.bytes==self.bytes
+}
+spec fn ready(&self)->bool {
+    &&& self.mode==3 && self.table==0 && self.fault==0
+    &&& self.stack@.len()<=16384 && 1<=self.heap@.len()<=2000001
+    &&& forall|j:int| 0<=j<self.heap@.len() ==> #[trigger] self.heap@[j]@.len()<=usize::MAX
+}
+spec fn good(&self,x:u64)->bool {0<x<self.heap@.len()}
+spec fn ordinary_len_input(&self)->bool {
+    &&& self.mode==0 && self.table==0 && self.fault==0
+    &&& 0<self.stack@.len()<=16384 && self.valid(self.stack@.last())
+}
+spec fn ordinary_word_append_input(&self)->bool {
+    let s=self.stack@;
+    let dst=s[s.len()-2];
+    &&& self.mode==0 && self.table==0 && self.fault==0
+    &&& 2<=s.len()<=16384 && self.valid(dst)
+    &&& !crate::buffer_rules::is_stream_spec(self.mode,dst)
+    &&& self.view_cells(dst).len()<usize::MAX
+}
+pub(super) open spec fn ordinary_len_read(&self,end:&H)->bool {
+    &&& self.env(end) && end.heap==self.heap && end.heap@==self.heap@
+    &&& end.fault==0 && end.fuel as int+3==self.fuel
+    &&& end.stack@==self.stack@.drop_last().push(self.view_cells(self.stack@.last()).len() as u64)
+}
+spec fn halted(&self,e:&H)->bool {
+    let x=self.stack@.last();
+    &&& e.files==self.files && e.name==self.name
+    &&& e.memory==self.memory && e.budget==self.budget && e.table==self.table
+    &&& e.mode==self.mode && e.bytes==self.bytes && e.heap==self.heap
+    &&& e.fuel+(if self.fuel<2 {self.fuel as int} else {2int})==self.fuel
+    &&& e.stack@==if self.fuel<2 {self.stack@}else{self.stack@.drop_last()}
+    &&& if self.fuel<2 {e.fault==1 && e.pending==self.pending}
+        else if !self.good(x) {e.fault==8 && e.pending==self.pending}
+        else {(e.fault==5 || e.fault==23) &&
+             packed(self.heap@[x as int]@,e.pending@,if e.fault==23 {0u8}else{5u8})}
+}
+spec fn dropped(&self,end:&H)->bool {
+    &&& self.env(end) && end.heap==self.heap && end.heap@==self.heap@
+    &&& end.fuel+(if self.fuel<2 {self.fuel as int} else {2int})==self.fuel
+    &&& end.fault==if self.fuel<2 {1u8} else if self.stack@.len()==0 {3u8} else {0u8}
+    &&& end.stack@==if end.fault==0 {self.stack@.drop_last()} else {self.stack@}
+}
+pub(super) open spec fn read_mode(&self,end:&H)->bool {
+    &&& self.env(end) && end.heap==self.heap && end.heap@==self.heap@
+    &&& end.fuel+(if self.fuel<2 {self.fuel as int} else {2int})==self.fuel
+    &&& end.fault==if self.fuel<2 {1u8} else if self.stack@.len()==16384 {2u8} else {0u8}
+    &&& end.stack@==if end.fault==0 {self.stack@.push(self.mode)} else {self.stack@}
+}
+spec fn wrote(&self,end:&H,x:u64,y:u64,v:u64)->bool {
+    &&& end.heap@.len()==self.heap@.len()
+    &&& end.heap@[x as int]@==self.heap@[x as int]@.update(y as int,v)
+    &&& forall |j:int| 0<=j<self.heap@.len() && j!=x ==> #[trigger] end.heap@[j]==self.heap@[j]
+}
+spec fn ran(&self,end:&H,op:u64)->bool {
+    let s=self.stack@;
+    let f=self.fuel;
+    let k=arity(op);
+    let n=s.len()-k;
+    let x=s[n];
+    let y=if op==13 {0u64}else{s[n+1]};
+    let a=self.heap@[x as int]@;
+    let t=end.stack@;
+    let fault=if f<=k {1u8} else if !self.good(x) {8u8}
+        else if op!=13 && y>=a.len() {9u8} else if op!=15 && f==k+1 {1u8} else {0u8};
+    &&& self.env(end)
+    &&& end.fault==fault
+    &&& end.fuel as int + (if f<=k {f as int} else if fault==0 && op!=15 {k+2} else {k+1})==f
+    &&& if fault==0 && op!=15 {
+        t==s.take(n).push(if op==13 {a.len() as u64} else {a[y as int]})
+    } else {t==s.take(s.len()-consumed(op,f))}
+    &&& if fault==0 && op==15 {self.wrote(end,x,y,s[n+2])} else {end.heap@==self.heap@}
+}
+}
+}
+impl H {
+verus! {
+pub(super) open spec fn admissible(&self)->bool {
+    &&& self.fault == 0
+    &&& self.stack@.len() <= 16384
+    &&& 1 <= self.heap@.len() <= 2000001
+}
+pub(super) open spec fn empty_added(&self,end:&H)->bool {
+    &&& end.heap@.len() == self.heap@.len()+1
+    &&& end.heap@[self.heap@.len() as int]@.len()==0
+    &&& forall |i:int| 0<=i<self.heap@.len() ==> #[trigger] end.heap@[i]==self.heap@[i]
+}
+spec fn op12(&self,end:&H)->bool {
+    let first = self.fuel > 0;
+    let made = first && self.heap@.len() <= 2000000;
+    let push = made && self.fuel >= 2;
+    &&& end.memory == self.memory
+    &&& end.fault == if !first {1u8} else if !made {7u8} else if !push {1u8}
+                      else if self.stack@.len()==16384 {2u8} else {0u8}
+    &&& end.fuel as int + (if !first {0int} else if !push {1int} else {2int}) == self.fuel
+    &&& if made {self.empty_added(end)} else {end.heap@==self.heap@}
+    &&& if end.fault == 0 {end.stack@ == self.stack@.push(self.heap@.len() as u64)}
+        else {end.stack@==self.stack@}
+}
+}
+}
+verus! {
+spec fn matched(h:&H,m:&ReplayHeap)->bool {
+    &&& m.valid()
+    &&& h.heap@.len()==m.words().len()
+    &&& forall |i:int| 0<=i<m.words().len() ==> #[trigger] h.heap@[i]@==m.words()[i]@
+    &&& h.memory as int + 8*m.used()==256000000
+}
+proof fn invalid_frame(h:&H,phys:&H,m:&ReplayHeap,bytes:Seq<u8>,s:Seq<ReplayWord>,base:usize,f:usize,
+        end:&ReplayHeap,t:Seq<ReplayWord>,left:usize,out:Result<(), DataFault<BufferFault>>)
+    requires s.len()<base, same(h,m,s,f), h.admissible(), h.op12(phys),
+        procedure::buffer_transition(Kind::Op(12),bytes,m,end,base,s,t,f,left,out),
+    ensures out==Err(DataFault::Frame),left==f, t==s, *m==*end, projected(out)!=phys.fault,
+        f>0 ==> phys.fuel<left,
+{}
+type Answer = Result<(),DataFault<BufferFault>>;
+spec fn status(q:&H,n:nat)->Answer {
+    if q.fuel==0 {Err(DataFault::Take(Fault::Fuel))}
+    else if n>2000000 {Err(DataFault::Host(BufferFault::Heap(HeapFault::Handles)))}
+    else if q.fuel==1 {Err(DataFault::Output(Fault::Fuel))}
+    else if q.stack@.len()==16384 {Err(DataFault::Output(Fault::Stack))}
+    else {Ok(())}
+}
+spec fn projected(x:Answer)->u8 {
+    match x {
+        Ok(()) => 0,
+        Err(DataFault::Take(Fault::Fuel)) | Err(DataFault::Output(Fault::Fuel)) => 1,
+        Err(DataFault::Output(Fault::Stack)) => 2,
+        Err(DataFault::Host(BufferFault::Heap(HeapFault::Handles))) => 7,
+        Err(DataFault::Host(BufferFault::Heap(HeapFault::Cells))) => 6,
+        _ => 255,
+    }
+}
+spec fn same(h:&H,m:&ReplayHeap,s:Seq<ReplayWord>,f:usize)->bool {
+    matched(h,m) && values(s)==h.stack@ && h.fuel==f
+}
+spec fn done(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,s:Seq<ReplayWord>,t:Seq<ReplayWord>,left:usize,out:Answer)->bool {
+    &&& h.op12(end)
+    &&& out==status(h,m.words().len()) && end.fault==projected(out)
+    &&& same(end,next,t,left)
+    &&& next.used()==m.used() && next.active()==m.active() && next.high()==m.high()
+    &&& t==if out.is_ok() {
+            s.push(ReplayWord{value:m.words().len() as u64,origin:None})
+        }else{s}
+    &&& next.words().len()==m.words().len()+
+            if h.fuel>0 && m.words().len()<=2000000 {1int}else{0int}
+}
+#[verifier::spinoff_prover]
+proof fn heap_agrees(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,a:Result<usize,HeapFault>)
+    requires h.admissible(),matched(h,m),h.fuel>0,h.op12(end),
+        next.valid(),m.allocate_effect(next,Seq::empty(),a),
+    ensures matched(end,next),
+        next.used()==m.used(),next.active()==m.active(),next.high()==m.high(),
+        a==if m.words().len()<=2000000 {Ok(m.words().len() as usize)}else{Err(HeapFault::Handles)},
+{
+    crate::buffer_rules::replay_limits();
+    if m.words().len()<=2000000 {
+        if let Err(e)=a { match e { HeapFault::Cells=>{},HeapFault::Range=>{},HeapFault::Handles=>{} } assert(false); }
+        assert(a.is_ok());
+        assert(next.words()[m.words().len() as int]@.len()==0);
+        assert(end.heap@[m.words().len() as int]@.len()==0);
+        assert forall |i:int| 0<=i<next.words().len() implies #[trigger] end.heap@[i]@==next.words()[i]@ by {
+            if i<m.words().len() {
+                assert(h.heap@[i]@==m.words()[i]@);
+                assert(next.words()[i]==m.words()[i]);
+                assert(end.heap@[i]==h.heap@[i]);
+            } else {
+                assert(i==m.words().len());
+                assert(ext_equal(end.heap@[i]@,next.words()[i]@));
+            }
+        }
+    } else {
+        assert(a==Err(HeapFault::Handles));
+    }
+}
+#[verifier::spinoff_prover]
+proof fn join(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,s:Seq<ReplayWord>,t:Seq<ReplayWord>,
+              bytes:Seq<u8>,base:usize,f:usize,left:usize,out:Answer)
+    requires h.admissible(),same(h,m,s,f),base<=s.len(),h.op12(end),next.valid(),
+        procedure::buffer_transition(Kind::Op(12),bytes,m,next,base,s,t,f,left,out),
+    ensures done(h,end,m,next,s,t,left,out),
+{
+    let k=Kind::Op(12);
+    procedure::buffer_arity(k);
+    crate::audit_rules::buffer_rows();
+    assert(ext_equal(s.take(s.len() as int),s));
+    if f>0 {
+        assert(procedure::can_invoke(k,procedure::PRIMITIVES@,m.words().len() as usize,base,s,f));
+        let r=choose |r:procedure::BufferResult| procedure::buffer_completion(k,bytes,m,next,s,t,f,left,r,out);
+        assert(procedure::buffer_effect(k,bytes,m,next,s,r));
+        let a=choose |a:Result<usize,HeapFault>| #[trigger] procedure::issued(a)==r && m.allocate_effect(next,Seq::empty(),a);
+        heap_agrees(h,end,m,next,a);
+        if m.words().len()<=2000000 {
+            assert(r==procedure::returned(m.words().len() as u64));
+        }
+    } else {
+        assert(out==Err(DataFault::Take(Fault::Fuel)));
+    }
+    assert(out==status(h,m.words().len()));
+    assert(t==if out.is_ok(){s.push(ReplayWord{value:m.words().len() as u64,origin:None})}else{s});
+    if out.is_ok() {
+        assert(ext_equal(values(t),values(s).push(m.words().len() as u64)));
+    }
+}
+fn actual(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,base:usize,bytes:&[u8])->(result:Option<Answer>)
+    requires old(h).admissible(),same(old(h),old(m),old(s)@,*old(f)),base<=old(s)@.len(),
+    ensures result.is_some(),done(old(h),final(h),old(m),final(m),old(s)@,final(s)@,*final(f),result.unwrap()),
+{
+    let _=h.op(12);
+    let out=buffer_step(Kind::Op(12),bytes,m,s,base,f);
+    proof {join(old(h),h,old(m),m,old(s)@,s@,bytes@,base,*old(f),*f,out.unwrap());}
+    out
+}
+}
+verus! {
+proof fn parts(s:Seq<u64>)
+    ensures
+        s.take(s.len() as int)==s,
+        0<s.len() ==> s.take(s.len()-1)==s.drop_last(),
+        1<s.len() ==> s.take(s.len()-2)==s.drop_last().drop_last(),
+        2<s.len() ==> s.take(s.len()-3)==s.drop_last().drop_last().drop_last(),
+{
+    assert(ext_equal(s.take(s.len() as int),s));
+    if 0<s.len(){ assert(ext_equal(s.take(s.len()-1),s.drop_last())); }
+    if 1<s.len(){ assert(ext_equal(s.take(s.len()-2),s.drop_last().drop_last())); }
+    if 2<s.len(){ assert(ext_equal(s.take(s.len()-3),s.drop_last().drop_last().drop_last())); }
+}
+}
+verus! {
+spec fn host(e:BufferFault)->Answer {Err(DataFault::Host(e))}
+spec fn access_status(h:&H,i:u64)->Answer {
+    let k=arity(i);
+    let n=h.stack@.len()-k;
+    let x=h.stack@[n];
+    let y=if i==13 {0u64} else {h.stack@[n+1]};
+    if h.fuel<=k {Err(DataFault::Take(Fault::Fuel))}
+    else if x>usize::MAX {host(BufferFault::Index)}
+    else if !h.good(x) {host(BufferFault::Handle(x))}
+    else if i!=13 && y>usize::MAX {host(BufferFault::Index)}
+    else if i!=13 && y>=h.heap@[x as int]@.len() {host(if i==14 {BufferFault::Get}else{BufferFault::Put})}
+    else if i!=15 && h.fuel==k+1 {Err(DataFault::Output(Fault::Fuel))}
+    else {Ok(())}
+}
+spec fn tag(out:Answer,x:u64)->u8 {
+    match out {
+        Ok(())=>0,
+        Err(DataFault::Take(Fault::Fuel)) | Err(DataFault::Output(Fault::Fuel))=>1,
+        Err(DataFault::Host(BufferFault::Handle(_)))=>8,
+        Err(DataFault::Host(BufferFault::Index))=>if x>usize::MAX {8u8}else{9u8},
+        Err(DataFault::Host(BufferFault::Get)) | Err(DataFault::Host(BufferFault::Put))=>9,
+        _=>255,
+    }
+}
+spec fn access_aligned(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,s:Seq<ReplayWord>,t:Seq<ReplayWord>,left:usize,out:Answer,i:u64)->bool {
+    let n=s.len()-arity(i);
+    &&& h.ran(end,i)
+    &&& out==access_status(h,i) && end.fault==tag(out,h.stack@[n])
+    &&& same(end,next,t,left)
+    &&& next.used()==m.used() && next.active()==m.active() && next.high()==m.high()
+    &&& t==if out.is_ok() && i!=15 {
+        s.take(n).push(ReplayWord{value:end.stack@.last(),origin:None})
+    } else {s.take(s.len()-consumed(i,h.fuel))}
+}
+#[verifier::spinoff_prover]
+proof fn put(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,x:u64,y:u64,v:u64)
+    requires matched(h,m),h.good(x),y<h.heap@[x as int]@.len(),
+        h.wrote(end,x,y,v),h.env(end),next.valid(),m.grew(next,0),
+        m.edited(next,x as usize,m.words()[x as int]@.update(y as int,v)),
+    ensures matched(end,next),next.used()==m.used(),next.active()==m.active(),next.high()==m.high(),
+{
+    assert(h.heap@[x as int]@==m.words()[x as int]@);
+    assert forall |j:int| 0<=j<next.words().len() implies #[trigger] end.heap@[j]@==next.words()[j]@ by {
+        if j!=x {
+            assert(end.heap@[j]==h.heap@[j]);
+            assert(next.words()[j]==m.words()[j]);
+            assert(h.heap@[j]@==m.words()[j]@);
+        }
+    }
+}
+#[verifier::spinoff_prover]
+proof fn join_access(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,s:Seq<ReplayWord>,t:Seq<ReplayWord>,
+        bytes:Seq<u8>,base:usize,f:usize,left:usize,out:Answer,i:u64)
+    requires 13<=i<=15,h.ready(),same(h,m,s,f),base+arity(i)<=s.len(),h.ran(end,i),next.valid(),
+        procedure::buffer_transition(Kind::Op(i as usize),bytes,m,next,base,s,t,f,left,out),
+    ensures access_aligned(h,end,m,next,s,t,left,out,i),
+{
+    let k=arity(i);
+    let n=s.len()-k;
+    let op=Kind::Op(i as usize);
+    let x=s[n].value;
+    let y=if i==13 {0u64}else{s[n+1].value};
+    let v=if i==15 {s[n+2].value}else{0u64};
+    procedure::buffer_arity(op);
+    crate::audit_rules::buffer_rows();
+    assert(h.stack@[n]==x);
+    assert(i==13 || h.stack@[n+1]==y);
+    assert(i!=15 || h.stack@[n+2]==v);
+    if h.good(x) {
+        assert(h.heap@[x as int]@==m.words()[x as int]@);
+    }
+    if f>k {
+        assert(procedure::can_invoke(op,procedure::PRIMITIVES@,m.words().len() as usize,base,s,f));
+        let r=choose |r:procedure::BufferResult| procedure::buffer_completion(op,bytes,m,next,s,t,f,left,r,out);
+        let args=s.subrange(n,s.len() as int);
+        assert(args[0].value==x);
+        assert(i==13 || args[1].value==y);
+        assert(i!=15 || args[2].value==v);
+        assert(procedure::buffer_effect(op,bytes,m,next,args,r));
+        if i==15 && h.good(x) && y<h.heap@[x as int]@.len() {
+            put(h,end,m,next,x,y,v);
+        }
+    } else {
+        assert(out==Err(DataFault::Take(Fault::Fuel)));
+    }
+    assert(out==access_status(h,i));
+    assert(end.fault==tag(out,x));
+    assert(left==end.fuel);
+    let p=s.len()-consumed(i,h.fuel);
+    assert(ext_equal(values(s.take(p)),values(s).take(p)));
+    if out.is_ok() && i!=15 {
+        assert(t==s.take(n).push(ReplayWord{value:end.stack@.last(),origin:None}));
+        assert(ext_equal(values(t),values(s.take(n)).push(end.stack@.last())));
+    } else {
+        assert(t==s.take(p));
+    }
+}
+fn access_step(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,base:usize,bytes:&[u8],i:u64)->(result:Option<Answer>)
+    requires 13<=i<=15,old(h).ready(),same(old(h),old(m),old(s)@,*old(f)),base+arity(i)<=old(s)@.len(),
+    ensures result.is_some(),access_aligned(old(h),final(h),old(m),final(m),old(s)@,final(s)@,*final(f),result.unwrap(),i),
+{
+    let _=h.op(i);
+    let out=buffer_step(Kind::Op(i as usize),bytes,m,s,base,f);
+    proof {join_access(old(h),h,old(m),m,old(s)@,s@,bytes@,base,*old(f),*f,out.unwrap(),i);}
+    out
+}
+}
+use crate::front_guard::{DrivePath,DriveFault,Stopped,RowPoint,record_run};
+use crate::procedure::{Function,PRIMITIVES,Operation,ReplayState};
+use crate::control::ReplayProgress;
+use crate::procedure_render::{self as render,Output,Positions,interval,visit,statement};
+use crate::business_render::decimal;
+use crate::scalar_closure::ReplaySegment;
+verus! {
+type Result23=DataFault<ReplayWord>;
+spec fn fail_input(h:&H,m:&ReplayHeap,s:Seq<ReplayWord>,f:usize,b:usize)->bool {
+    &&& same(h,m,s,f) && h.mode==3 && h.table==0 && h.fault==0
+    &&& b<s.len()<=16384
+}
+proof fn prepared(h:&H,m:&ReplayHeap,s:Seq<ReplayWord>,f:usize,b:usize)
+    requires fail_input(h,m,s,f,b),
+    ensures h.ready(),0<h.stack@.len(),h.stack@.last()==s.last().value,
+{
+    valid(h,m,s,f);
+}
+spec fn classified(h:&H,e:&H,m:&ReplayHeap,s:Seq<ReplayWord>,f:usize,t:Seq<ReplayWord>,left:usize,r:Result23)->bool {
+    let w=s.last();
+    let j=w.value as int;
+    let p=e.pending@;
+    &&& h.halted(e) && same(e,m,t,left) && e.fault!=0
+    &&& left+(if f<2 {f as int}else{2int})==f
+    &&& if f<2 {r==DataFault::Take(Fault::Fuel) && e.fault==1 && t==s && p==h.pending@}
+        else {
+            &&& r==DataFault::Host(w) && t==s.drop_last()
+            &&& if j==0 || j>=m.words().len(){e.fault==8 && p==h.pending@}
+                else {
+                    let c=m.words()[j]@;
+                    &&& (e.fault==23 <==> byte_cells(c))
+                    &&& p==byte_values(c.take(p.len() as int))
+                    &&& forall |i:int| 0<=i<p.len() ==> #[trigger] c[i]<=255
+                    &&& if e.fault==23 {p==byte_values(c)}
+                        else {e.fault==5 && p.len()<c.len() && c[p.len() as int]>255}
+                }
+        }
+}
+#[verifier::spinoff_prover]
+proof fn join_fail(h:&H,e:&H,m:&ReplayHeap,s:Seq<ReplayWord>,f:usize,b:usize,t:Seq<ReplayWord>,left:usize,r:Result23)
+    requires fail_input(h,m,s,f,b),h.halted(e),procedure::fail_transition(b,s,f,t,left,r),
+    ensures classified(h,e,m,s,f,t,left,r),
+{
+    prepared(h,m,s,f,b);
+    let j=s.last().value as int;
+    if f<2 {
+        assert(ext_equal(s.take(s.len() as int),s));
+        assert(r==DataFault::Take(Fault::Fuel));
+    } else {
+        assert(ext_equal(s.take(s.len()-1),s.drop_last()));
+        assert(ext_equal(values(s.drop_last()),values(s).drop_last()));
+        assert(r==DataFault::Host(s.last()));
+        if 0<j<m.words().len() {
+            assert(h.heap@[j]@==m.words()[j]@);
+            correspondence(m.words()[j]@,e.pending@,if e.fault==23 {0u8}else{5u8});
+        }
+    }
+}
+#[verifier::spinoff_prover]
+fn fail_both(h:&mut H,m:&ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize)
+    ->(out:(Result23,Option<Vec<u8>>))
+    requires fail_input(old(h),m,old(s)@,*old(f),b),usize::BITS==64,
+    ensures classified(old(h),final(h),m,old(s)@,*old(f),final(s)@,*final(f),out.0),
+        out.1.is_some() <==> final(h).fault==23,
+        out.1.is_some() ==> out.1.unwrap()@==final(h).pending@,
+{
+    proof {prepared(h,m,s@,*f,b);}
+    let _=h.op(23);
+    let r=fail_step(s,b,f);
+    proof {join_fail(old(h),h,m,old(s)@,*old(f),b,s@,*f,r);}
+    let msg=match &r {
+        DataFault::Host(w)=>{
+            let i=w.value as usize;
+            let heap=m.buffers();
+            if crate::audit_rules::valid_handle(i,heap.len()) {
+                replay_bytes(&heap[i])
+            } else {None}
+        }
+        _=>None,
+    };
+    (r,msg)
+}
+type Observed23=(Result23,Option<Vec<u8>>);
+
+#[verifier::spinoff_prover]
+fn empty_is_some(h:&mut H,m:&ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize)->(r:Observed23)
+    requires fail_input(old(h),m,old(s)@,*old(f),b), usize::BITS==64,*old(f)>=2,
+        old(s)@.last().value==1,1<m.words().len(),m.words()[1]@.len()==0,
+    ensures r.0==DataFault::Host(old(s)@.last()),r.1.is_some(),r.1.unwrap()@.len()==0,
+        final(h).fault==23,final(h).pending@.len()==0,final(s)@==old(s)@.drop_last(),
+        final(h).heap==old(h).heap,*final(f)+2==*old(f),final(h).fuel==*final(f),
+{
+    proof { assert(byte_cells(m.words()[1]@)); }
+    fail_both(h,m,s,f,b)
+}
+
+#[verifier::spinoff_prover]
+fn invalid_text_still_bytes(h:&mut H,m:&ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize)->(r:Observed23)
+    requires fail_input(old(h),m,old(s)@,*old(f),b), usize::BITS==64,*old(f)==2,
+        old(s)@.last().value==1,1<m.words().len(),m.words()[1]@==seq![255u64],
+    ensures r.0==DataFault::Host(old(s)@.last()),r.1.is_some(),r.1.unwrap()@==seq![255u8],
+        final(h).fault==23,final(h).pending@==seq![255u8],*final(f)==0,
+{
+    proof {
+        assert forall|i:int| 0<=i<m.words()[1]@.len() implies #[trigger] m.words()[1]@[i]<=255 by {assert(i==0);}
+        assert(byte_cells(m.words()[1]@));
+        assert(ext_equal(byte_values(m.words()[1]@),seq![255u8]));
+    }
+    fail_both(h,m,s,f,b)
+}
+
+#[verifier::spinoff_prover]
+fn first_nonbyte(h:&mut H,m:&ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize)->(r:Observed23)
+    requires fail_input(old(h),m,old(s)@,*old(f),b),usize::BITS==64,*old(f)>=2,
+        old(s)@.last().value==1,1<m.words().len(),
+        m.words()[1]@==seq![65u64,255u64,256u64,66u64,901u64],
+    ensures r.0==DataFault::Host(old(s)@.last()),r.1.is_none(),final(h).fault==5,
+        final(h).pending@==seq![65u8,255u8],final(h).heap==old(h).heap,
+        *final(f)+2==*old(f),final(s)@==old(s)@.drop_last(),final(h).fuel==*final(f),
+{
+    let r=fail_both(h,m,s,f,b);
+    proof {
+        let c=m.words()[1]@;
+        let p=h.pending@;
+        assert(c[2]==256);
+        assert(!byte_cells(c));
+        assert(h.fault==5);
+        assert(p.len()<=2) by {if 2<p.len() { assert(c[2]<=255); }}
+        assert(c[p.len() as int]>255);
+        assert(p.len()==2) by { if p.len()==0 {assert(c[0]==65);} else if p.len()==1 {assert(c[1]==255);} }
+        assert(ext_equal(p,seq![65u8,255u8]));
+    }
+    r
+}
+
+#[verifier::spinoff_prover]
+fn equal_values_distinct_sources(h:&mut H,m:&ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize)->(r:Observed23)
+    requires fail_input(old(h),m,old(s)@,*old(f),b),usize::BITS==64,*old(f)>=2,
+        old(s)@.len()==b+1, b>0,old(s)@[b-1].value==old(s)@[b as int].value,
+        old(s)@[b-1].origin!=old(s)@[b as int].origin,
+    ensures r.0==DataFault::Host(old(s)@[b as int]),r.0!=DataFault::Host(old(s)@[b-1]),
+        final(s)@==old(s)@.take(b as int),final(s)@.last()==old(s)@[b-1],*final(f)+2==*old(f),
+{ fail_both(h,m,s,f,b) }
+spec fn operands(i:usize)->int {if i==27 {0} else if i==25 || i==26 {4} else if i<=15 {arity(i as u64)} else if i==19 {3} else if i==22 || i==23 {1} else {2}}
+spec fn input(h:&H,q:RowPoint)->bool {
+    &&& h.mode==3 && h.table==0 && h.fault==0
+    &&& same(h,&q.heaps.last(),q.active.vm.stack,q.active.vm.fuel)
+}
+pub(super) closed spec fn site(fs:Seq<Function>,bytes:Seq<u8>,files:Output,q:RowPoint,i:usize)->bool {
+    let a=q.active;
+    let pc=a.vm.frame.pc as int;
+    &&& a.id<fs.len() && pc<fs[a.id as int].code@.len()
+    &&& a.kind(fs)==Kind::Op(i) && 12<=i<=27
+    &&& a.vm.frame.base+operands(i)<=a.vm.stack.len()<=16384
+    &&& exists |p:Positions| #[trigger] p.located(fs,bytes,a.id,files)
+        && p.at[pc].live && p.emit[pc]
+        && interval(p.at[pc],fs[a.id as int].code@[pc],bytes,true,p.at[pc+1],files)
+        && files.rust.subrange(p.at[pc].out.rust.len() as int,p.at[pc+1].out.rust.len() as int)
+           ==b"h.op("@+decimal(i as u64)+b");\n"@
+}
+
+// A successful read of the mode at the indexed root has a unique erased
+// successor. Construct the corresponding logical edge from that state.
+pub(super) open spec fn first_mode_physical_result(h: &H,
+    states: (relay::HStateProjection, relay::HStateProjection)) -> bool {
+    &&& states.0 == relay::h_projection(h)
+    &&& states.1 == relay::read_mode_projection(states.0)
+    &&& forall |after: &H| #[trigger] h.read_mode(after) ==> relay::h_projection(after) == states.1
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn indexed_first_mode(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    first: RowPoint, s: ReplaySegment, h: &H, heap: crate::mode_heap::ModeHeap)
+    -> (out: (Seq<RowPoint>, Seq<crate::front_guard::ModeMachine>,
+        Seq<crate::front_guard::ModeAnswer>, (relay::HStateProjection, relay::HStateProjection)))
+    requires render::indexed(fs, bytes, files),
+        crate::front_guard::vm_prefix(fs, bytes, seq![first]),
+        first.active.id < fs.len(), first.active.kind(fs) == Kind::Op(27),
+        1 < fs[first.active.id as int].code@.len() <= usize::MAX,
+        first.active.vm.frame == (crate::control::ReplayFrame { pc: 0, base: 0, depth: 1 }),
+        first.active.vm.stack.len() == 0 && first.callers.len() == 0,
+        h.mode == 0 && h.fault == 0 && h.stack@.len() == 0,
+        h.fuel == first.active.vm.fuel && h.fuel >= 2,
+        first.heaps.len() > 0 && first.heaps.last().valid(),
+        heap.kind() == 0 && heap.words() == first.heaps.last().words(),
+        s.shaped(),
+    ensures ({
+        let (v, w, o, states) = out;
+        &&& site(fs, bytes, files, first, 27)
+        &&& v.len() == 2 && v[0] == first
+        &&& v[1].active.vm.frame == (crate::control::ReplayFrame { pc: 1, ..first.active.vm.frame })
+        &&& v[1].active.vm.stack == seq![ReplayWord { value: 0, origin: None }]
+        &&& v[1].active.vm.fuel + 2 == first.active.vm.fuel
+        &&& v[1].active.id == first.active.id && v[1].active.slots == first.active.slots
+        &&& v[1].callers == first.callers && v[1].heaps == first.heaps && v[1].files == first.files
+        &&& crate::front_guard::vm_prefix(fs, bytes, v)
+        &&& crate::front_guard::RowTrace::ordinary_edges(fs, bytes, v, seq![s, s])
+        &&& crate::front_guard::ordinary_first_turn(fs, bytes, w, o)
+        &&& w.len() == 2 && o.len() == 1
+        &&& o[0].told is Moved && o[0].fault is None
+        &&& w[0] == (crate::front_guard::ModeMachine { id: first.active.id, vm: first.active.vm,
+            slots: first.active.slots, heap, segment: s, files: first.files, callers: Seq::empty() })
+        &&& w[1] == (crate::front_guard::ModeMachine { vm: v[1].active.vm, ..w[0] })
+        &&& first_mode_physical_result(h, states)
+        &&& states.0.mode == h.mode && states.0.stack == h.stack@ && states.0.fuel == h.fuel
+        &&& states.1.mode == h.mode && states.1.fault == 0
+        &&& states.1.stack == values(v[1].active.vm.stack) && states.1.fuel == v[1].active.vm.fuel
+    }),
+{
+    let id = first.active.id;
+    let code = fs[id as int].code@;
+    let a = first.active;
+    assert(procedure::valid_function(fs, PRIMITIVES@, id as int));
+    assert(code[0].depth == 0);
+    render::entry_visible(fs, bytes, files, a);
+    let p = choose |p: Positions| #[trigger] p.located(fs, bytes, id, files) && p.at[0].live;
+    render::flow::emitted(p, fs, bytes, files, id, 0);
+    assert(interval(p.at[0], code[0], bytes, true, p.at[1], files));
+    assert(statement::rust_line(code[0], bytes, true) == b"h.op("@ + decimal(27u64) + b");\n"@);
+    assert(site(fs, bytes, files, first, 27));
+
+    let states = relay::read_mode_projection_result(h);
+    let k = Kind::Op(27);
+    let stack = seq![ReplayWord { value: states.1.stack.last(), origin: None }];
+    let ready = ReplayState { stack, fuel: states.1.fuel as usize, ..a.vm };
+    let vm = ReplayState { frame: crate::control::ReplayFrame { pc: 1, ..a.vm.frame }, ..ready };
+    let next = RowPoint { active: crate::front_guard::RowFrame { vm, ..a }, ..first };
+    let v = seq![first, next];
+    let before = crate::front_guard::DataBoundary { vm: a.vm, heap: first.heaps.last(),
+        segment: s, slots: a.slots, files: first.files };
+    let after = crate::front_guard::DataBoundary { vm, ..before };
+    let op = Operation::Intrinsic(Ok(()));
+    let dispatch: procedure::DispatchStatus = (Ok(ReplayProgress::Moved), None);
+    crate::audit_rules::mode_row();
+    assert(states.1.stack == seq![0u64]);
+    assert(states.1.fuel <= usize::MAX && ready.fuel + 2 == a.vm.fuel);
+    assert(a.vm.stack.take(0) =~= a.vm.stack);
+    assert(stack =~= a.vm.stack.push(ReplayWord { value: 0, origin: None }));
+    assert(values(stack) =~= states.1.stack);
+    assert(procedure::intrinsic_result(k, 0, 0, a.vm.stack, a.slots, a.vm.fuel,
+        stack, a.slots, ready.fuel, Ok(())));
+    assert(before.applied(k, 0, bytes, after, op));
+    assert(before.control(k, code.len() as usize, after, op, Some(dispatch)));
+    assert(procedure::data_effect(k, PRIMITIVES@, 0, a.vm.stack, a.vm.fuel, stack, ready.fuel));
+    assert(procedure::result_stack(k, a.vm.stack, stack));
+    assert(first.data_done(fs, bytes, next, ready));
+    assert(procedure::step_result::<()>(fs, id as int, ready, vm, Ok(ReplayProgress::Moved)));
+    assert(first.vm_step(fs, bytes, next));
+    assert(before.matches_point(first, s) && after.matches_point(next, s));
+    assert(crate::front_guard::RowTrace::ordinary_operation(fs, bytes, first, next, s, s));
+    let seg = seq![s, s];
+    assert forall |j: int| 0 <= j < v.len() - 1 implies #[trigger] v[j].vm_step(fs, bytes, v[j + 1]) by {
+        assert(j == 0);
+    }
+    assert forall |j: int| 0 <= j < v.len() - 1 implies
+        #[trigger] crate::front_guard::RowTrace::ordinary_operation(fs, bytes, v[j], v[j + 1], seg[j], seg[j + 1]) by {
+        assert(j == 0);
+    }
+    assert(crate::front_guard::vm_prefix(fs, bytes, v));
+    assert(crate::front_guard::RowTrace::ordinary_edges(fs, bytes, v, seg));
+    assert(first_mode_physical_result(h, states));
+    let (w, o) = crate::front_guard::ordinary_first_mode_round(
+        fs, bytes, first, next, heap, before, after,
+    );
+    (v, w, o, states)
+}
+
+// Execute the indexed ordinary guard on its loaded H. The same receiver
+// supplies both mode reads; the branch observes the result of the real take.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_guard_read(h: &mut H, Ghost(p): Ghost<Seq<relay::HStateProjection>>)
+    -> (out: Ghost<relay::HStateProjection>)
+    requires p.len() == 5, p[0] == relay::h_projection(old(h)),
+        p[0].mode == 0, old(h).mode == 0, old(h).fault == 0,
+        old(h).stack@.len() == 0, old(h).fuel == 499999997,
+        p[1] == relay::read_mode_projection(p[0]),
+        p[2] == (relay::HStateProjection { stack: seq![0u64, 3u64], fuel: 499999994, ..p[1] }),
+        p[3] == (relay::HStateProjection { stack: seq![0u64], fuel: 499999990, ..p[1] }),
+        p[4] == (relay::HStateProjection { stack: Seq::empty(), fuel: 499999989, ..p[1] }),
+    ensures out@ == relay::h_projection(final(h)),
+        out@ == relay::read_mode_projection(p[4]),
+        out@ == (relay::HStateProjection { stack: seq![0u64], fuel: 499999987, ..p[4] }),
+{
+    let ghost entry = *h;
+    h.op(27);
+    proof {
+        relay::read_mode_projection_agrees(&entry, h);
+        assert(relay::h_projection(h) == p[1]);
+        assert(h.stack@ =~= seq![0u64]);
+    }
+    let ghost first = *h;
+    h.p(3);
+    proof {
+        relay::stack_fuel_only(&first, h);
+        assert(h.stack@ =~= seq![0u64, 3u64]);
+        assert(relay::h_projection(h) == p[2]);
+    }
+    let ghost pushed = *h;
+    h.op(10);
+    proof {
+        crate::audit_rules::numeric_row(10);
+        assert(h.fault == 0 && h.fuel == 499999990);
+        assert(h.stack@ =~= seq![0u64]);
+        relay::stack_fuel_only(&pushed, h);
+        assert(relay::h_projection(h) == p[3]);
+    }
+    let ghost compared = *h;
+    let condition = h.take();
+    proof {
+        assert(condition == 0);
+        relay::stack_fuel_only(&compared, h);
+        assert(h.stack@ =~= Seq::<u64>::empty());
+        assert(relay::h_projection(h) == p[4]);
+    }
+    let ghost second = *h;
+    h.op(27);
+    proof {
+        relay::read_mode_projection_agrees(&second, h);
+        assert(relay::h_projection(h) == relay::read_mode_projection(p[4]));
+        assert(p[4].stack.push(p[4].mode) =~= seq![0u64]);
+    }
+    Ghost(relay::h_projection(h))
+}
+
+pub(super) open spec fn ordinary_guard_shape(fs: Seq<Function>, id: usize) -> bool {
+    let code = fs[id as int].code@;
+    &&& id < fs.len() && 8 < code.len() <= usize::MAX
+    &&& code[0].kind == Kind::Op(27)
+    &&& code[1].kind == Kind::Local(crate::control::Local::Push(3))
+    &&& code[2].kind == Kind::Op(10)
+    &&& code[3].kind == Kind::If(8)
+    &&& code[8].kind == Kind::Op(27)
+}
+
+pub(super) open spec fn ordinary_guard_sites(fs: Seq<Function>, bytes: Seq<u8>,
+    files: Output, id: usize) -> bool {
+    exists |p: Positions| #[trigger] p.located(fs, bytes, id, files)
+        && p.at[1].live && p.at[2].live && p.at[3].live && p.at[8].live
+        && p.emit[1] && p.emit[2] && p.emit[3] && p.emit[8]
+        && files.rust.subrange(p.at[1].out.rust.len() as int, p.at[2].out.rust.len() as int)
+            == crate::control::local_statement(crate::control::Local::Push(3))
+        && files.rust.subrange(p.at[2].out.rust.len() as int, p.at[3].out.rust.len() as int)
+            == b"h.op("@ + decimal(10) + b");\n"@
+        && files.rust.subrange(p.at[3].out.rust.len() as int, p.at[4].out.rust.len() as int)
+            == b"if h.take()!=0{\n"@
+        && files.rust.subrange(p.at[8].out.rust.len() as int, p.at[9].out.rust.len() as int)
+            == b"h.op("@ + decimal(27) + b");\n"@
+}
+
+#[verifier::spinoff_prover]
+proof fn index_ordinary_guard(fs: Seq<Function>, bytes: Seq<u8>, files: Output, id: usize)
+    requires render::indexed(fs, bytes, files), ordinary_guard_shape(fs, id),
+        procedure::valid_program(fs, PRIMITIVES@),
+    ensures ordinary_guard_sites(fs, bytes, files, id),
+{
+    let code = fs[id as int].code@;
+    assert(procedure::valid_function(fs, PRIMITIVES@, id as int));
+    assert(render::has_positions(fs, bytes, files, id));
+    let p = choose |p: Positions| #[trigger] p.located(fs, bytes, id, files);
+    assert(p.at[0].live);
+    render::flow::follow(p, fs, bytes, files, id, 0, 1);
+    render::flow::follow(p, fs, bytes, files, id, 1, 2);
+    render::flow::follow(p, fs, bytes, files, id, 2, 3);
+    render::flow::follow(p, fs, bytes, files, id, 3, 8);
+    render::flow::emitted(p, fs, bytes, files, id, 1);
+    render::flow::emitted(p, fs, bytes, files, id, 2);
+    render::flow::emitted(p, fs, bytes, files, id, 3);
+    render::flow::emitted(p, fs, bytes, files, id, 8);
+    assert(interval(p.at[1], code[1], bytes, true, p.at[2], files));
+    assert(interval(p.at[2], code[2], bytes, true, p.at[3], files));
+    assert(interval(p.at[3], code[3], bytes, true, p.at[4], files));
+    assert(interval(p.at[8], code[8], bytes, true, p.at[9], files));
+    assert(ordinary_guard_sites(fs, bytes, files, id));
+}
+
+// The physical view has no K5 origins or recording receipts. Construct its
+// three successful successors and the corresponding value-only VM edges.
+#[verifier::spinoff_prover]
+pub(super) proof fn indexed_ordinary_guard(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    first: Seq<RowPoint>, initial: relay::HStateProjection)
+    -> (out: (Seq<RowPoint>, Seq<relay::HStateProjection>))
+    requires render::indexed(fs, bytes, files), crate::front_guard::vm_prefix(fs, bytes, first),
+        first.len() == 2, ordinary_guard_shape(fs, first[1].active.id),
+        first[1].active.id == first[0].active.id,
+        first[1].active.vm.frame == (crate::control::ReplayFrame { pc: 1, base: 0, depth: 1 }),
+        first[1].active.vm.stack == seq![ReplayWord { value: 0, origin: None }],
+        first[1].active.vm.fuel == 499999995,
+        initial.mode == 0 && initial.fault == 0,
+        initial.stack == seq![0u64] && initial.fuel == first[1].active.vm.fuel,
+    ensures ({
+        let (v, h) = out;
+        &&& v.len() == 5 && v.take(2) == first && h.len() == 4 && h[0] == initial
+        &&& crate::front_guard::vm_prefix(fs, bytes, v)
+        &&& ordinary_guard_sites(fs, bytes, files, first[1].active.id)
+        &&& v[2].active.vm.frame.pc == 2 && v[3].active.vm.frame.pc == 3
+        &&& v[2].active.vm.stack == crate::control::local_stack(
+            crate::control::Local::Push(3), first[1].active.vm.stack, first[1].active.slots)
+        &&& v[3].active.vm.frame == (crate::control::ReplayFrame { pc: 3, ..first[1].active.vm.frame })
+        &&& v[4].active.vm.frame == (crate::control::ReplayFrame { pc: 8, ..first[1].active.vm.frame })
+        &&& v[4].active.vm.frame.pc == 8 && v[4].active.kind(fs) == Kind::Op(27)
+        &&& h[1] == (relay::HStateProjection { stack: seq![0u64, 3u64], fuel: 499999994, ..initial })
+        &&& h[2] == (relay::HStateProjection { stack: seq![0u64], fuel: 499999990, ..initial })
+        &&& h[3] == (relay::HStateProjection { stack: Seq::empty(), fuel: 499999989, ..initial })
+        &&& render::local_effect(fs, v[1], v[2])
+        &&& render::physical_binary(10, h[1].stack, h[1].fuel, h[2].stack, h[2].fuel, h[2].fault)
+        &&& render::flow::action(fs, v[3], v[4])
+        &&& v[4].active.vm.stack.len() == 0
+        &&& forall |i: int| 0 <= i < 4 ==> {
+            let q = #[trigger] v[i+1];
+            &&& values(q.active.vm.stack) == h[i].stack && q.active.vm.fuel == h[i].fuel
+            &&& q.active.id == v[1].active.id && q.active.slots == v[1].active.slots
+            &&& q.active.vm.frame.base == 0 && q.active.vm.frame.depth == 1
+            &&& q.callers == v[1].callers && q.heaps == v[1].heaps && q.files == v[1].files
+        }
+    }),
+{
+    let q = first[1];
+    let a = q.active;
+    let id = a.id;
+    index_ordinary_guard(fs, bytes, files, id);
+
+    let push = crate::control::Local::Push(3);
+    let added = ReplayState {
+        stack: crate::control::local_stack(push, a.vm.stack, a.slots),
+        fuel: (a.vm.fuel - 1) as usize, ..a.vm
+    };
+    let at_eq = ReplayState { frame: crate::control::ReplayFrame { pc: 2, ..a.vm.frame }, ..added };
+    let cmp = RowPoint { active: crate::front_guard::RowFrame { vm: at_eq, ..a }, ..q };
+    assert(added.stack =~= seq![ReplayWord { value: 0, origin: None }, ReplayWord { value: 3, origin: None }]);
+    assert(crate::control::local_slots(push, a.vm.stack, a.slots) == a.slots);
+    assert(q.data_done(fs, bytes, cmp, added));
+    assert(procedure::step_result::<()>(fs, id as int, added, at_eq, Ok(ReplayProgress::Moved)));
+    assert(q.vm_step(fs, bytes, cmp));
+    crate::control::local_correspondence(push, push, a.vm.stack, a.slots, 0, a.vm.fuel);
+    assert(render::local_effect(fs, q, cmp));
+
+    crate::audit_rules::numeric_row(10);
+    let operands = at_eq.stack;
+    let value = if operands[operands.len() - 2].value == operands.last().value { 1u64 } else { 0u64 };
+    let compared = ReplayState {
+        stack: operands.take(operands.len() - 2).push(ReplayWord { value, origin: None }),
+        fuel: (at_eq.fuel - 4) as usize, ..at_eq
+    };
+    let at_if = ReplayState { frame: crate::control::ReplayFrame { pc: 3, ..a.vm.frame }, ..compared };
+    let test = RowPoint { active: crate::front_guard::RowFrame { vm: at_if, ..a }, ..q };
+    assert(value == 0);
+    assert(compared.stack =~= seq![ReplayWord { value: 0, origin: None }]);
+    assert(crate::audit_rules::word_result(10, at_eq.stack[0].value, at_eq.stack[1].value,
+        compared.stack.last().value));
+    assert(cmp.data_done(fs, bytes, test, compared));
+    assert(procedure::step_result::<()>(fs, id as int, compared, at_if, Ok(ReplayProgress::Moved)));
+    assert(cmp.vm_step(fs, bytes, test));
+
+    let kind = test.active.kind(fs);
+    let taken = at_if.stack.last().value != 0;
+    let edge = procedure::chosen(kind, taken);
+    let dst = crate::control::selected_pc(at_if.frame.pc, edge);
+    assert(!taken && dst == 8);
+    let at_cont = ReplayState {
+        frame: crate::control::ReplayFrame { pc: dst as usize, ..at_if.frame },
+        stack: at_if.stack.drop_last(),
+        fuel: (at_if.fuel - crate::control::replay_control_ticks(at_if.fuel, procedure::decoded(kind))) as usize,
+    };
+    let cont = RowPoint { active: crate::front_guard::RowFrame { vm: at_cont, ..a }, ..q };
+    assert(procedure::step_result::<()>(fs, id as int, at_if, at_cont, Ok(ReplayProgress::Moved)));
+    assert(test.vm_step(fs, bytes, cont));
+    render::flow::prove_action(fs, bytes, test, cont);
+
+    let v = first.push(cmp).push(test).push(cont);
+    let h = seq![initial, relay::stack_fuel_projection(initial, cmp),
+        relay::stack_fuel_projection(initial, test), relay::stack_fuel_projection(initial, cont)];
+    assert(values(added.stack) =~= seq![0u64, 3u64]);
+    assert(values(compared.stack) =~= seq![0u64]);
+    assert(values(at_cont.stack) =~= Seq::<u64>::empty());
+    assert(render::physical_binary(10, h[1].stack, h[1].fuel, h[2].stack, h[2].fuel, h[2].fault));
+    assert(v.take(2) =~= first);
+    assert(crate::front_guard::vm_entry(fs, v));
+    assert forall |i: int| 0 <= i < v.len()-1 implies #[trigger] v[i].vm_step(fs, bytes, v[i+1]) by {
+        if i == 0 {
+            assert(v[0] == first[0] && v[1] == first[1]);
+            assert(first[0].vm_step(fs, bytes, first[1]));
+        } else if i == 1 {
+            assert(v[1] == q && v[2] == cmp);
+        } else if i == 2 {
+            assert(v[2] == cmp && v[3] == test);
+        } else {
+            assert(v[3] == test && v[4] == cont);
+        }
+    }
+    assert forall |i: int| 0 <= i < 4 implies {
+        let p = #[trigger] v[i+1];
+        &&& values(p.active.vm.stack) == h[i].stack && p.active.vm.fuel == h[i].fuel
+        &&& p.active.id == q.active.id && p.active.slots == q.active.slots
+        &&& p.active.vm.frame.base == 0 && p.active.vm.frame.depth == 1
+        &&& p.callers == q.callers && p.heaps == q.heaps && p.files == q.files
+    } by {
+        if i == 0 { assert(values(q.active.vm.stack) =~= initial.stack); }
+    }
+    (v, h)
+}
+
+// The first append belongs to the child entered by main PC20. Carry that
+// saved caller through the original buf, Set, Get and Text before dispatch.
+#[verifier::spinoff_prover]
+proof fn ordinary_names_first_append(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    v: Seq<RowPoint>, names: usize, before: &H, after: &H) -> (next: ReplayState)
+    requires render::indexed(fs, bytes, files), crate::front_guard::vm_prefix(fs, bytes, v),
+        v.len() == 16, v[10].active.id == v[0].active.id && v[10].callers.len() == 0,
+        v[10].active.vm.frame.pc == 20 && v[10].active.kind(fs) == Kind::Call(names),
+        names < fs.len() && 5 < fs[names as int].code@.len() <= usize::MAX,
+        fs[names as int].args == 0 && fs[names as int].slots == 1, ({
+            let code = fs[names as int].code@;
+            &&& code[0].kind == Kind::Op(12)
+            &&& code[1].kind == Kind::Local(crate::control::Local::Set(0))
+            &&& code[2].kind == Kind::Local(crate::control::Local::Get(0))
+            &&& code[3].kind is Text && code[4].kind == Kind::Op(16)
+        }),
+        before.ordinary_word_append_input(), before.edit_result(after, 16),
+        3 <= before.fuel, values(v[15].active.vm.stack) == before.stack@,
+        before.fuel == v[15].active.vm.fuel && before.files.view() == v[15].files,
+        v[15].heaps.len() > 0 && matched(before, &v[15].heaps.last()),
+    ensures ({
+        let q = v[15];
+        let s = q.active.vm.stack;
+        let n = s.len()-2;
+        let d = s[n].value;
+        &&& site(fs, bytes, files, q, 16)
+        &&& q.active.id == names && q.active.vm.frame == (crate::control::ReplayFrame {
+            pc: 4, ..v[11].active.vm.frame
+        })
+        &&& v[10].call(fs, v[11]) && q.callers == v[10].callers.push(v[10].active)
+        &&& s[n] == q.active.slots[0]
+        &&& next.stack == s.take(n) && values(next.stack) == after.stack@
+        &&& next.fuel + 3 == q.active.vm.fuel && next.fuel == after.fuel
+        &&& after.fault == if before.memory >= 8 { 0u8 } else { 6u8 }
+        &&& before.after_args(after).frame(after, d)
+        &&& if after.fault == 0 {
+            &&& after.memory + 8 == before.memory
+            &&& after.heap@[d as int]@ == before.heap@[d as int]@.push(s.last().value)
+            &&& next.frame == (crate::control::ReplayFrame { pc: 5, ..q.active.vm.frame })
+            &&& procedure::step_result::<()>(fs, names as int,
+                ReplayState { frame: q.active.vm.frame, ..next }, next, Ok(ReplayProgress::Moved))
+        } else {
+            after.heap@ == before.heap@ && after.memory == before.memory
+                && next.frame == q.active.vm.frame
+        }
+    }),
+{
+    let q = v[15];
+    let a = q.active;
+    let code = fs[names as int].code@;
+    assert(v[10].call(fs, v[11]));
+    assert(v[11].active.id == names && v[11].active.vm.frame.pc == 0);
+    v[11].launch_vm_data(fs, bytes, v[12]);
+    v[12].launch_vm_data(fs, bytes, v[13]);
+    v[13].launch_vm_data(fs, bytes, v[14]);
+    v[14].launch_vm_data(fs, bytes, q);
+    assert(a.id == names && a.vm.frame.pc == 4 && q.callers == v[11].callers);
+    assert(a.vm.frame.base == v[11].active.vm.frame.base && a.vm.frame.depth == v[11].active.vm.frame.depth);
+
+    let trace = crate::front_guard::vm_trace(fs, v, 15);
+    crate::front_guard::vm_project(fs, bytes, v, 15);
+    trace.bounded_execution(fs, bytes, 14);
+    trace.bounded_execution(fs, bytes, 15);
+    assert(procedure::arrived(fs, PRIMITIVES@, names as int, procedure::point(a.vm)));
+    assert(a.vm.frame.base + 2 <= a.vm.stack.len() <= 16384);
+    render::stack_visible(fs, bytes, files, v, 15);
+    let p = choose |p: Positions| #[trigger] p.located(fs, bytes, names, files) && p.at[4].live;
+    assert(procedure::valid_function(fs, PRIMITIVES@, names as int));
+    render::flow::emitted(p, fs, bytes, files, names, 4);
+    assert(interval(p.at[4], code[4], bytes, true, p.at[5], files));
+    assert(statement::rust_line(code[4], bytes, true) == b"h.op("@ + decimal(16u64) + b");\n"@);
+    assert(site(fs, bytes, files, q, 16));
+
+    let local = v[13];
+    let text = v[14];
+    let ready = text.dispatch_input(fs, q);
+    let old_heap = text.heaps.last();
+    let new_heap = q.heaps.last();
+    let k = code[3].kind;
+    assert(text.active.vm.stack == local.active.vm.stack.push(local.active.slots[0]));
+    assert(text.active.slots == local.active.slots && a.slots == text.active.slots);
+    procedure::buffer_arity(k);
+    assert(procedure::can_invoke(k, PRIMITIVES@, old_heap.words().len() as usize,
+        text.active.vm.frame.base, text.active.vm.stack, text.active.vm.fuel));
+    let output = choose |output: procedure::BufferResult|
+        #[trigger] procedure::buffer_completion(k, bytes, &old_heap, &new_heap, text.active.vm.stack,
+            ready.stack, text.active.vm.fuel, ready.fuel, output, Ok(()));
+    assert(output.is_ok() && output.unwrap().is_some());
+    assert(a.vm.stack == text.active.vm.stack.push(output.unwrap().unwrap()));
+
+    let n = a.vm.stack.len()-2;
+    let stack = a.vm.stack.take(n);
+    assert(a.vm.stack[n] == a.slots[0]);
+    assert(after.stack@ == before.stack@.take(n));
+    assert forall |i: int| 0 <= i < n implies #[trigger] values(stack)[i] == after.stack@[i] by {
+        assert(stack[i] == a.vm.stack[i]);
+    }
+    assert(ext_equal(values(stack), after.stack@));
+    assert(after.fuel <= a.vm.fuel <= usize::MAX);
+    let ready = ReplayState { stack, fuel: after.fuel as usize, ..a.vm };
+    if after.fault == 0 {
+        let next = ReplayState { frame: crate::control::ReplayFrame { pc: 5, ..a.vm.frame }, ..ready };
+        assert(procedure::step_result::<()>(fs, names as int, ready, next, Ok(ReplayProgress::Moved)));
+        next
+    } else {
+        ready
+    }
+}
+
+// The indexed Rust interval belongs to the fetched instruction at the last
+// point of the ordinary prefix. Static emission does not witness execution.
+#[verifier::spinoff_prover]
+proof fn ordinary_parse_len_site(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    v: Seq<RowPoint>)
+    requires render::indexed(fs, bytes, files), crate::front_guard::vm_prefix(fs, bytes, v),
+        v.len() == 129, v[128].active.vm.frame.pc == 7,
+        v[128].active.kind(fs) == Kind::Op(13),
+        v[128].active.vm.frame.base + 1 <= v[128].active.vm.stack.len() <= 16384,
+    ensures site(fs, bytes, files, v[128], 13),
+{
+    crate::front_guard::vm_project(fs, bytes, v, 128);
+    render::stack_visible(fs, bytes, files, v, 128);
+    let a = v[128].active;
+    let id = a.id;
+    let code = fs[id as int].code@;
+    let p = choose |p: Positions| #[trigger] p.located(fs, bytes, id, files) && p.at[7].live;
+    assert(procedure::valid_function(fs, PRIMITIVES@, id as int));
+    render::flow::emitted(p, fs, bytes, files, id, 7);
+    assert(interval(p.at[7], code[7], bytes, true, p.at[8], files));
+    assert(render::statement::rust_line(code[7], bytes, true)
+        == b"h.op("@ + decimal(13u64) + b");\n"@);
+}
+
+// Project the original native Len completion at parse PC7 into its decoded
+// continuation. The physical stack cannot supply origins for the old words.
+#[verifier::spinoff_prover]
+proof fn ordinary_parse_len_edge(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    parse: usize, source: Seq<u8>, v: Seq<RowPoint>, q: RowPoint, seg: ReplaySegment,
+    before: &H, after: &H)
+    -> (next: RowPoint)
+    requires render::indexed(fs, bytes, files), crate::front_guard::vm_prefix(fs, bytes, v),
+        v.len() == 129, q == v[128],
+        q.active.id == parse, q.active.vm.frame.pc == 7, q.active.kind(fs) == Kind::Op(13),
+        q.active.vm.frame.base + 1 <= q.active.vm.stack.len() <= 16384,
+        8 < fs[parse as int].code@.len() <= usize::MAX,
+        fs[parse as int].code@[8].kind == Kind::Op(11),
+        seg.shaped(), before.ordinary_len_input(), before.ordinary_len_read(after),
+        q.active.slots.len() > 0 && q.active.slots[0].value == 1,
+        q.active.vm.stack.last() == q.active.slots[0],
+        q.heaps.len() > 0 && crate::front_guard::token_bytes(&q.heaps.last(), 1, source),
+        before.heap@[1]@ == q.heaps.last().words()[1]@,
+        values(q.active.vm.stack) == before.stack@,
+        before.fuel == q.active.vm.fuel && before.files.view() == q.files,
+    ensures q.vm_step(fs, bytes, next),
+        site(fs, bytes, files, q, 13),
+        relay::h_projection(after) == relay::source_len_projection(relay::h_projection(before)),
+        crate::front_guard::RowTrace::ordinary_operation(fs, bytes, q, next, seg, seg),
+        next.active.id == q.active.id && next.active.slots == q.active.slots,
+        next.active.vm.frame == (crate::control::ReplayFrame { pc: 8, ..q.active.vm.frame }),
+        next.callers == q.callers && next.heaps == q.heaps.push(q.heaps.last()),
+        crate::front_guard::token_bytes(&next.heaps.last(), next.active.slots[0].value, source),
+        next.active.vm.stack == q.active.vm.stack.drop_last()
+            .push(ReplayWord { value: source.len() as u64, origin: None }),
+        values(next.active.vm.stack) == after.stack@ && next.files == after.files.view(),
+        next.active.vm.fuel == after.fuel && next.active.vm.fuel + 3 == q.active.vm.fuel,
+{
+    ordinary_parse_len_site(fs, bytes, files, v);
+    let a = q.active;
+    let m = q.heaps.last();
+    let n = a.vm.stack.len() - 1;
+    let word = ReplayWord { value: source.len() as u64, origin: None };
+    let stack = a.vm.stack.drop_last().push(word);
+    let ready = ReplayState { stack, fuel: after.fuel as usize, ..a.vm };
+    let vm = ReplayState { frame: crate::control::ReplayFrame { pc: 8, ..a.vm.frame }, ..ready };
+    let next = RowPoint { active: crate::front_guard::RowFrame { vm, ..a },
+        heaps: q.heaps.push(m), ..q };
+
+    assert(before.stack@.len() == a.vm.stack.len() && before.stack@.last() == 1);
+    assert(1 < before.heap@.len());
+    relay::source_len_projection_matches(before, after);
+    assert(after.stack@ == before.stack@.drop_last().push(word.value));
+    assert(after.fuel <= a.vm.fuel <= usize::MAX);
+    assert forall |i: int| 0 <= i < stack.len() implies
+        #[trigger] values(stack)[i] == after.stack@[i] by {
+        if i < n {
+            assert(stack[i] == a.vm.stack[i]);
+            assert(after.stack@[i] == before.stack@[i]);
+        }
+    }
+    assert(ext_equal(values(stack), after.stack@));
+
+    let k = Kind::Op(13);
+    let r = procedure::returned(word.value);
+    let args = a.vm.stack.subrange(n, a.vm.stack.len() as int);
+    assert(a.kind(fs) == k);
+    procedure::buffer_arity(k);
+    assert(args[0] == a.vm.stack.last());
+    assert(a.vm.stack.take(n) =~= a.vm.stack.drop_last());
+    assert(procedure::buffer_effect(k, bytes, &m, &m, args, r));
+    assert(procedure::can_invoke(k, PRIMITIVES@, m.words().len() as usize,
+        a.vm.frame.base, a.vm.stack, a.vm.fuel));
+    assert(procedure::buffer_completion(k, bytes, &m, &m, a.vm.stack, stack,
+        a.vm.fuel, ready.fuel, r, Ok(())));
+    assert(procedure::buffer_transition(k, bytes, &m, &m, a.vm.frame.base, a.vm.stack,
+        stack, a.vm.fuel, ready.fuel, Ok(())));
+    assert(q.data_done(fs, bytes, next, ready));
+    assert(procedure::step_result::<()>(fs, parse as int, ready, vm, Ok(ReplayProgress::Moved)));
+    assert(q.vm_step(fs, bytes, next));
+    next
+}
+
+#[verifier::spinoff_prover]
+proof fn from_point(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,at:int,i:usize,h:&H)
+    requires 0<=at<path.v.len(),visit(fs,bytes,files,path,at),
+        path.start.initial(fs,bytes,path.budget),path.start.starts(fs,path.v,path.seg),
+        input(h,path.v[at]),12<=i<=27,path.v[at].active.kind(fs)==Kind::Op(i),
+        path.v[at].active.vm.frame.base+operands(i)<=path.v[at].active.vm.stack.len(),
+    ensures site(fs,bytes,files,path.v[at],i),h.bounded(),operands(i)<=h.stack@.len(),
+        path.v[at].heaps.len()>0,
+{
+    let a=path.v[at].active;
+    let pc=a.vm.frame.pc as int;
+    let code=fs[a.id as int].code@;
+    let p=choose |p:Positions| #[trigger] p.located(fs,bytes,a.id,files)
+        && p.at[pc].live && p.emit[pc]
+        && p.at[pc].out.rust.len()<p.at[pc+1].out.rust.len()
+        && interval(p.at[pc],code[pc],bytes,p.emit[pc],p.at[pc+1],files);
+    assert(statement::rust_line(code[pc],bytes,true)==b"h.op("@+decimal(i as u64)+b");\n"@);
+    let m=path.v[at].heaps.last();
+    valid(h,&m,a.vm.stack,a.vm.fuel);
+}
+spec fn compared(h:&H,end:&H,q:RowPoint,next:&ReplayHeap,t:Seq<ReplayWord>,left:usize,out:Answer,i:usize)->bool {
+    let s=q.active.vm.stack;
+    let m=q.heaps.last();
+    &&& i<=15 ==> h.env(end)
+    &&& (end.fault==0)==out.is_ok()
+    &&& if i==12 {done(h,end,&m,next,s,t,left,out)}
+        else if i<=15 {access_aligned(h,end,&m,next,s,t,left,out,i as u64)}
+        else if i==19 {slice_aligned(h,end,&m,next,s,t,left,out)}
+        else if i==20 {equal_aligned(h,end,&m,next,s,t,left,out)}
+        else if i==21 {print_aligned(h,end,&m,next,s,t,left,out)}
+        else {edit_aligned(h,end,&m,next,s,t,left,out,i as u64)}
+}
+#[verifier::spinoff_prover]
+proof fn compare(h:&H,end:&H,q:RowPoint,next:&ReplayHeap,t:Seq<ReplayWord>,left:usize,out:Answer,i:usize,bytes:Seq<u8>)
+    requires 12<=i<=21,h.bounded(),input(h,q),q.active.vm.frame.base+operands(i)<=q.active.vm.stack.len(),
+        if i==12 {h.op12(end)&&h.env(end)} else if i<=15 {h.ran(end,i as u64)}
+        else if i==19 {h.sliced(end)} else if i==20 {h.equal_result(end)}
+        else if i==21 {h.printed(end)} else {h.edit_result(end,i as u64)},
+        next.valid(),procedure::buffer_transition(Kind::Op(i),bytes,&q.heaps.last(),next,q.active.vm.frame.base,
+           q.active.vm.stack,t,q.active.vm.fuel,left,out),
+    ensures compared(h,end,q,next,t,left,out,i),
+{
+    let a=q.active.vm;
+    if i==12 {join(h,end,&q.heaps.last(),next,a.stack,t,bytes,a.frame.base,a.fuel,left,out);}
+    else if i<=15 {join_access(h,end,&q.heaps.last(),next,a.stack,t,bytes,a.frame.base,a.fuel,left,out,i as u64);}
+    else if i==19 {join_slice(h,end,&q.heaps.last(),next,a.stack,t,bytes,a.frame.base,a.fuel,left,out);}
+    else if i==20 {join_equal(h,end,&q.heaps.last(),next,a.stack,t,bytes,a.frame.base,a.fuel,left,out);}
+    else if i==21 {join_print(h,end,&q.heaps.last(),next,a.stack,t,bytes,a.frame.base,a.fuel,left,out);}
+    else {join_edit(h,end,&q.heaps.last(),next,a.stack,t,bytes,a.frame.base,a.fuel,left,out,i as u64);}
+}
+// Unlike a buffer instruction, drop does not append a heap version.
+type IntrinsicResult = Result<(),DataFault<()>>;
+spec fn drop_aligned(h:&H,end:&H,s:Seq<ReplayWord>,t:Seq<ReplayWord>,left:usize,out:IntrinsicResult)->bool {
+    &&& h.dropped(end) && end.stack@==values(t) && end.fuel==left
+    &&& out==if h.fuel<2 {Err(DataFault::Take(Fault::Fuel))}
+        else if s.len()==0 {Err(DataFault::Take(Fault::Stack))} else {Ok(())}
+    &&& t==if out.is_ok() {s.drop_last()} else {s}
+}
+
+#[verifier::spinoff_prover]
+proof fn join_drop(h:&H,end:&H,s:Seq<ReplayWord>,t:Seq<ReplayWord>,base:usize,
+        slots:Seq<ReplayWord>,locals:Seq<ReplayWord>,f:usize,left:usize,out:IntrinsicResult)
+    requires h.dropped(end),h.stack@==values(s),h.fuel==f,
+        base<=s.len(),base<s.len() || s.len()==0,
+        procedure::intrinsic_result(Kind::Op(22),h.mode,base,s,slots,f,t,locals,left,out),
+    ensures drop_aligned(h,end,s,t,left,out),slots==locals,
+        crate::control::frame_prefix(s,t,base as nat),
+{
+    let status=procedure::argument_status::<()>(22,1,0,base,s,f);
+    assert(out==status.0);
+    if f<2 || s.len()==0 {
+        assert(ext_equal(s.take(s.len() as int),s));
+    } else {
+        assert(base<s.len());
+        assert(ext_equal(s.take(s.len()-1),s.drop_last()));
+        assert(ext_equal(values(s.drop_last()),values(s).drop_last()));
+        assert(ext_equal(s.take(base as int),t.take(base as int)));
+    }
+}
+
+// H.take sees the physical stack only. In a nonempty caller's frame
+// the callee needs its own operand before these two executions agree.
+fn drop_step(h:&mut H,s:&mut Vec<ReplayWord>,slots:&mut [ReplayWord],f:&mut usize,base:usize)->(out:IntrinsicResult)
+    requires old(h).fault==0,old(h).stack@==values(old(s)@),old(h).fuel==*old(f),
+        base<=old(s)@.len()<=16384,base<old(s)@.len() || old(s)@.len()==0,
+    ensures drop_aligned(old(h),final(h),old(s)@,final(s)@,*final(f),out),
+        final(slots)@==old(slots)@,crate::control::frame_prefix(old(s)@,final(s)@,base as nat),
+{
+    let _=h.op(22);
+    let out=procedure::intrinsic_step(Kind::Op(22),h.mode,s,slots,base,f);
+    proof {join_drop(old(h),h,old(s)@,s@,base,old(slots)@,slots@,*old(f),*f,out);}
+    out
+}
+
+#[verifier::spinoff_prover]
+fn empty_local_frame(h:&mut H,s:&mut Vec<ReplayWord>,slots:&mut [ReplayWord],f:&mut usize,b:usize)->(out:IntrinsicResult)
+    requires old(h).fault==0,old(h).stack@==values(old(s)@),old(h).fuel==*old(f),*old(f)>=2,
+        0<b<=16384,old(s)@.len()==b,
+    ensures out==Err(DataFault::Take(Fault::Stack)),*final(f)+2==*old(f),final(h).fuel==*final(f),
+        final(s)@==old(s)@,final(h).fault==0,final(h).stack@.len()+1==b,final(h).stack@!=values(final(s)@),
+{
+    let out=procedure::intrinsic_step(Kind::Op(22),h.mode,s,slots,b,f);
+    let _=h.op(22);
+    proof {assert(ext_equal(old(s)@.take(b as int),old(s)@));}
+    out
+}
+
+// Read mode needs no operands, even at an empty entry frame. The native
+// stack stores just the value. Replay must also clear the word's origin.
+spec fn mode_aligned(h:&H,end:&H,s:Seq<ReplayWord>,t:Seq<ReplayWord>,left:usize,out:IntrinsicResult)->bool {
+    &&& h.read_mode(end) && end.stack@==values(t) && end.fuel==left
+    &&& out==if h.fuel==0 {Err(DataFault::Take(Fault::Fuel))}
+        else if h.fuel==1 {Err(DataFault::Output(Fault::Fuel))}
+        else if s.len()==16384 {Err(DataFault::Output(Fault::Stack))}
+        else {Ok(())}
+    &&& t==if out.is_ok() {s.push(ReplayWord{value:h.mode,origin:None})} else {s}
+}
+
+#[verifier::spinoff_prover]
+proof fn join_mode(h:&H,end:&H,s:Seq<ReplayWord>,t:Seq<ReplayWord>,base:usize,
+        slots:Seq<ReplayWord>,locals:Seq<ReplayWord>,f:usize,left:usize,out:IntrinsicResult)
+    requires h.read_mode(end),h.stack@==values(s),h.fuel==f,base<=s.len()<=16384,
+        procedure::intrinsic_result(Kind::Op(27),h.mode,base,s,slots,f,t,locals,left,out),
+    ensures mode_aligned(h,end,s,t,left,out),slots==locals,
+        crate::control::frame_prefix(s,t,base as nat),
+{
+    if f==0 {
+        assert(out==Err(DataFault::Take(Fault::Fuel)));
+        assert(ext_equal(s.take(s.len() as int),s));
+    } else if f==1 {
+        assert(out==Err(DataFault::Output(Fault::Fuel)));
+    } else if s.len()==16384 {
+        assert(out==Err(DataFault::Output(Fault::Stack)));
+    } else {
+        assert(out.is_ok());
+        assert(ext_equal(out.unwrap(),()));
+        assert(ext_equal(values(t),values(s).push(h.mode)));
+        assert(ext_equal(s.take(base as int),t.take(base as int)));
+    }
+}
+
+fn mode_step(h:&mut H,s:&mut Vec<ReplayWord>,slots:&mut [ReplayWord],f:&mut usize,base:usize)->(out:IntrinsicResult)
+    requires old(h).fault==0,old(h).stack@==values(old(s)@),old(h).fuel==*old(f),
+        base<=old(s)@.len()<=16384,
+    ensures mode_aligned(old(h),final(h),old(s)@,final(s)@,*final(f),out),
+        final(slots)@==old(slots)@,crate::control::frame_prefix(old(s)@,final(s)@,base as nat),
+{
+    let _=h.op(27);
+    let out=procedure::intrinsic_step(Kind::Op(27),h.mode,s,slots,base,f);
+    proof {join_mode(old(h),h,old(s)@,s@,base,old(slots)@,slots@,*old(f),*f,out);}
+    out
+}
+
+// The local transition allows a full stack. A recorded execution has
+// at most 127 suspended callers and at most 128 words in the active frame.
+#[verifier::spinoff_prover]
+proof fn live_prefix_bound(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,n:int)
+    requires 0<=n<path.v.len(),path.start.initial(fs,bytes,path.budget),path.start.starts(fs,path.v,path.seg),visit(fs,bytes,files,path,n),
+    ensures path.v[n].callers.len()<=127,path.v[n].active.vm.frame.base<=16129,
+        path.v[n].active.vm.stack.len()<=16257,
+{
+    assert(path.v[0].active.vm.frame.base==0);
+    assert(path.v[n].active.vm.frame.depth==path.v[n].callers.len()+1);
+    assert(path.v[n].active.vm.frame.base<=127*path.v[n].callers.len());
+}
+
+spec fn moved(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,at:int,i:usize,h:&H,end:&H)->bool {
+    let q=path.v[at];
+    let r=path.v[at+1];
+    let a=q.active.vm;
+    let b=r.active.vm;
+    &&& site(fs,bytes,files,q,i)
+    &&& q.heaps.len()>0
+    &&& r.active.id==q.active.id && r.callers==q.callers && r.active.slots==q.active.slots
+    &&& b.frame.pc==a.frame.pc+1 && b.frame.base==a.frame.base && b.frame.depth==a.frame.depth
+    &&& r.files==q.files && path.seg[at]==path.seg[at+1]
+    &&& end.fault==0 && end.fuel+paid(i)==h.fuel
+    &&& if i==22 {
+        r.heaps==q.heaps && drop_aligned(h,end,a.stack,b.stack,b.fuel,Ok(()))
+    } else if i==27 {
+        r.heaps==q.heaps && mode_aligned(h,end,a.stack,b.stack,b.fuel,Ok(()))
+    } else {
+        r.heaps==q.heaps.push(r.heaps.last()) && compared(h,end,q,&r.heaps.last(),b.stack,b.fuel,Ok(()),i)
+    }
+}
+#[verifier::spinoff_prover]
+fn edge(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
+        Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(at):Ghost<int>)
+    requires (12<=i<=22 || i==27), 0<=at<path.v.len()-1,
+        path.start.initial(fs,bytes,path.budget),path.start.starts(fs,path.v,path.seg),
+        record_run(fs,bytes,path.v,path.seg),render::indexed(fs,bytes,files),
+        path.v[at].active.kind(fs)==Kind::Op(i),input(old(h),path.v[at]),
+    ensures moved(fs,bytes,files,path,at,i,old(h),final(h)),input(final(h),path.v[at+1]),
+        final(h).files==old(h).files,final(h).budget==old(h).budget,
+        final(h).bytes==old(h).bytes,final(h).pending==old(h).pending,final(h).name==old(h).name,
+{
+    let ghost q=path.v[at];
+    let ghost r=path.v[at+1];
+    let ghost a=q.active.vm;
+    let ghost b=r.active.vm;
+    proof {
+        render::project(fs,bytes,files,path);
+        assert(visit(fs,bytes,files,path,at));
+        if i==22 {
+            assert(q.record_step(fs,bytes,r,&path.seg[at],&path.seg[at+1]));
+            assert(a.frame.base<a.stack.len());
+        } else if i==27 {
+            assert(a.frame.base<=a.stack.len());
+        } else {
+            assert(statement::buffer_action(fs,bytes,q,r));
+            procedure::buffer_arity(Kind::Op(i));
+        }
+        assert(a.frame.base+operands(i)<=a.stack.len());
+        from_point(fs,bytes,files,path,at,i,h);
+    }
+    let _=h.op(i as u64);
+    if i==27 {
+        proof {
+            assert(q.record_step(fs,bytes,r,&path.seg[at],&path.seg[at+1]));
+            procedure::replay_mode();
+            join_mode(old(h),h,a.stack,b.stack,a.frame.base,q.active.slots,r.active.slots,a.fuel,b.fuel,Ok(()));
+        }
+        return;
+    }
+    if i==22 {
+        proof {
+            procedure::replay_mode();
+            join_drop(old(h),h,a.stack,b.stack,a.frame.base,q.active.slots,r.active.slots,a.fuel,b.fuel,Ok(()));
+        }
+        return;
+    }
+    proof {
+        assert(q.record_step(fs,bytes,r,&path.seg[at],&path.seg[at+1]));
+        assert(q.vm_step(fs,bytes,r));
+        let ready=choose |u:ReplayState| #[trigger] q.data_done(fs,bytes,r,u)
+            && procedure::step_result::<()>(fs,q.active.id as int,u,b,Ok(ReplayProgress::Moved));
+        assert(ready.frame==a.frame);
+        assert(ext_equal(b.stack,ready.stack)&&b.fuel==ready.fuel);
+        assert(procedure::buffer_transition(Kind::Op(i),bytes,&q.heaps.last(),&r.heaps.last(),
+            a.frame.base,a.stack,b.stack,a.fuel,b.fuel,Ok(())));
+        compare(old(h),h,q,&r.heaps.last(),b.stack,b.fuel,Ok(()),i,bytes);
+    }
+}
+spec fn refused(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,stop:Stopped,
+        id:usize,pos:usize,op:Operation,i:usize,h:&H,end:&H)->bool {
+    let q=path.v.last();
+    let a=q.active.vm;
+    &&& q.heaps.len()>0 && site(fs,bytes,files,q,i)
+    &&& q.active.id==id && fs[id as int].code@[a.frame.pc as int].pos==pos
+    &&& stop.files==q.files && stop.segment==path.seg.last()
+    &&& end.fault!=0 && stop.fuel==end.fuel
+    &&& match op {
+        Operation::Fail(ans)=>i==23 && stop.heap==q.heaps.last()
+            && classified(h,end,&stop.heap,a.stack,a.fuel,stop.stack,stop.fuel,ans)
+            && (forall |r:RowPoint| !(#[trigger] q.vm_step(fs,bytes,r)))
+            && 3+crate::front_guard::vm_spent(fs,path.v,(path.v.len()-1) as nat)
+               +(if a.fuel<2 {a.fuel as int}else{2int})+stop.fuel==path.budget,
+        Operation::Intrinsic(ans)=>stop.heap==q.heaps.last() && if i==27 {
+            a.stack.len()<=16257 && a.fuel<=1 && end.fault==1 && stop.fuel==0
+                && mode_aligned(h,end,a.stack,stop.stack,stop.fuel,ans)
+        } else {i==22 && ans==Err(DataFault::Take(Fault::Fuel))
+            && drop_aligned(h,end,a.stack,stop.stack,stop.fuel,ans)},
+        Operation::Buffer(ans)=>i<=21 && ans.is_err() &&
+            compared(h,end,q,&stop.heap,stop.stack,stop.fuel,ans,i),
+        _=>false,
+    }
+}
+#[verifier::spinoff_prover]
+fn stop_at(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
+        Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(stop):Ghost<Stopped>,
+        Ghost(id):Ghost<usize>,Ghost(pos):Ghost<usize>,Ghost(op):Ghost<Operation>)
+    requires (12<=i<=23 || i==27),path.failed(fs,bytes,stop,DriveFault::Data(id,pos,op)),
+        render::indexed(fs,bytes,files),
+        path.v.last().active.kind(fs)==Kind::Op(i),input(old(h),path.v.last()),
+    ensures refused(fs,bytes,files,path,stop,id,pos,op,i,old(h),final(h)),
+        same(final(h),&stop.heap,stop.stack,stop.fuel), !input(final(h),path.v.last()),
+        final(h).files==old(h).files,final(h).budget==old(h).budget,
+{
+    let ghost q=path.v.last();
+    let ghost a=q.active.vm;
+    proof {
+        let at=path.v.len()-1;
+        render::project(fs,bytes,files,path);
+        assert(visit(fs,bytes,files,path,at));
+        assert(procedure::valid_function(fs,PRIMITIVES@,q.active.id as int));
+        assert(procedure::valid_row(fs,PRIMITIVES@,q.active.id as int,a.frame.pc as int));
+        if i==22 {crate::audit_rules::drop_row();}
+        else if i==27 {crate::audit_rules::mode_row();live_prefix_bound(fs,bytes,files,path,at);}
+        else if i==23 {crate::audit_rules::fail_row();}
+        else {crate::audit_rules::buffer_rows(); procedure::buffer_arity(Kind::Op(i));}
+        assert(a.frame.base+operands(i)<=a.stack.len());
+        from_point(fs,bytes,files,path,at,i,h);
+    }
+    let _=h.op(i as u64);
+    proof {
+        if let Operation::Fail(ans)=op {
+            assert(i==23);
+            crate::front_guard::record_prefix(fs,bytes,path.v,path.seg);
+            crate::front_guard::vm_failed(fs,bytes,path.v,stop.stack,stop.fuel,ans);
+            join_fail(old(h),h,&q.heaps.last(),a.stack,a.fuel,a.frame.base,stop.stack,stop.fuel,ans);
+        } else if let Operation::Intrinsic(ans)=op {
+            assert(ans.is_err());
+            procedure::replay_mode();
+            if i==27 {
+                join_mode(old(h),h,a.stack,stop.stack,a.frame.base,q.active.slots,q.active.slots,a.fuel,stop.fuel,ans);
+            } else {
+                assert(i==22);
+                join_drop(old(h),h,a.stack,stop.stack,a.frame.base,q.active.slots,q.active.slots,a.fuel,stop.fuel,ans);
+            }
+        } else if let Operation::Buffer(ans)=op {
+            assert(ans.is_err());
+            compare(old(h),h,q,&stop.heap,stop.stack,stop.fuel,ans,i,bytes);
+        } else {
+            assert(false);
+        }
+    }
+}
+
+spec fn paid(i:usize) -> int {
+    if i==12 || i==22 || i==27 {2} else if i==19 {5} else if i==14 || i==15 || i==20 {4} else {3}
+}
+
+// Two adjacent instructions use the same mutable state. The first result
+// supplies the second input, including the heap after a write or allocation.
+#[verifier::spinoff_prover]
+fn two(h:&mut H,i:usize,j:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
+       Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(at):Ghost<int>)
+    requires 12<=i<=22,12<=j<=22,0<=at<path.v.len()-2,
+        path.start.initial(fs,bytes,path.budget),path.start.starts(fs,path.v,path.seg),
+        record_run(fs,bytes,path.v,path.seg),render::indexed(fs,bytes,files),
+        path.v[at].active.kind(fs)==Kind::Op(i),path.v[at+1].active.kind(fs)==Kind::Op(j),
+        input(old(h),path.v[at]),
+    ensures input(final(h),path.v[at+2]),final(h).fuel+paid(i)+paid(j)==old(h).fuel,
+        path.v[at+2].active.vm.frame.pc==path.v[at].active.vm.frame.pc+2,
+        path.v[at+2].files==path.v[at].files,path.seg[at+2]==path.seg[at],
+        exists |mid:H| #[trigger] moved(fs,bytes,files,path,at,i,old(h),&mid)
+            && moved(fs,bytes,files,path,at+1,j,&mid,final(h)),
+{
+    edge(h,i,Ghost(fs),Ghost(bytes),Ghost(files),Ghost(path),Ghost(at));
+    let ghost mid=*h;
+    edge(h,j,Ghost(fs),Ghost(bytes),Ghost(files),Ghost(path),Ghost(at+1));
+    proof {assert(moved(fs,bytes,files,path,at,i,old(h),&mid));}
+}
+
+#[verifier::spinoff_prover]
+fn then_stop(h:&mut H,i:usize,j:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
+        Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(stop):Ghost<Stopped>,
+        Ghost(id):Ghost<usize>,Ghost(pos):Ghost<usize>,Ghost(op):Ghost<Operation>)
+    requires 12<=i<=22,12<=j<=23,path.v.len()>=2,
+        path.failed(fs,bytes,stop,DriveFault::Data(id,pos,op)),render::indexed(fs,bytes,files),
+        path.v[path.v.len()-2].active.kind(fs)==Kind::Op(i),path.v.last().active.kind(fs)==Kind::Op(j),
+        input(old(h),path.v[path.v.len()-2]),
+    ensures same(final(h),&stop.heap,stop.stack,stop.fuel),!input(final(h),path.v.last()),
+        final(h).fuel+paid(i)<=old(h).fuel,
+        stop.files==path.v[path.v.len()-2].files,stop.segment==path.seg[path.v.len()-2],
+        exists |mid:H| #[trigger] moved(fs,bytes,files,path,path.v.len()-2,i,old(h),&mid)
+            && refused(fs,bytes,files,path,stop,id,pos,op,j,&mid,final(h)),
+{
+    let ghost at=path.v.len()-2;
+    edge(h,i,Ghost(fs),Ghost(bytes),Ghost(files),Ghost(path),Ghost(at));
+    let ghost mid=*h;
+    stop_at(h,j,Ghost(fs),Ghost(bytes),Ghost(files),Ghost(path),Ghost(stop),Ghost(id),Ghost(pos),Ghost(op));
+    proof {assert(moved(fs,bytes,files,path,at,i,old(h),&mid));}
+}
+
+// A prefix of a recorded execution. Each intermediate state is the output
+// of one step and the input of the next, including when a buffer was edited.
+spec fn positions(fs:Seq<Function>,path:DrivePath,at:int,ids:Seq<usize>)->bool {
+    &&& 0<=at && at+ids.len()<path.v.len()
+    &&& forall|k:int| 0<=k<ids.len() ==> (12<=(#[trigger] ids[k])<=22 || ids[k]==27)
+        && path.v[at+k].active.kind(fs)==Kind::Op(ids[k])
+}
+spec fn charges(ids:Seq<usize>,n:nat)->int
+    decreases n,
+{
+    if n==0 {0} else {charges(ids,(n-1) as nat)+paid(ids[n-1])}
+}
+spec fn linked(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,at:int,
+        ids:Seq<usize>,n:nat,first:&H,end:&H)->bool
+    decreases n,
+{
+    if n==0 {*first==*end}
+    else {
+        exists |mid:H| #[trigger] moved(fs,bytes,files,path,at+n-1,ids[n-1],&mid,end)
+            && linked(fs,bytes,files,path,at,ids,(n-1) as nat,first,&mid)
+    }
+}
+
+#[verifier::spinoff_prover]
+fn run_accesses(h:&mut H,ids:&[usize],Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
+        Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(at):Ghost<int>)
+    requires positions(fs,path,at,ids@),input(old(h),path.v[at]),
+        path.start.initial(fs,bytes,path.budget),path.start.starts(fs,path.v,path.seg),
+        record_run(fs,bytes,path.v,path.seg),render::indexed(fs,bytes,files),
+    ensures linked(fs,bytes,files,path,at,ids@,ids@.len(),old(h),final(h)),
+        ids@.len()==0 ==> *final(h)==*old(h),
+        input(final(h),path.v[at+ids@.len()]),
+        final(h).fuel+charges(ids@,ids@.len())==old(h).fuel,
+        path.v[at+ids@.len()].active.vm.frame.pc==path.v[at].active.vm.frame.pc+ids@.len(),
+        path.v[at+ids@.len()].files==path.v[at].files,path.seg[at+ids@.len()]==path.seg[at],
+{
+    let mut k=0usize;
+    while k<ids.len()
+        invariant k<=ids.len(),positions(fs,path,at,ids@),
+            path.start.initial(fs,bytes,path.budget),path.start.starts(fs,path.v,path.seg),
+            record_run(fs,bytes,path.v,path.seg),render::indexed(fs,bytes,files),
+            linked(fs,bytes,files,path,at,ids@,k as nat,old(h),h),
+            input(h,path.v[at+k]),
+            h.fuel+charges(ids@,k as nat)==old(h).fuel,
+            path.v[at+k].active.vm.frame.pc==path.v[at].active.vm.frame.pc+k,
+            path.v[at+k].files==path.v[at].files,path.seg[at+k]==path.seg[at],
+        decreases ids.len()-k,
+    {
+        let ghost mid=*h;
+        let i=ids[k];
+        edge(h,i,Ghost(fs),Ghost(bytes),Ghost(files),Ghost(path),Ghost(at+k));
+        proof {
+            assert(moved(fs,bytes,files,path,at+k,i,&mid,h));
+            let n=(k+1) as nat;
+            assert(linked(fs,bytes,files,path,at,ids@,(n-1) as nat,old(h),&mid));
+            assert(moved(fs,bytes,files,path,at+n-1,ids@[n-1],&mid,h));
+            assert(exists |q:H| #[trigger] moved(fs,bytes,files,path,at+n-1,ids@[n-1],&q,h)
+                && linked(fs,bytes,files,path,at,ids@,(n-1) as nat,old(h),&q));
+            assert(linked(fs,bytes,files,path,at,ids@,(k+1) as nat,old(h),h));
+        }
+        k+=1;
+    }
+}
+
+#[verifier::spinoff_prover]
+fn run_to_stop(h:&mut H,ids:&[usize],last:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
+        Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(at):Ghost<int>,Ghost(stop):Ghost<Stopped>,
+        Ghost(id):Ghost<usize>,Ghost(pos):Ghost<usize>,Ghost(op):Ghost<Operation>)
+    requires positions(fs,path,at,ids@),input(old(h),path.v[at]),
+        at+ids@.len()==path.v.len()-1,(12<=last<=23 || last==27),path.v.last().active.kind(fs)==Kind::Op(last),
+        path.failed(fs,bytes,stop,DriveFault::Data(id,pos,op)),render::indexed(fs,bytes,files),
+    ensures same(final(h),&stop.heap,stop.stack,stop.fuel),final(h).fault!=0,
+        stop.files==path.v[at].files,stop.segment==path.seg[at],
+        final(h).fuel+charges(ids@,ids@.len())<=old(h).fuel,
+        exists |mid:H| #[trigger] refused(fs,bytes,files,path,stop,id,pos,op,last,&mid,final(h))
+            && linked(fs,bytes,files,path,at,ids@,ids@.len(),old(h),&mid)
+            && input(&mid,path.v.last()) && mid.fuel+charges(ids@,ids@.len())==old(h).fuel,
+{
+    run_accesses(h,ids,Ghost(fs),Ghost(bytes),Ghost(files),Ghost(path),Ghost(at));
+    let ghost mid=*h;
+    stop_at(h,last,Ghost(fs),Ghost(bytes),Ghost(files),Ghost(path),Ghost(stop),Ghost(id),Ghost(pos),Ghost(op));
+    proof {assert(refused(fs,bytes,files,path,stop,id,pos,op,last,&mid,h));}
+}
+}
+impl H {
+verus! {
+// The buffer method sees the initial heap after the dispatcher has charged
+// and popped its arguments. The method itself preserves this stack and fuel.
+spec fn after_args(&self,end:&H)->H {
+    H {stack:end.stack, fuel:end.fuel, ..*self}
+}
+spec fn bounded(&self)->bool {
+    self.ready() && forall |j:int| 0<=j<self.heap@.len() ==> #[trigger] self.heap@[j]@.len()<=32000000
+}
+spec fn edit_result(&self,new:&H,i:u64)->bool {
+    let f=self.fuel;
+    let n=self.stack@.len();
+    let x=self.stack@[n-2];
+    let y=self.stack@[n-1];
+    let right=i==17 && !self.good(y);
+    let drop=if f<2 {0int}else if f==2 || right {1int}else{2int};
+    &&& new.stack@==self.stack@.take(n-drop)
+    &&& new.fuel as int+(if f<3 {f as int}else if right {2int}else{3int})==f
+    &&& new.files==self.files && new.budget==self.budget && new.pending==self.pending
+    &&& new.table==self.table && new.mode==self.mode && new.bytes==self.bytes
+    &&& if f<3 || right || !self.good(x) {
+        &&& new.fault==if f<2 {1u8} else if right {8u8} else if f==2 {1u8} else {8u8}
+        &&& new.heap@==self.heap@ && new.memory==self.memory
+    } else if i==16 {
+        &&& self.after_args(new).frame(new,x)
+        &&& if self.memory<8 {new.fault==6 && new.heap@==self.heap@ && new.memory==self.memory}
+            else {new.fault==0 && new.memory+8==self.memory && new.heap@[x as int]@==self.heap@[x as int]@.push(y)}
+    } else if i==17 {
+        self.after_args(new).complete(new,x,y,0,self.heap@[y as int]@.len() as int)
+    } else {
+        self.after_args(new).cut_paid(new,x,y)
+    }
+}
+}
+}
+verus! {
+spec fn edit_status(h:&H,i:u64)->Answer {
+    let x=h.stack@[h.stack@.len()-2];
+    let y=h.stack@.last();
+    if h.fuel<2 {Err(DataFault::Take(Fault::Fuel))}
+    else if i==17 && y>usize::MAX {Err(DataFault::Index)}
+    else if i==17 && !h.good(y) {Err(DataFault::Handle(y))}
+    else if h.fuel==2 {Err(DataFault::Take(Fault::Fuel))}
+    else if x>usize::MAX {Err(DataFault::Host(BufferFault::Index))}
+    else if !h.good(x) {Err(DataFault::Host(BufferFault::Handle(x)))}
+    else if i==18 && y>usize::MAX {Err(DataFault::Host(BufferFault::Index))}
+    else if i==18 && y>h.heap@[x as int]@.len() {Err(DataFault::Host(BufferFault::Cut))}
+    else if i==16 && h.memory<8 || i==17 && h.memory<8*h.heap@[y as int]@.len() {
+        Err(DataFault::Host(BufferFault::Heap(HeapFault::Cells)))
+    } else {Ok(())}
+}
+spec fn edit_tag(out:Answer,x:u64)->u8 {
+    match out {
+        Ok(())=>0,
+        Err(DataFault::Take(Fault::Fuel))=>1,
+        Err(DataFault::Handle(_)) | Err(DataFault::Index) | Err(DataFault::Host(BufferFault::Handle(_)))=>8,
+        Err(DataFault::Host(BufferFault::Index))=>if x>usize::MAX {8u8} else {10u8},
+        Err(DataFault::Host(BufferFault::Cut))=>10,
+        Err(DataFault::Host(BufferFault::Heap(HeapFault::Cells)))=>6,
+        _=>255,
+    }
+}
+spec fn edit_aligned(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,s:Seq<ReplayWord>,t:Seq<ReplayWord>,left:usize,out:Answer,i:u64)->bool {
+    let x=h.stack@[h.stack@.len()-2];
+    let y=h.stack@.last();
+    let pops=if h.fuel<2 {0int}else if h.fuel==2 || i==17 && !h.good(y) {1int}else{2int};
+    &&& h.edit_result(end,i)
+    &&& out==edit_status(h,i) && end.fault==edit_tag(out,x)
+    &&& same(end,next,t,left) && t==s.take(s.len()-pops)
+    &&& next.used()>=m.used() && next.high()>=m.high()
+    &&& next.words().len()==m.words().len()
+    &&& if i==18 {
+        &&& next.used()==m.used() && next.high()==m.high()
+        &&& next.active()<=m.active()
+    } else {
+        m.grew(next,next.used()-m.used())
+    }
+}
+#[verifier::spinoff_prover]
+proof fn grow(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,x:u64)
+    requires matched(h,m),h.mode==3,h.good(x),h.after_args(end).frame(end,x),next.valid(),
+        m.edited(next,x as usize,end.heap@[x as int]@),end.memory as int+8*next.used()==256000000,
+    ensures matched(end,next),
+{
+    assert forall |j:int| 0<=j<next.words().len() implies #[trigger] end.heap@[j]@==next.words()[j]@ by {
+        if j!=x {
+            assert(end.heap@[j]==h.heap@[j]);
+            assert(next.words()[j]==m.words()[j]);
+            assert(h.heap@[j]@==m.words()[j]@);
+        }
+    }
+}
+#[verifier::spinoff_prover]
+proof fn concat(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,x:u64,y:u64,ok:bool)
+    requires matched(h,m),h.mode==3,h.good(x),h.good(y),next.valid(),
+        h.after_args(end).complete(end,x,y,0,h.heap@[y as int]@.len() as int),m.cat_effect(next,x as usize,y as usize,ok),
+    ensures matched(end,next),end.fault==if ok {0u8}else{6u8},ok==(h.memory>=8*h.heap@[y as int]@.len()),
+        next.used()>=m.used(),m.grew(next,next.used()-m.used()),
+{
+    crate::buffer_rules::replay_limits();
+    assert(h.heap@[x as int]@==m.words()[x as int]@);
+    assert(h.heap@[y as int]@==m.words()[y as int]@);
+    let src=h.heap@[y as int]@;
+    let n=end.view_cells(x).len()-h.view_cells(x).len();
+    if n<src.len() {assert(end.memory<8);}
+    assert(n==next.used()-m.used());
+    assert(ext_equal(src.take(n),src.subrange(0,n)));
+    assert(m.edited(next,x as usize,end.heap@[x as int]@));
+    grow(h,end,m,next,x);
+}
+#[verifier::spinoff_prover]
+proof fn apply_edit(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,i:u64,args:Seq<ReplayWord>,r:procedure::BufferResult,bytes:Seq<u8>)
+    requires 16<=i<=18,h.bounded(),2<=h.stack@.len(),matched(h,m),h.edit_result(end,i),next.valid(),
+        h.fuel>=3,args.len()==2,args[0].value==h.stack@[h.stack@.len()-2],args[1].value==h.stack@.last(),
+        i==17 ==> h.good(args[1].value),
+        procedure::buffer_effect(Kind::Op(i as usize),bytes,m,next,args,r),
+    ensures matched(end,next),next.used()>=m.used(),next.high()>=m.high(),next.words().len()==m.words().len(),
+        if i==18 {next.used()==m.used() && next.high()==m.high() && next.active()<=m.active()}
+        else {m.grew(next,next.used()-m.used())},
+        r==match edit_status(h,i) {Ok(())=>Ok(None),Err(DataFault::Host(e))=>Err(e),_=>Err(BufferFault::Cut)},
+        end.fault==edit_tag(edit_status(h,i),args[0].value),
+{
+    crate::buffer_rules::replay_limits();
+    let x=args[0].value;
+    let y=args[1].value;
+    if h.good(x) {
+        assert(h.heap@[x as int]@==m.words()[x as int]@);
+        if i==17 {concat(h,end,m,next,x,y,r.is_ok());}
+        else if i==16 && h.memory>=8 || i==18 && y<=h.heap@[x as int]@.len() {
+            grow(h,end,m,next,x);
+        }
+    }
+}
+#[verifier::spinoff_prover]
+proof fn join_edit(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,s:Seq<ReplayWord>,t:Seq<ReplayWord>,
+        bytes:Seq<u8>,base:usize,f:usize,left:usize,out:Answer,i:u64)
+    requires 16<=i<=18,h.bounded(),same(h,m,s,f),base+2<=s.len(),h.edit_result(end,i),next.valid(),
+        procedure::buffer_transition(Kind::Op(i as usize),bytes,m,next,base,s,t,f,left,out),
+    ensures edit_aligned(h,end,m,next,s,t,left,out,i),
+{
+    let op=Kind::Op(i as usize);
+    let n=s.len()-2;
+    let x=s[n].value;
+    let y=s.last().value;
+    procedure::buffer_arity(op);
+    crate::audit_rules::buffer_rows();
+    assert(h.stack@[n]==x && h.stack@.last()==y);
+    if f>=3 && (i!=17 || h.good(y)) {
+        assert(procedure::can_invoke(op,procedure::PRIMITIVES@,m.words().len() as usize,base,s,f));
+        let r=choose |r:procedure::BufferResult| procedure::buffer_completion(op,bytes,m,next,s,t,f,left,r,out);
+        let args=s.subrange(n,s.len() as int);
+        assert(args[0].value==x && args[1].value==y);
+        apply_edit(h,end,m,next,i,args,r,bytes);
+        assert(matches!(edit_status(h,i),Ok(()) | Err(DataFault::Host(_))));
+    } else {
+        assert(!procedure::can_invoke(op,procedure::PRIMITIVES@,m.words().len() as usize,base,s,f));
+        assert(*next==*m);
+    }
+    assert(out==edit_status(h,i));
+    assert(end.fault==edit_tag(out,x));
+    assert(left==end.fuel);
+    let p=s.len()-(if f<2 {0int}else if f==2 || i==17 && !h.good(y) {1int}else{2int});
+    assert(t==s.take(p));
+    assert(ext_equal(values(s.take(p)),values(s).take(p)));
+}
+proof fn valid(h:&H,m:&ReplayHeap,s:Seq<ReplayWord>,f:usize)
+    requires same(h,m,s,f),s.len()<=16384,h.mode==3,h.fault==0,h.table==0,
+    ensures h.bounded(),
+{
+    crate::buffer_rules::replay_limits();
+    assert forall |j:int| 0<=j<h.heap@.len() implies #[trigger] h.heap@[j]@.len()<=32000000 by {
+        assert(h.heap@[j]@==m.words()[j]@);
+        crate::buffer_rules::buffer_bound(m.words(),j,m.words().len());
+    }
+}
+fn edit_step(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,base:usize,bytes:&[u8],i:u64)->(result:Option<Answer>)
+    requires 16<=i<=18,same(old(h),old(m),old(s)@,*old(f)),base+2<=old(s)@.len()<=16384,
+        old(h).mode==3,old(h).fault==0,old(h).table==0,
+    ensures result.is_some(),edit_aligned(old(h),final(h),old(m),final(m),old(s)@,final(s)@,*final(f),result.unwrap(),i),
+{
+    proof {valid(h,m,s@,*f);}
+    let _=h.op(i);
+    let out=buffer_step(Kind::Op(i as usize),bytes,m,s,base,f);
+    proof {join_edit(old(h),h,old(m),m,old(s)@,s@,bytes@,base,*old(f),*f,out.unwrap(),i);}
+    out
+}
+}
+verus! {
+#[verifier::spinoff_prover]
+fn one_remaining_argument(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8],i:u64)->(r:Option<Answer>)
+    requires 16<=i<=18,same(old(h),old(m),old(s)@,*old(f)),b+2<=old(s)@.len()<=16384,
+        old(h).mode==3,old(h).fault==0,old(h).table==0,*old(f)==2,old(h).stack@.last()==0,
+    ensures r==if i==17 {Some(Err(DataFault::Handle(0)))} else {Some(Err(DataFault::Take(Fault::Fuel)))},
+        *final(f)==0,final(h).fuel==0,final(h).fault==if i==17 {8u8}else{1u8},
+        final(s)@==old(s)@.take(old(s)@.len()-1),
+        final(h).heap@==old(h).heap@,final(h).memory==old(h).memory,
+{
+    edit_step(h,m,s,f,b,bytes,i)
+}
+#[verifier::spinoff_prover]
+fn self_cat(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8],k:u64)->(r:Option<Answer>)
+    requires same(old(h),old(m),old(s)@,*old(f)),b+2<=old(s)@.len()<=16384,
+        old(h).mode==3,old(h).fault==0,old(h).table==0,*old(f)>=3,
+        old(h).good(1),old(h).stack@.last()==1,old(h).stack@[old(h).stack@.len()-2]==1,
+        old(h).memory==8*k,k<=old(h).heap@[1]@.len(),
+    ensures r==if k==old(h).heap@[1]@.len() {Some(Ok(()))} else {Some(Err(DataFault::Host(BufferFault::Heap(HeapFault::Cells))))},
+        *final(f)+3==*old(f),final(h).memory==0,
+        final(h).fault==if k==old(h).heap@[1]@.len() {0u8}else{6u8},
+        final(m).used()==old(m).used()+k,final(m).active()==old(m).active()+k,
+        final(h).heap@[1]@==old(h).heap@[1]@+old(h).heap@[1]@.take(k as int),
+        final(m).words()[1]@==final(h).heap@[1]@,
+{
+    let out=edit_step(h,m,s,f,b,bytes,17);
+    proof {
+        let src=old(h).heap@[1]@;
+        let j=h.heap@[1]@.len()-src.len();
+        assert(old(h).after_args(h).complete(h,1,1,0,src.len() as int));
+        if j<src.len() {assert(h.memory<8);}
+        assert(j==k);
+        assert(ext_equal(src.take(j),src.subrange(0,j)));
+        assert(h.heap@[1]@==m.words()[1]@);
+    }
+    out
+}
+#[verifier::spinoff_prover]
+fn cut_without_refund(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8])->(r:Option<Answer>)
+    requires same(old(h),old(m),old(s)@,*old(f)),b+2<=old(s)@.len()<=16384,
+        old(h).mode==3,old(h).fault==0,old(h).table==0,*old(f)>=3,
+        old(h).good(1),old(h).stack@.last()==0,old(h).stack@[old(h).stack@.len()-2]==1,
+    ensures r==Some(Ok(())),final(h).memory==old(h).memory,final(h).heap@[1]@.len()==0,
+        final(m).used()==old(m).used(),final(m).high()==old(m).high(),*final(f)+3==*old(f),
+{
+    edit_step(h,m,s,f,b,bytes,18)
+}
+}
+impl H {
+verus! {
+// Slice allocates before copying. A fault retains the new handle and its
+// paid prefix even if the last step cannot push the handle onto the stack.
+spec fn copied(&self,after:&H,x:u64,y:u64,z:u64)->bool {
+    let d=self.heap@.len() as int;
+    let k=after.heap@[d]@.len() as int;
+    &&& after.heap@.len()==d+1
+    &&& forall|j:int| 0<=j<d ==> #[trigger] after.heap@[j]==self.heap@[j]
+    &&& k<=z && after.heap@[d]@==self.heap@[x as int]@.subrange(y as int,y+k)
+    &&& after.memory+8*k==self.memory
+    &&& k<z ==> after.memory<8
+}
+spec fn sliced(&self,end:&H)->bool {
+    let f=self.fuel;
+    let s=self.stack@;
+    let n=s.len()-3;
+    let x=s[n]; let y=s[n+1]; let z=s[n+2];
+    let d=self.heap@.len();
+    let src=self.heap@[x as int]@;
+    let issue=f>=4 && self.good(x) && y+z<=src.len() && d<=2000000;
+    let built=issue && self.memory>=8*z;
+    let push=built && f>4;
+    &&& end.files==self.files && end.budget==self.budget && end.pending==self.pending && end.name==self.name
+    &&& end.mode==self.mode && end.table==self.table && end.bytes==self.bytes
+    &&& end.fuel+(if f<4 {f as int} else if push {5int}else{4int})==f
+    &&& end.fault==if f<4 {1u8} else if !self.good(x) {8u8} else if y+z>src.len() {12u8}
+          else if d>2000000 {7u8} else if !built {6u8} else if !push {1u8} else {0u8}
+    &&& end.stack@==if push {s.take(n).push(d as u64)}
+          else {s.take(s.len()-(if f==0 {0int}else if f<4 {f-1}else{3int}))}
+    &&& if issue {self.copied(end,x,y,z)} else {end.heap@==self.heap@ && end.memory==self.memory}
+}
+}
+}
+verus! {
+spec fn slice_status(h:&H)->Answer {
+    let n=h.stack@.len()-3;
+    let x=h.stack@[n];
+    let y=h.stack@[n+1];
+    let z=h.stack@[n+2];
+    if h.fuel<4 {Err(DataFault::Take(Fault::Fuel))}
+    else if x>usize::MAX {Err(DataFault::Host(BufferFault::Index))}
+    else if !h.good(x) {Err(DataFault::Host(BufferFault::Handle(x)))}
+    else if y+z>h.heap@[x as int]@.len() {Err(DataFault::Host(BufferFault::Heap(HeapFault::Range)))}
+    else if h.heap@.len()>2000000 {Err(DataFault::Host(BufferFault::Heap(HeapFault::Handles)))}
+    else if h.memory<8*z {Err(DataFault::Host(BufferFault::Heap(HeapFault::Cells)))}
+    else if h.fuel==4 {Err(DataFault::Output(Fault::Fuel))}
+    else {Ok(())}
+}
+spec fn slice_tag(out:Answer)->u8 {
+    match out {
+        Ok(())=>0,
+        Err(DataFault::Take(Fault::Fuel)) | Err(DataFault::Output(Fault::Fuel))=>1,
+        Err(DataFault::Host(BufferFault::Handle(_))) | Err(DataFault::Host(BufferFault::Index))=>8,
+        Err(DataFault::Host(BufferFault::Heap(HeapFault::Range)))=>12,
+        Err(DataFault::Host(BufferFault::Heap(HeapFault::Handles)))=>7,
+        Err(DataFault::Host(BufferFault::Heap(HeapFault::Cells)))=>6,
+        _=>255,
+    }
+}
+spec fn slice_aligned(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,s:Seq<ReplayWord>,t:Seq<ReplayWord>,left:usize,out:Answer)->bool {
+    let n=s.len()-3;
+    let f=h.fuel;
+    let base=s.take(n);
+    &&& h.sliced(end)
+    &&& same(end,next,t,left)
+    &&& out==slice_status(h) && end.fault==slice_tag(out)
+    &&& t==if out.is_ok(){base.push(ReplayWord{value:h.heap@.len() as u64,origin:None})}
+        else{s.take(s.len()-(if f==0 {0int}else if f<4 {f-1}else{3int}))}
+    &&& next.used()>=m.used() && m.grew(next,next.used()-m.used())
+    &&& forall|j:int| 0<=j<m.words().len() ==> #[trigger] next.words()[j]==m.words()[j]
+    &&& next.words().len()==m.words().len()+
+        if out.is_ok() || out==Err(DataFault::Output(Fault::Fuel)) ||
+            out==Err(DataFault::Host(BufferFault::Heap(HeapFault::Cells))) {1int}else{0int}
+}
+#[verifier::spinoff_prover]
+proof fn slice_state(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,x:u64,y:u64,z:u64,r:Result<usize,HeapFault>)
+    requires h.good(x),matched(h,m),h.bounded(),h.fuel>=4,h.sliced(end),next.valid(),
+        h.stack@.len()>=3,x==h.stack@[h.stack@.len()-3],y==h.stack@[h.stack@.len()-2],z==h.stack@.last(),
+        m.slice_effect(next,x as usize,y,z,r),
+    ensures matched(end,next),next.used()>=m.used(),m.grew(next,next.used()-m.used()),
+        r==if y+z>h.heap@[x as int]@.len(){Err(HeapFault::Range)}
+            else if h.heap@.len()>2000000 {Err(HeapFault::Handles)}
+            else if h.memory<8*z {Err(HeapFault::Cells)} else {Ok(h.heap@.len() as usize)},
+        forall|j:int| 0<=j<m.words().len() ==> #[trigger] next.words()[j]==m.words()[j],
+{
+    crate::buffer_rules::replay_limits();
+    let d=h.heap@.len() as int;
+    let a=h.heap@[x as int]@;
+    assert(a==m.words()[x as int]@);
+    if y+z<=a.len() && d<=2000000 {
+        assert(h.copied(end,x,y,z));
+        let k=end.heap@[d]@.len();
+        assert(k==next.used()-m.used());
+        assert(next.words()[d]@==a.subrange(y as int,y+k));
+        assert forall|j:int| 0<=j<next.words().len() implies #[trigger] end.heap@[j]@==next.words()[j]@ by {
+            if j<d {
+                assert(next.words()[j]==m.words()[j]);
+                assert(h.heap@[j]@==m.words()[j]@);
+                assert(end.heap@[j]==h.heap@[j]);
+            }
+        }
+    }
+}
+#[verifier::spinoff_prover]
+proof fn join_slice(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,s:Seq<ReplayWord>,t:Seq<ReplayWord>,
+        bytes:Seq<u8>,base:usize,f:usize,left:usize,out:Answer)
+    requires h.bounded(),same(h,m,s,f),base+3<=s.len(),h.sliced(end),next.valid(),
+        procedure::buffer_transition(Kind::Op(19),bytes,m,next,base,s,t,f,left,out),
+    ensures slice_aligned(h,end,m,next,s,t,left,out),
+{
+    let op=Kind::Op(19);
+    let n=s.len()-3;
+    let x=s[n].value;
+    let y=s[n+1].value;
+    let z=s.last().value;
+    procedure::buffer_arity(op);
+    crate::audit_rules::buffer_rows();
+    assert(h.stack@[n]==x && h.stack@[n+1]==y && h.stack@.last()==z);
+    if h.good(x) {assert(h.heap@[x as int]@==m.words()[x as int]@);}
+    if f>=4 {
+        assert(procedure::can_invoke(op,procedure::PRIMITIVES@,m.words().len() as usize,base,s,f));
+        let r=choose |r:procedure::BufferResult| procedure::buffer_completion(op,bytes,m,next,s,t,f,left,r,out);
+        let args=s.subrange(n,s.len() as int);
+        assert(args[0].value==x && args[1].value==y && args[2].value==z);
+        assert(procedure::buffer_effect(op,bytes,m,next,args,r));
+        if h.good(x) {
+            let res=choose |v:Result<usize,HeapFault>| #[trigger] procedure::issued(v)==r &&
+                m.slice_effect(next,x as usize,y,z,v);
+            slice_state(h,end,m,next,x,y,z,res);
+        }
+    } else {
+        assert(out==Err(DataFault::Take(Fault::Fuel)));
+    }
+    assert(out==slice_status(h));
+    assert(left==end.fuel);
+    if out.is_ok() {
+        assert(t==s.take(n).push(ReplayWord{value:h.heap@.len() as u64,origin:None}));
+        assert(ext_equal(values(t),values(s).take(n).push(h.heap@.len() as u64)));
+    } else {
+        let p=s.len()-(if f==0 {0int}else if f<4 {f-1}else{3int});
+        assert(t==s.take(p));
+        assert(ext_equal(values(t),values(s).take(p)));
+    }
+}
+fn slice_step(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,base:usize,bytes:&[u8],i:u64)->(result:Option<Answer>)
+    requires i==19,same(old(h),old(m),old(s)@,*old(f)),base+3<=old(s)@.len()<=16384,
+        old(h).mode==3,old(h).fault==0,old(h).table==0,
+    ensures result.is_some(),slice_aligned(old(h),final(h),old(m),final(m),old(s)@,final(s)@,*final(f),result.unwrap()),
+{
+    proof {valid(h,m,s@,*f);}
+    let _=h.op(i);
+    let out=buffer_step(Kind::Op(i as usize),bytes,m,s,base,f);
+    proof {join_slice(old(h),h,old(m),m,old(s)@,s@,bytes@,base,*old(f),*f,out.unwrap());}
+    out
+}
+}
+verus! {
+spec fn slice_input(h:&H,m:&ReplayHeap,s:Seq<ReplayWord>,f:usize,b:usize,y:u64,z:u64)->bool {
+    &&& same(h,m,s,f) && b+3<=s.len()<=16384
+    &&& h.mode==3 && h.fault==0 && h.table==0 && h.good(1)
+    &&& h.stack@.len()==s.len()
+    &&& h.stack@[s.len()-3]==1 && h.stack@[s.len()-2]==y && h.stack@[s.len()-1]==z
+}
+#[verifier::spinoff_prover]
+fn paid_four(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8],y:u64,z:u64)->(r:Option<Answer>)
+    requires slice_input(old(h),old(m),old(s)@,*old(f),b,y,z),*old(f)==4,
+        y+z<=old(h).heap@[1]@.len(),old(h).heap@.len()<=2000000,old(h).memory>=8*z,
+    ensures r==Some(Err(DataFault::Output(Fault::Fuel))),*final(f)==0,final(h).fault==1,
+        final(s)@==old(s)@.take(old(s)@.len()-3),
+        final(m).words().len()==old(m).words().len()+1,
+        final(h).heap@[old(h).heap@.len() as int]@==old(h).heap@[1]@.subrange(y as int,y+z),
+        final(m).used()==old(m).used()+z,
+{
+    let out=slice_step(h,m,s,f,b,bytes,19);
+    proof {
+        assert(old(h).copied(h,1,y,z));
+        let k=h.heap@[old(h).heap@.len() as int]@.len();
+        assert(k==z);
+    }
+    out
+}
+#[verifier::spinoff_prover]
+fn at_end(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8],y:u64)->(r:Option<Answer>)
+    requires slice_input(old(h),old(m),old(s)@,*old(f),b,y,0),*old(f)>=5,
+        y==old(h).heap@[1]@.len(),old(h).heap@.len()<=2000000,
+    ensures r==Some(Ok(())),*final(f)+5==*old(f),final(h).fault==0,
+        final(s)@==old(s)@.take(old(s)@.len()-3).push(ReplayWord{value:old(m).words().len() as u64,origin:None}),
+        final(m).words().len()==old(m).words().len()+1,
+        final(h).heap@[old(h).heap@.len() as int]@.len()==0,
+        final(m).used()==old(m).used(),final(h).memory==old(h).memory,
+{
+    slice_step(h,m,s,f,b,bytes,19)
+}
+#[verifier::spinoff_prover]
+fn short_copy(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8],y:u64,z:u64,k:u64)->(r:Option<Answer>)
+    requires slice_input(old(h),old(m),old(s)@,*old(f),b,y,z),*old(f)>=4,
+        y+z<=old(h).heap@[1]@.len(),old(h).heap@.len()<=2000000,old(h).memory==8*k,k<z,
+    ensures r==Some(Err(DataFault::Host(BufferFault::Heap(HeapFault::Cells)))),
+        *final(f)+4==*old(f),final(h).fault==6,final(h).memory==0,
+        final(s)@==old(s)@.take(old(s)@.len()-3),
+        final(m).words().len()==old(m).words().len()+1,
+        final(h).heap@[old(h).heap@.len() as int]@==old(h).heap@[1]@.subrange(y as int,y+k),
+        final(m).used()==old(m).used()+k,
+{
+    let out=slice_step(h,m,s,f,b,bytes,19);
+    proof {
+        assert(old(h).copied(h,1,y,z));
+        assert(h.heap@[old(h).heap@.len() as int]@.len()==k);
+    }
+    out
+}
+#[verifier::spinoff_prover]
+fn range_first(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8])->(r:Option<Answer>)
+    requires slice_input(old(h),old(m),old(s)@,*old(f),b,u64::MAX,1),*old(f)>=4,
+    ensures r==Some(Err(DataFault::Host(BufferFault::Heap(HeapFault::Range)))),
+        *final(f)+4==*old(f),final(h).fault==12,final(h).heap@==old(h).heap@,
+        final(m).words().len()==old(m).words().len(),final(m).used()==old(m).used(),
+{
+    proof {valid(h,m,s@,*f); assert(h.heap@[1]@.len()<=32000000);}
+    slice_step(h,m,s,f,b,bytes,19)
+}
+}
+impl H {
+verus! {
+// Both operations take two arguments. Equality can stop on the right
+// handle before consuming the left. Decimal output always takes a value.
+spec fn bit(&self)->u64 {
+    let s=self.stack@;
+    if self.heap@[s[s.len()-2] as int]@==self.heap@[s.last() as int]@ {1} else {0}
+}
+spec fn equal_pops(&self)->int {
+    if self.fuel<2 {0} else if self.fuel==2 || !self.good(self.stack@.last()) {1} else {2}
+}
+spec fn equal_result(&self,end:&H)->bool {
+    let s=self.stack@;
+    let x=s[s.len()-2];
+    let y=s.last();
+    let f=self.fuel;
+    let done=f>=4 && self.good(y) && self.good(x);
+    &&& self.env(end) && end.heap==self.heap
+    &&& end.fault==if f<2 {1u8} else if !self.good(y) {8u8} else if f==2 {1u8}
+        else if !self.good(x) {8u8} else if f==3 {1u8} else {0u8}
+    &&& end.fuel+(if f<2 {f as int}else if !self.good(y) || f==2 {2int}else if done {4int}else{3int})==f
+    &&& end.stack@==if done {s.take(s.len()-2).push(self.bit())} else {s.take(s.len()-self.equal_pops())}
+}
+spec fn print_pops(&self)->int {
+    if self.fuel<2 {0} else if self.fuel==2 {1} else {2}
+}
+spec fn printed(&self,end:&H)->bool {
+    let s=self.stack@;
+    let x=s[s.len()-2];
+    let y=s.last();
+    let f=self.fuel;
+    &&& self.files==end.files && self.budget==end.budget && self.pending==end.pending
+    &&& self.mode==end.mode && self.bytes==end.bytes && self.table==end.table
+    &&& end.fuel+(if f<3 {f as int}else{3int})==f
+    &&& end.stack@==s.take(s.len()-self.print_pops())
+    &&& end.fault==if f<3 {1u8} else if !self.good(x) {8u8}
+        else if 8*decimal(y).len()>self.memory {6u8} else {0u8}
+    &&& if f>=3 && self.good(x) {self.after_args(end).output(end,x,y)}
+        else {end.heap==self.heap && end.memory==self.memory}
+}
+}
+}
+verus! {
+spec fn equal_status(h:&H)->Answer {
+    let x=h.stack@[h.stack@.len()-2];
+    let y=h.stack@.last();
+    if h.fuel<2 {Err(DataFault::Take(Fault::Fuel))}
+    else if y>usize::MAX {Err(DataFault::Index)}
+    else if !h.good(y) {Err(DataFault::Handle(y))}
+    else if h.fuel==2 {Err(DataFault::Take(Fault::Fuel))}
+    else if x>usize::MAX {Err(DataFault::Host(BufferFault::Index))}
+    else if !h.good(x) {Err(DataFault::Host(BufferFault::Handle(x)))}
+    else if h.fuel==3 {Err(DataFault::Output(Fault::Fuel))}
+    else {Ok(())}
+}
+spec fn equal_tag(out:Answer)->u8 {
+    match out {
+        Ok(())=>0,
+        Err(DataFault::Take(Fault::Fuel)) | Err(DataFault::Output(Fault::Fuel))=>1,
+        Err(DataFault::Handle(_)) | Err(DataFault::Index) |
+        Err(DataFault::Host(BufferFault::Handle(_))) | Err(DataFault::Host(BufferFault::Index))=>8,
+        _=>255,
+    }
+}
+spec fn equal_aligned(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,s:Seq<ReplayWord>,t:Seq<ReplayWord>,left:usize,out:Answer)->bool {
+    let n=s.len()-2;
+    &&& h.equal_result(end) && same(end,next,t,left) && *next==*m
+    &&& out==equal_status(h) && end.fault==equal_tag(out)
+    &&& t==if out.is_ok(){s.take(n).push(ReplayWord{value:h.bit(),origin:None})}
+        else{s.take(s.len()-h.equal_pops())}
+}
+#[verifier::spinoff_prover]
+proof fn join_equal(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,s:Seq<ReplayWord>,t:Seq<ReplayWord>,
+        bytes:Seq<u8>,base:usize,f:usize,left:usize,out:Answer)
+    requires h.bounded(),same(h,m,s,f),base+2<=s.len(),h.equal_result(end),next.valid(),
+        procedure::buffer_transition(Kind::Op(20),bytes,m,next,base,s,t,f,left,out),
+    ensures equal_aligned(h,end,m,next,s,t,left,out),
+{
+    let op=Kind::Op(20);
+    let n=s.len()-2;
+    let x=s[n].value;
+    let y=s.last().value;
+    procedure::buffer_arity(op);
+    crate::audit_rules::buffer_rows();
+    assert(h.stack@[n]==x && h.stack@.last()==y);
+    if f>=3 && h.good(y) {
+        assert(procedure::can_invoke(op,procedure::PRIMITIVES@,m.words().len() as usize,base,s,f));
+        let r=choose |r:procedure::BufferResult| procedure::buffer_completion(op,bytes,m,next,s,t,f,left,r,out);
+        let args=s.subrange(n,s.len() as int);
+        assert(args[0].value==x && args[1].value==y);
+        assert(procedure::buffer_effect(op,bytes,m,next,args,r));
+        if h.good(x) {
+            assert(h.heap@[x as int]@==m.words()[x as int]@);
+            assert(h.heap@[y as int]@==m.words()[y as int]@);
+            assert(r==procedure::returned(h.bit()));
+        }
+    } else {
+        assert(!procedure::can_invoke(op,procedure::PRIMITIVES@,m.words().len() as usize,base,s,f));
+    }
+    assert(*next==*m);
+    assert(out==equal_status(h));
+    assert(left==end.fuel);
+    if out.is_ok() {
+        assert(t==s.take(n).push(ReplayWord{value:h.bit(),origin:None}));
+        assert(ext_equal(values(t),values(s).take(n).push(h.bit())));
+    } else {
+        let p=s.len()-h.equal_pops();
+        assert(t==s.take(p));
+        assert(ext_equal(values(t),values(s).take(p)));
+    }
+}
+fn equal_step(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,base:usize,bytes:&[u8],i:u64)->(result:Option<Answer>)
+    requires i==20,same(old(h),old(m),old(s)@,*old(f)),base+2<=old(s)@.len()<=16384,
+        old(h).mode==3,old(h).fault==0,old(h).table==0,
+    ensures result.is_some(),equal_aligned(old(h),final(h),old(m),final(m),old(s)@,final(s)@,*final(f),result.unwrap()),
+{
+    proof {valid(h,m,s@,*f);}
+    let _=h.op(i);
+    let out=buffer_step(Kind::Op(i as usize),bytes,m,s,base,f);
+    proof {join_equal(old(h),h,old(m),m,old(s)@,s@,bytes@,base,*old(f),*f,out.unwrap());}
+    out
+}
+}
+verus! {
+spec fn comparable(h:&H,m:&ReplayHeap,s:Seq<ReplayWord>,f:usize,b:usize,x:u64,y:u64)->bool {
+    &&& same(h,m,s,f) && b+2<=s.len()<=16384 && s.len()==h.stack@.len()
+    &&& h.mode==3 && h.fault==0 && h.table==0
+    &&& h.stack@[s.len()-2]==x && h.stack@[s.len()-1]==y
+}
+#[verifier::spinoff_prover]
+fn equal_two_ticks(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8],x:u64)->(r:Option<Answer>)
+    requires comparable(old(h),old(m),old(s)@,*old(f),b,x,0),*old(f)==2,
+    ensures r==Some(Err(DataFault::Handle(0))),final(h).fault==8,*final(f)==0,
+        final(s)@==old(s)@.take(old(s)@.len()-1),*final(m)==*old(m),
+{
+    equal_step(h,m,s,f,b,bytes,20)
+}
+#[verifier::spinoff_prover]
+fn left_after_right(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8],y:u64)->(r:Option<Answer>)
+    requires comparable(old(h),old(m),old(s)@,*old(f),b,0,y),*old(f)>=2,old(h).good(y),
+    ensures r==if *old(f)==2 {Some(Err(DataFault::Take(Fault::Fuel)))}else{Some(Err(DataFault::Host(BufferFault::Handle(0))))},
+        *final(f)+(if *old(f)==2 {2int}else{3int})==*old(f),*final(m)==*old(m),
+{
+    equal_step(h,m,s,f,b,bytes,20)
+}
+#[verifier::spinoff_prover]
+fn last_tick_missing(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8],x:u64,y:u64)->(r:Option<Answer>)
+    requires comparable(old(h),old(m),old(s)@,*old(f),b,x,y),*old(f)==3,old(h).good(x),old(h).good(y),
+    ensures r==Some(Err(DataFault::Output(Fault::Fuel))),final(h).fault==1,*final(f)==0,
+        final(s)@==old(s)@.take(old(s)@.len()-2),*final(m)==*old(m),
+{
+    equal_step(h,m,s,f,b,bytes,20)
+}
+#[verifier::spinoff_prover]
+fn same_handle(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8],x:u64)->(r:Option<Answer>)
+    requires comparable(old(h),old(m),old(s)@,*old(f),b,x,x),*old(f)>=4,old(h).good(x),
+    ensures r==Some(Ok(())),final(h).fault==0,*final(f)+4==*old(f),*final(m)==*old(m),
+        final(s)@==old(s)@.take(old(s)@.len()-2).push(ReplayWord{value:1,origin:None}),
+{
+    equal_step(h,m,s,f,b,bytes,20)
+}
+#[verifier::spinoff_prover]
+fn distinct_same(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8],x:u64,y:u64)->(r:Option<Answer>)
+    requires comparable(old(h),old(m),old(s)@,*old(f),b,x,y),*old(f)>=4,old(h).good(x),old(h).good(y),x!=y,
+        old(m).words()[x as int]@==old(m).words()[y as int]@,
+    ensures r==Some(Ok(())),final(h).fault==0,*final(f)+4==*old(f),*final(m)==*old(m),
+        final(s)@==old(s)@.take(old(s)@.len()-2).push(ReplayWord{value:1,origin:None}),
+{
+    proof {assert(h.heap@[x as int]@==m.words()[x as int]@);assert(h.heap@[y as int]@==m.words()[y as int]@);}
+    equal_step(h,m,s,f,b,bytes,20)
+}
+#[verifier::spinoff_prover]
+fn different_contents(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8],x:u64,y:u64)->(r:Option<Answer>)
+    requires comparable(old(h),old(m),old(s)@,*old(f),b,x,y),*old(f)>=4,old(h).good(x),old(h).good(y),
+        old(m).words()[x as int]@!=old(m).words()[y as int]@,
+    ensures r==Some(Ok(())),final(h).fault==0,*final(f)+4==*old(f),*final(m)==*old(m),
+        final(s)@==old(s)@.take(old(s)@.len()-2).push(ReplayWord{value:0,origin:None}),
+{
+    proof {assert(h.heap@[x as int]@==m.words()[x as int]@);assert(h.heap@[y as int]@==m.words()[y as int]@);}
+    equal_step(h,m,s,f,b,bytes,20)
+}
+}
+#[cfg(verus_keep_ghost)]
+use super::{ascii,decimal_law,MEMORY_BYTES,WORD_BYTES};
+verus! {
+spec fn print_status(h:&H)->Answer {
+    let x=h.stack@[h.stack@.len()-2];
+    let y=h.stack@.last();
+    if h.fuel<3 {Err(DataFault::Take(Fault::Fuel))}
+    else if x>usize::MAX {Err(DataFault::Host(BufferFault::Index))}
+    else if !h.good(x) {Err(DataFault::Host(BufferFault::Handle(x)))}
+    else if h.memory<8*decimal(y).len() {Err(DataFault::Host(BufferFault::Heap(HeapFault::Cells)))}
+    else {Ok(())}
+}
+spec fn print_tag(out:Answer)->u8 {
+    match out {
+        Ok(())=>0,
+        Err(DataFault::Take(Fault::Fuel))=>1,
+        Err(DataFault::Host(BufferFault::Handle(_))) | Err(DataFault::Host(BufferFault::Index))=>8,
+        Err(DataFault::Host(BufferFault::Heap(HeapFault::Cells)))=>6,
+        _=>255,
+    }
+}
+spec fn print_aligned(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,s:Seq<ReplayWord>,t:Seq<ReplayWord>,left:usize,out:Answer)->bool {
+    let x=h.stack@[h.stack@.len()-2];
+    let y=h.stack@.last();
+    &&& h.printed(end) && same(end,next,t,left)
+    &&& out==print_status(h) && end.fault==print_tag(out)
+    &&& t==s.take(s.len()-h.print_pops())
+    &&& if h.fuel>=3 && h.good(x) {m.decimal_effect(next,x as usize,y,out.is_ok())} else {*next==*m}
+}
+#[verifier::spinoff_prover]
+proof fn print_content(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,d:u64,y:u64,ok:bool)
+    requires matched(h,m),h.mode==3,h.good(d),h.after_args(end).output(end,d,y),next.valid(),
+        m.decimal_effect(next,d as usize,y,ok),
+    ensures ok==(end.fault==0),matched(end,next),
+{
+    crate::buffer_rules::replay_limits();
+    let free=MEMORY_BYTES/WORD_BYTES-m.used();
+    let k=end.view_cells(d).len()-h.view_cells(d).len();
+    let prefix=if decimal(y).len()<=free {decimal(y).len() as int} else {free};
+    if k<decimal(y).len() {
+        assert(end.memory<8);
+        assert(k==free);
+    }
+    assert(k==prefix);
+    assert(h.heap@[d as int]@==m.words()[d as int]@);
+    assert(end.heap@[d as int]@==next.words()[d as int]@);
+    assert forall|i:int| 0<=i<next.words().len() implies #[trigger] end.heap@[i]@==next.words()[i]@ by {
+        if i!=d {
+            assert(next.words()[i]==m.words()[i]);
+            assert(end.heap@[i]==h.heap@[i]);
+        }
+    }
+}
+#[verifier::spinoff_prover]
+proof fn join_print(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,s:Seq<ReplayWord>,t:Seq<ReplayWord>,
+        bytes:Seq<u8>,base:usize,f:usize,left:usize,out:Answer)
+    requires h.bounded(),same(h,m,s,f),base+2<=s.len(),h.printed(end),next.valid(),
+        procedure::buffer_transition(Kind::Op(21),bytes,m,next,base,s,t,f,left,out),
+    ensures print_aligned(h,end,m,next,s,t,left,out),
+{
+    let op=Kind::Op(21);
+    let n=s.len()-2;
+    let x=s[n].value;
+    let y=s.last().value;
+    procedure::buffer_arity(op);
+    crate::audit_rules::buffer_rows();
+    assert(h.stack@[n]==x && h.stack@.last()==y);
+    if f>=3 {
+        assert(procedure::can_invoke(op,procedure::PRIMITIVES@,m.words().len() as usize,base,s,f));
+        let r=choose |r:procedure::BufferResult| procedure::buffer_completion(op,bytes,m,next,s,t,f,left,r,out);
+        let args=s.subrange(n,s.len() as int);
+        assert(args[0].value==x && args[1].value==y);
+        assert(procedure::buffer_effect(op,bytes,m,next,args,r));
+        if h.good(x) {
+            assert(m.decimal_effect(next,x as usize,y,r.is_ok()));
+            print_content(h,end,m,next,x,y,r.is_ok());
+        } else {
+            assert(*m==*next);
+        }
+    } else {
+        assert(!procedure::can_invoke(op,procedure::PRIMITIVES@,m.words().len() as usize,base,s,f));
+        assert(*m==*next);
+    }
+    assert(out==print_status(h));
+    assert(left==end.fuel);
+    let p=s.len()-h.print_pops();
+    assert(t==s.take(p));
+    assert(ext_equal(values(t),values(s).take(p)));
+}
+fn print_step(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,base:usize,bytes:&[u8],i:u64)->(result:Option<Answer>)
+    requires i==21,same(old(h),old(m),old(s)@,*old(f)),base+2<=old(s)@.len()<=16384,
+        old(h).mode==3,old(h).fault==0,old(h).table==0,
+    ensures result.is_some(),print_aligned(old(h),final(h),old(m),final(m),old(s)@,final(s)@,*final(f),result.unwrap()),
+{
+    proof {valid(h,m,s@,*f);}
+    let _=h.op(i);
+    let out=buffer_step(Kind::Op(i as usize),bytes,m,s,base,f);
+    proof {join_print(old(h),h,old(m),m,old(s)@,s@,bytes@,base,*old(f),*f,out.unwrap());}
+    out
+}
+}
+verus! {
+spec fn at_pair(h:&H,m:&ReplayHeap,s:Seq<ReplayWord>,f:usize,b:usize,x:u64,y:u64)->bool {
+    &&& same(h,m,s,f) && b+2<=s.len()<=16384 && s.len()==h.stack@.len()
+    &&& h.mode==3 && h.fault==0 && h.table==0
+    &&& h.stack@[s.len()-2]==x && h.stack@[s.len()-1]==y
+}
+#[verifier::spinoff_prover]
+fn print_two_ticks(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8],x:u64,y:u64)->(r:Option<Answer>)
+    requires at_pair(old(h),old(m),old(s)@,*old(f),b,x,y),*old(f)==2,
+    ensures r==Some(Err(DataFault::Take(Fault::Fuel))),final(h).fault==1,*final(f)==0,
+        final(s)@==old(s)@.take(old(s)@.len()-1),final(h).heap==old(h).heap,final(h).memory==old(h).memory,
+{
+    print_step(h,m,s,f,b,bytes,21)
+}
+#[verifier::spinoff_prover]
+fn no_target(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8],y:u64)->(r:Option<Answer>)
+    requires at_pair(old(h),old(m),old(s)@,*old(f),b,0,y),*old(f)>=3,
+    ensures r==Some(Err(DataFault::Host(BufferFault::Handle(0)))),final(h).fault==8,
+        *final(f)+3==*old(f),final(s)@==old(s)@.take(old(s)@.len()-2),
+        final(h).heap==old(h).heap,final(h).memory==old(h).memory,
+{
+    print_step(h,m,s,f,b,bytes,21)
+}
+#[verifier::spinoff_prover]
+fn partial_105(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8])->(r:Option<Answer>)
+    requires at_pair(old(h),old(m),old(s)@,*old(f),b,1,105),*old(f)>=3,
+        old(h).good(1),old(h).memory==16,
+    ensures r==Some(Err(DataFault::Host(BufferFault::Heap(HeapFault::Cells)))),
+        final(h).fault==6,*final(f)+3==*old(f),final(s)@==old(s)@.take(old(s)@.len()-2),
+        final(h).memory==0,final(m).used()==old(m).used()+2,
+        final(h).heap@[1]@==old(h).heap@[1]@+seq![49u64,48u64],
+        final(m).words()[1]@==final(h).heap@[1]@,
+{
+    let r=print_step(h,m,s,f,b,bytes,21);
+    proof {
+        assert(decimal(1)==seq![49u8]);
+        assert(decimal(10)==decimal(1).push(48u8));
+        assert(decimal(105)==decimal(10).push(53u8));
+        assert(decimal(105).len()==3);
+        assert(old(h).after_args(h).output(h,1,105));
+        assert(h.heap@[1]@.len()==old(h).heap@[1]@.len()+2);
+        assert(decimal(105)[0]==49 && decimal(105)[1]==48);
+        assert(ext_equal(ascii(105,2),seq![49u64,48u64]));
+        assert(h.heap@[1]@==m.words()[1]@);
+    }
+    r
+}
+#[verifier::spinoff_prover]
+fn zero_input(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8])->(r:Option<Answer>)
+    requires at_pair(old(h),old(m),old(s)@,*old(f),b,1,0),*old(f)>=3,
+        old(h).good(1),old(h).memory==8,
+    ensures r==Some(Ok(())),final(h).fault==0,*final(f)+3==*old(f),final(m).used()==old(m).used()+1,
+        final(h).heap@[1]@==old(h).heap@[1]@+seq![48u64],final(h).memory==0,
+{
+    let r=print_step(h,m,s,f,b,bytes,21);
+    proof {
+        decimal_law(0);
+        assert(old(h).after_args(h).output(h,1,0));
+        assert(h.heap@[1]@.len()==old(h).heap@[1]@.len()+1);
+        assert(ext_equal(ascii(0,1),seq![48u64]));
+    }
+    r
+}
+#[verifier::spinoff_prover]
+proof fn max_length()
+    ensures decimal(u64::MAX).len()==20
+{
+    assert(decimal(1).len()==1);
+    assert(decimal(18446744073709551615).len()==decimal(1844674407370955161).len()+1);
+    assert(decimal(1844674407370955161).len()==decimal(184467440737095516).len()+1);
+    assert(decimal(184467440737095516).len()==decimal(18446744073709551).len()+1);
+    assert(decimal(18446744073709551).len()==decimal(1844674407370955).len()+1);
+    assert(decimal(1844674407370955).len()==decimal(184467440737095).len()+1);
+    assert(decimal(184467440737095).len()==decimal(18446744073709).len()+1);
+    assert(decimal(18446744073709).len()==decimal(1844674407370).len()+1);
+    assert(decimal(1844674407370).len()==decimal(184467440737).len()+1);
+    assert(decimal(184467440737).len()==decimal(18446744073).len()+1);
+    assert(decimal(18446744073).len()==decimal(1844674407).len()+1);
+    assert(decimal(1844674407).len()==decimal(184467440).len()+1);
+    assert(decimal(184467440).len()==decimal(18446744).len()+1);
+    assert(decimal(18446744).len()==decimal(1844674).len()+1);
+    assert(decimal(1844674).len()==decimal(184467).len()+1);
+    assert(decimal(184467).len()==decimal(18446).len()+1);
+    assert(decimal(18446).len()==decimal(1844).len()+1);
+    assert(decimal(1844).len()==decimal(184).len()+1);
+    assert(decimal(184).len()==decimal(18).len()+1);
+    assert(decimal(18).len()==decimal(1).len()+1);
+}
+#[verifier::spinoff_prover]
+fn maximum_input(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8])->(r:Option<Answer>)
+    requires at_pair(old(h),old(m),old(s)@,*old(f),b,1,u64::MAX),*old(f)>=3,
+        old(h).good(1),old(h).memory==160,
+    ensures r==Some(Ok(())),final(h).fault==0,*final(f)+3==*old(f),final(m).used()==old(m).used()+20,
+        final(h).heap@[1]@==old(h).heap@[1]@+ascii(u64::MAX,20),final(h).memory==0,
+        crate::business_render::decimal_value(decimal(u64::MAX))==u64::MAX,
+{
+    let r=print_step(h,m,s,f,b,bytes,21);
+    proof {
+        max_length();
+        decimal_law(u64::MAX);
+        assert(old(h).after_args(h).output(h,1,u64::MAX));
+        assert(h.heap@[1]@.len()==old(h).heap@[1]@.len()+20);
+    }
+    r
+}
+}
+mod literal {
+use super::*;
+// For a validated literal range the physical and replay calls use the same bytes.
+impl H {
+verus! {
+pub(super) open spec fn text_result(&self,l:Seq<u8>,end:&H)->bool {
+    let paid=8*l.len()<=self.memory;
+    let made=paid && self.heap@.len()<=2000000;
+    &&& end.files==self.files && end.name==self.name && end.budget==self.budget
+    &&& end.pending==self.pending && end.table==self.table && end.mode==self.mode && end.bytes==self.bytes
+    &&& end.memory as int==if paid {self.memory-8*l.len()}else{self.memory as int}
+    &&& end.fault==if !paid {6u8} else if !made {7u8} else if self.fuel==0 {1u8}
+        else if self.stack@.len()==16384 {2u8} else {0u8}
+    &&& end.fuel as int==if made && self.fuel>0 {self.fuel-1}else{self.fuel as int}
+    &&& if made {
+        &&& end.heap@.len()==self.heap@.len()+1
+        &&& end.heap@[self.heap@.len() as int]@==Seq::new(l.len(),|i:int|l[i] as u64)
+        &&& forall |i:int| 0<=i<self.heap@.len() ==> #[trigger] end.heap@[i]==self.heap@[i]
+    }else{end.heap@==self.heap@}
+    &&& end.stack@==if end.fault==0 {self.stack@.push(self.heap@.len() as u64)}else{self.stack@}
+}
+}
+}
+verus! {
+pub(super) open spec fn text_status(h:&H,n:nat)->Answer {
+    if h.memory<8*n {Err(DataFault::Host(BufferFault::Heap(HeapFault::Cells)))}
+    else if h.heap@.len()>2000000 {Err(DataFault::Host(BufferFault::Heap(HeapFault::Handles)))}
+    else if h.fuel==0 {Err(DataFault::Output(Fault::Fuel))}
+    else if h.stack@.len()==16384 {Err(DataFault::Output(Fault::Stack))}
+    else {Ok(())}
+}
+pub(super) open spec fn text_done(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,s:Seq<ReplayWord>,t:Seq<ReplayWord>,left:usize,out:Answer,l:Seq<u8>)->bool {
+    let paid=8*l.len()<=h.memory;
+    let made=paid && m.words().len()<=2000000;
+    &&& h.text_result(l,end)
+    &&& out==text_status(h,l.len()) && end.fault==projected(out)
+    &&& same(end,next,t,left)
+    &&& next.used()==m.used()+if paid {l.len() as int}else{0int}
+    &&& next.active()==m.active()+if made {l.len() as int}else{0int}
+    &&& next.high()==if next.active()>m.high(){next.active()}else{m.high()}
+    &&& t==if out.is_ok() {s.push(ReplayWord{value:m.words().len() as u64,origin:None})}else{s}
+    &&& next.words().len()==m.words().len()+if made {1int}else{0int}
+}
+#[verifier::spinoff_prover]
+proof fn text_heap_agrees(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,a:Result<usize,HeapFault>,l:Seq<u8>)
+    requires h.admissible(),matched(h,m),h.text_result(l,end),next.valid(),m.allocate_effect(next,l,a),
+    ensures matched(end,next),
+        next.used()==m.used()+if 8*l.len()<=h.memory {l.len() as int}else{0int},
+        next.active()==m.active()+if 8*l.len()<=h.memory && m.words().len()<=2000000 {l.len() as int}else{0int},
+        next.high()==if next.active()>m.high(){next.active()}else{m.high()},
+        a==if 8*l.len()>h.memory {Err(HeapFault::Cells)} else if m.words().len()<=2000000
+            {Ok(m.words().len() as usize)}else{Err(HeapFault::Handles)},
+{
+    crate::buffer_rules::replay_limits();
+    if 8*l.len()>h.memory {
+        assert(a==Err(HeapFault::Cells));
+    }else if m.words().len()<=2000000 {
+        if let Err(e)=a { match e { HeapFault::Cells=>{},HeapFault::Range=>{},HeapFault::Handles=>{} } assert(false); }
+        assert(a.is_ok());
+        assert forall |i:int| 0<=i<next.words().len() implies #[trigger] end.heap@[i]@==next.words()[i]@ by {
+            if i<m.words().len() {
+                assert(h.heap@[i]@==m.words()[i]@);
+                assert(next.words()[i]==m.words()[i]);
+                assert(end.heap@[i]==h.heap@[i]);
+            } else {
+                assert(i==m.words().len());
+                assert(ext_equal(end.heap@[i]@,next.words()[i]@));
+            }
+        }
+    } else {
+        assert(a==Err(HeapFault::Handles));
+    }
+}
+#[verifier::spinoff_prover]
+pub(super) proof fn text_join(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,s:Seq<ReplayWord>,t:Seq<ReplayWord>,
+              bytes:Seq<u8>,start:usize,stop:usize,base:usize,f:usize,left:usize,out:Answer)
+    requires h.admissible(),same(h,m,s,f),base<=s.len(),start<=stop<=bytes.len(),
+        h.text_result(bytes.subrange(start as int,stop as int),end),next.valid(),
+        procedure::buffer_transition(Kind::Text{start,end:stop},bytes,m,next,base,s,t,f,left,out),
+    ensures text_done(h,end,m,next,s,t,left,out,bytes.subrange(start as int,stop as int)),
+{
+    let k=Kind::Text{start,end:stop};
+    let l=bytes.subrange(start as int,stop as int);
+    procedure::buffer_arity(k);
+    assert(ext_equal(s.take(s.len() as int),s));
+    assert(procedure::can_invoke(k,procedure::PRIMITIVES@,m.words().len() as usize,base,s,f));
+    let r=choose |r:procedure::BufferResult| procedure::buffer_completion(k,bytes,m,next,s,t,f,left,r,out);
+    assert(procedure::buffer_effect(k,bytes,m,next,s.subrange(s.len() as int,s.len() as int),r));
+    let a=choose |a:Result<usize,HeapFault>| #[trigger] procedure::issued(a)==r && m.allocate_effect(next,l,a);
+    text_heap_agrees(h,end,m,next,a,l);
+    if 8*l.len()<=h.memory && m.words().len()<=2000000 {
+        assert(r==procedure::returned(m.words().len() as u64));
+    }
+    assert(out==text_status(h,l.len()));
+    assert(t==if out.is_ok(){s.push(ReplayWord{value:m.words().len() as u64,origin:None})}else{s});
+    if out.is_ok() {assert(ext_equal(values(t),values(s).push(m.words().len() as u64)));}
+}
+#[verifier::spinoff_prover]
+fn text_step(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,base:usize,
+        bytes:&[u8],start:usize,stop:usize)->(result:Option<Answer>)
+    requires old(h).admissible(),same(old(h),old(m),old(s)@,*old(f)),base<=old(s)@.len(),
+        start<=stop<=bytes.len(),stop-start<=524288,
+    ensures result.is_some(),text_done(old(h),final(h),old(m),final(m),old(s)@,final(s)@,*final(f),
+        result.unwrap(),bytes@.subrange(start as int,stop as int)),
+{
+    let _=h.text(&bytes[start..stop]);
+    let out=buffer_step(Kind::Text{start,end:stop},bytes,m,s,base,f);
+    proof {text_join(old(h),h,old(m),m,old(s)@,s@,bytes@,start,stop,base,*old(f),*f,out.unwrap());}
+    out
+}
+
+#[verifier::spinoff_prover]
+proof fn text_limits(q:&H,r:&H,l:Seq<u8>)
+    requires q.admissible(),q.text_result(l,r),
+    ensures
+        l.len()==0 && q.heap@.len()<=2000000 ==> r.memory==q.memory
+            && r.heap@.len()==q.heap@.len()+1 && r.heap@[q.heap@.len() as int]@.len()==0,
+        q.memory<8*l.len() ==> r.fault==6 && r.memory==q.memory && r.fuel==q.fuel,
+        q.memory==8*l.len() && q.heap@.len()==2000001 ==> r.fault==7
+            && r.memory==0 && r.fuel==q.fuel && r.heap@==q.heap@,
+        q.memory==8*l.len() && q.heap@.len()<=2000000 && q.fuel==0 ==>
+            r.memory==0 && r.fault==1 && r.stack@==q.stack@ && r.heap@.len()==q.heap@.len()+1,
+        q.memory>=8*l.len() && q.heap@.len()==2000000 && q.fuel==1 && q.stack@.len()==16384 ==>
+            r.fault==2 && r.fuel==0 && r.stack@==q.stack@ && r.heap@.len()==2000001,
+{}
+}
+}
+
+verus! {
+// Same mode, input, heap, operand stack, fuel and output state before a
+// user statement. In particular saving a file is visible to the next op.
+spec fn state_linked(h:&H,q:RowPoint)->bool {
+    &&& input(h,q)
+    &&& h.files.view()==q.files && save::valid_files(q.files,h.budget)
+}
+spec fn route(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath)->bool {
+    &&& path.start.initial(fs,bytes,path.budget) && path.start.starts(fs,path.v,path.seg)
+    &&& record_run(fs,bytes,path.v,path.seg) && render::indexed(fs,bytes,files)
+}
+}
+
+#[path = "relay.rs"]
+pub(super) mod relay;
+
+// The host wrapper supplies empty standard-library values. The one
+// sentinel word vector is present before the first call to fresh.
+mod startup {
+use super::*;
+use crate::procedure::{Function, ReplayStart, ReplayOutputs, FinishFault};
+use crate::scalar_closure::{ReplaySegment, Seal};
+
+// Begin run constructor
+#[cfg_attr(verus_keep_ghost, verus_spec(h => ensures h.launch_initial(),h.fuel==0,h.memory==0,h.budget==0,))]
+fn start_machine()->H{
+let mut heap=Vec::new();
+heap.push(Vec::new());
+H{
+mode: 0,
+fuel: 0,
+memory: 0,
+budget: 0,
+table: 0,
+stack: Vec::new(),
+heap: heap,
+bytes: [Vec::new(),Vec::new()],
+pending: Vec::new(),
+name: Vec::new(),
+files: ReplayOutputs{rust:None,nodes:None},
+fault: 0,
+}
+}
+// End run constructor
+
+verus! {
+// No entry state is supplied for the generated machine. Compare the result
+// of actually running its startup with any successful replay initialization
+// for these same bytes. Slot zero is the sentinel on both sides.
+#[verifier::spinoff_prover]
+pub(super) fn start_self(fs:&[Function], source:&[u8], Ghost(root):Ghost<ReplayStart>) -> (h:H)
+    requires source@.len() <= 524288, root.initial(fs@,source@,500000000),
+    ensures h.boot_loaded(source@), h.ready(),
+        same(&h,&root.heap,root.stack@,root.fuel),
+        h.files.view()==root.files.view(), h.budget==50331648,
+{
+    let mut machine=start_machine();
+    machine.launch_self(source);
+    proof {
+        assert(ext_equal(values(root.stack@),machine.stack@));
+        assert forall |i:int| 0<=i<root.heap.words().len() implies
+            #[trigger] machine.heap@[i]@==root.heap.words()[i]@ by {
+            if i!=1 {
+                assert(machine.heap@[i]@.len()==0 && root.heap.words()[i]@.len()==0);
+                assert(ext_equal(machine.heap@[i]@,root.heap.words()[i]@));
+            }
+        }
+        assert forall |i:int| 0<=i<machine.heap@.len() implies
+            #[trigger] machine.heap@[i]@.len()<=usize::MAX by {
+            if i==1 { assert(machine.heap@[1]@.len()==source@.len()); }
+        }
+    }
+    machine
+}
+
+// The caller must still establish that the user's code returns the same
+// stack and files. The generated machine has no seal operation. A failed
+// seal in replay cannot justify accepting a generated result.
+#[verifier::spinoff_prover]
+fn return_self(h:&mut H, end:&ReplayStart, prior:&ReplaySegment,
+    result: &Result<Option<Seal>,FinishFault>) -> (request:bool)
+    requires
+        old(h).mode==3, old(h).fault==0,
+        same(old(h),&end.heap,end.stack@,end.fuel),
+        old(h).files.view()==end.files.view(),
+        procedure::completed(end.stack@,prior,&end.segment,*result),
+    ensures
+        request == ((end.files.rust.is_some() || end.files.nodes.is_some()) &&
+            end.stack@.len()==1 && end.stack@[0].value==0),
+        result.is_ok() ==> request == (end.files.rust.is_some() || end.files.nodes.is_some()),
+        matches!(*result,Err(FinishFault::Stack) | Err(FinishFault::Nonzero(_))) ==> !request,
+        final(h).fault == if request { 0u8 } else { 25u8 },
+        request ==> final(h).stack@.len()==0,
+        final(h).files.view()==end.files.view(),final(h).fuel==end.fuel,
+{
+    h.launch_self_return()
+}
+}
+}
+
+impl H {
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0, ensures old(self).env(final(self)),final(self).heap==old(self).heap,final(self).heap@==old(self).heap@,final(self).memory==old(self).memory,final(self).fault==(if old(self).fuel==0 {1u8}else{0u8}),final(self).fuel as int==if old(self).fuel==0 {0int}else{old(self).fuel-1},final(self).stack@==old(self).stack@,out==0,))]
+pub(super)
 fn tick(&mut self,)->u64{
 let s0=self.fuel;
 let s1=0u64;
@@ -52,7 +2648,7 @@ let a=s0;let b=s1;let s0=a.wrapping_sub(b);
 let a=s0;self.fuel=a;
 let s0=0u64;
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0,old(self).stack@.len()<=16384, ensures final(self).fault==(if old(self).fuel==0 {1u8} else if old(self).stack@.len()==16384 {2u8}else{0u8}),final(self).fuel as int==if old(self).fuel==0 {0int}else{old(self).fuel-1},final(self).stack@==(if final(self).fault==0 {old(self).stack@.push(r0)}else{old(self).stack@}),out==0,))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0,old(self).stack@.len()<=16384, ensures old(self).env(final(self)),final(self).heap==old(self).heap,final(self).heap@==old(self).heap@,final(self).memory==old(self).memory,final(self).fault==(if old(self).fuel==0 {1u8} else if old(self).stack@.len()==16384 {2u8}else{0u8}),final(self).fuel as int==if old(self).fuel==0 {0int}else{old(self).fuel-1},final(self).stack@==(if final(self).fault==0 {old(self).stack@.push(r0)}else{old(self).stack@}),out==0,))]
 fn p(&mut self,mut r0:u64,)->u64{
 let s0=self.tick();
 if self.fault!=0 {return 0;}
@@ -69,7 +2665,7 @@ let s0=r0;
 let a=s0;self.stack.push(a);
 let s0=0u64;
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0, ensures final(self).fault==(if old(self).fuel==0 {1u8} else if old(self).stack@.len()==0 {3u8}else{0u8}),final(self).fuel as int==if old(self).fuel==0 {0int}else{old(self).fuel-1},final(self).fault==0 ==> out==old(self).stack@.last(),final(self).stack@==(if final(self).fault==0 {old(self).stack@.drop_last()}else{old(self).stack@}),))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0, ensures old(self).env(final(self)),final(self).heap==old(self).heap,final(self).heap@==old(self).heap@,final(self).memory==old(self).memory,final(self).fault==(if old(self).fuel==0 {1u8} else if old(self).stack@.len()==0 {3u8}else{0u8}),final(self).fuel as int==if old(self).fuel==0 {0int}else{old(self).fuel-1},final(self).fault==0 ==> out==old(self).stack@.last(),final(self).stack@==(if final(self).fault==0 {old(self).stack@.drop_last()}else{old(self).stack@}),))]
 fn take(&mut self,)->u64{
 let s0=self.tick();
 if self.fault!=0 {return 0;}
@@ -82,7 +2678,7 @@ if s0!=0{
 }
 let s0=self.stack.pop().unwrap();
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<12, old(self).fault==0, ensures final(self).fault==(if (r0==3 || r0==4) && r2==0 {4u8}else{0u8}),final(self).fault==0 ==> word_result(r0 as usize,r1,r2,out),final(self).stack@==old(self).stack@,final(self).fuel==old(self).fuel,))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<12, old(self).fault==0, ensures old(self).env(final(self)),final(self).heap==old(self).heap,final(self).heap@==old(self).heap@,final(self).memory==old(self).memory,final(self).fault==(if (r0==3 || r0==4) && r2==0 {4u8}else{0u8}),final(self).fault==0 ==> word_result(r0 as usize,r1,r2,out),final(self).stack@==old(self).stack@,final(self).fuel==old(self).fuel,))]
 fn binary(&mut self,mut r0:u64,mut r1:u64,mut r2:u64,)->u64{
 let s0=r0;
 let s1=0u64;
@@ -202,8 +2798,82 @@ let s0=r1;
 let s1=r2;
 let a=s0;let b=s1;let s0=if a<b {1u64}else{0u64};
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<12,old(self).fault==0,old(self).stack@.len()<=16384,ensures effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),final(self).fault==0 ==> out==0,))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).admissible(), ensures old(self).env(final(self)),final(self).memory==old(self).memory,final(self).fuel==old(self).fuel, final(self).stack@==old(self).stack@, if old(self).heap@.len() > 2000000 { final(self).fault==7 && final(self).heap@==old(self).heap@ }else{ final(self).fault==0 && out as int==old(self).heap@.len() && old(self).empty_added(final(self)) }, ))]
+pub(super)
+fn fresh(&mut self,)->u64{
+let mut r0=0u64;
+let s0=self.heap.len() as u64;
+r0=s0;
+let s0=2000000u64;
+let s1=r0;
+let a=s0;let b=s1;let s0=if a<b {1u64}else{0u64};
+if s0!=0{
+{self.fault=7;return 0;}
+}
+self.heap.push(Vec::new());
+let s0=r0;
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).admissible(), l@.len()<=524288, ensures old(self).text_result(l@,final(self)),out==0,))]
+fn text(&mut self,l:&[u8],)->u64{
+let mut r0=0u64;
+let s0=l.len() as u64;
+let s1=8u64;
+let a=s0;let b=s1;let s0=a.wrapping_mul(b);
+let s0=self.charge(s0,);
+if self.fault!=0 {return 0;}
+let a=s0;let _=a;
+let s0=self.fresh();
+if self.fault!=0 {return 0;}
+r0=s0;
+let s0=r0;
+let a=s0;crate::buffer_rules::append_bytes(&mut self.heap[a as usize],l);
+let s0=r0;
+let s0=self.p(s0,);
+let a=s0;let _=a;
+let s0=0u64;
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).ready() || old(self).ordinary_len_input(),old(self).stack@.len()>0, ensures old(self).env(final(self)), final(self).heap==old(self).heap,final(self).heap@==old(self).heap@, final(self).fault==(if old(self).fuel==0 {1u8} else if old(self).good(old(self).stack@.last()) {0u8} else {8u8}), final(self).fuel as int==if old(self).fuel==0 {0int}else{old(self).fuel-1}, final(self).fault==0 ==> out==old(self).stack@.last() && old(self).valid(out), final(self).stack@==(if old(self).fuel==0 {old(self).stack@}else{old(self).stack@.drop_last()}), ))]
+fn handle(&mut self,)->u64{
+let mut r0=0u64;
+let s0=self.take();
+if self.fault!=0 {return 0;}
+r0=s0;
+let s0=r0;
+let s1=0u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+let s1=r0;
+let s2=self.heap.len() as u64;
+let a=s1;let b=s2;let s1=if a<b {1u64}else{0u64};
+let s2=0u64;
+let a=s1;let b=s2;let s1=if a==b {1u64}else{0u64};
+let a=s0;let b=s1;let s0=a|b;
+proof! { assert((s0!=0)==(a!=0 || b!=0)) by(bit_vector) requires s0==a|b; }
+if s0!=0{
+{self.fault=8;return 0;}
+}
+let s0=r0;
+let s1=2u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+let s1=self.table;
+let s2=0u64;
+let a=s1;let b=s2;let s1=if a==b {1u64}else{0u64};
+let s2=0u64;
+let a=s1;let b=s2;let s1=if a==b {1u64}else{0u64};
+let a=s0;let b=s1;let s0=a&b;
+proof! { assert(s0==0) by(bit_vector) requires b==0,s0==a&b; }
+if s0!=0{
+let s0=self.table;
+let s1=r0;
+#[cfg(verus_keep_ghost)] let s0={proof!{assert(false);}0u64};#[cfg(not(verus_keep_ghost))] let s0=self.read_into(s0,s1,);
+let a=s0;let _=a;
+let s0=0u64;
+let a=s0;self.table=a;
+}
+let s0=r0;
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<=27,25<=r0<=26 ==> 4<=old(self).stack@.len(),r0==24 ==> old(self).save_ready(),r0==23 ==> old(self).ready() && 0<old(self).stack@.len(),r0==19 ==> old(self).bounded() && 3<=old(self).stack@.len(),16<=r0<=21 ==> 2<=old(self).stack@.len() && (old(self).bounded() || (r0==16 && old(self).ordinary_word_append_input())),13<=r0<=15 ==> arity(r0)<=old(self).stack@.len() && (old(self).ready() || (r0==13 && old(self).ordinary_len_input() && 3<=old(self).fuel)),old(self).fault==0,old(self).stack@.len()<=16384,r0==12 ==> old(self).admissible(),ensures r0==27 ==> old(self).read_mode(final(self)),25<=r0<=26 ==> old(self).changed(final(self),r0),r0==24 ==> old(self).stored(final(self)),r0==23 ==> old(self).halted(final(self)),r0==22 ==> old(self).dropped(final(self)),r0==21 ==> old(self).printed(final(self)),r0==20 ==> old(self).equal_result(final(self)),r0==19 ==> old(self).sliced(final(self)),16<=r0<=18 ==> old(self).edit_result(final(self),r0),r0<=15 ==> old(self).env(final(self)),13<=r0<=15 && old(self).ready() ==> old(self).ran(final(self),r0),r0==13 && old(self).ordinary_len_input() ==> old(self).ordinary_len_read(final(self)),r0<12 ==> effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 && old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 ==> final(self).heap@==old(self).heap@ && final(self).memory==old(self).memory,r0==12 ==> old(self).op12(final(self)),out==0,))]
 fn op(&mut self,mut r0:u64,)->u64{
+proof! { parts(self.stack@); }
 let mut r1=0u64;
 let mut r2=0u64;
 let mut r3=0u64;
@@ -235,6 +2905,312 @@ let a=s0;let _=a;
 let s0=0u64;
 return s0;
 }
-{proof!{assert(false);}0u64}
+let s0=r0;
+let s1=12u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=self.fresh();
+if self.fault!=0 {return 0;}
+let s0=self.p(s0,);
+if self.fault!=0 {return 0;}
+let a=s0;let _=a;
+let s0=0u64;
+return s0;
 }
+let s0=r0;
+let s1=13u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=self.handle();
+if self.fault!=0 {return 0;}
+let s0=self.size(s0,);
+let s0=self.p(s0,);
+let a=s0;let _=a;
+let s0=0u64;
+return s0;
+}
+let s0=r0;
+let s1=14u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+let s1=r0;
+let s2=15u64;
+let a=s1;let b=s2;let s1=if a==b {1u64}else{0u64};
+let a=s0;let b=s1;let s0=a|b;
+proof! { assert((s0!=0)==(a!=0 || b!=0)) by(bit_vector) requires s0==a|b; }
+if s0!=0{
+let s0=r0;
+let s1=15u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=self.take();
+if self.fault!=0 {return 0;}
+r3=s0;
+}
+let s0=self.take();
+if self.fault!=0 {return 0;}
+r6=s0;
+let s0=self.handle();
+if self.fault!=0 {return 0;}
+r2=s0;
+let s0=r6;
+let s1=r2;
+let s1=self.size(s1,);
+let a=s0;let b=s1;let s0=if a<b {1u64}else{0u64};
+let s1=0u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+{self.fault=9;return 0;}
+}
+let s0=r0;
+let s1=15u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r2;
+let s1=r6;
+let s2=r3;
+let s0=self.replace(s0,s1,s2,);
+let a=s0;let _=a;
+}else{
+let s0=r2;
+let s1=r6;
+let s0=self.raw(s0,s1,);
+let s0=self.p(s0,);
+let a=s0;let _=a;
+}
+let s0=0u64;
+return s0;
+}
+let s0=r0;
+let s1=16u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=self.take();
+if self.fault!=0 {return 0;}
+r3=s0;
+let s0=self.handle();
+if self.fault!=0 {return 0;}
+let s1=r3;
+let s0=self.append(s0,s1,);
+let a=s0;let _=a;
+let s0=0u64;
+return s0;
+}
+let s0=r0;
+let s1=17u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=self.handle();
+if self.fault!=0 {return 0;}
+r2=s0;
+let s0=self.handle();
+if self.fault!=0 {return 0;}
+r1=s0;
+let s0=r2;
+let s0=self.stream(s0,);
+let s1=r1;
+let s1=self.stream(s1,);
+let s2=0u64;
+let a=s1;let b=s2;let s1=if a==b {1u64}else{0u64};
+let a=s0;let b=s1;let s0=a&b;
+proof! {assert(s0==0) by(bit_vector) requires a==0,s0==a&b;}
+if s0!=0{
+proof! { assert(false); }
+{self.fault=11;return 0;}
+}
+let s0=r1;
+let s1=r2;
+let s2=0u64;
+let s3=r2;
+let s3=self.size(s3,);
+let s0=self.copy(s0,s1,s2,s3,);
+let a=s0;let _=a;
+let s0=0u64;
+return s0;
+}
+let s0=r0;
+let s1=18u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=self.take();
+if self.fault!=0 {return 0;}
+r3=s0;
+let s0=self.handle();
+if self.fault!=0 {return 0;}
+let s1=r3;
+let s0=self.shorten(s0,s1,);
+let a=s0;let _=a;
+let s0=0u64;
+return s0;
+}
+let s0=r0;
+let s1=19u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=self.take();
+if self.fault!=0 {return 0;}
+r4=s0;
+let s0=self.take();
+if self.fault!=0 {return 0;}
+r3=s0;
+let s0=self.handle();
+if self.fault!=0 {return 0;}
+r2=s0;
+let s0=r2;
+let s0=self.size(s0,);
+let s1=r3;
+let s2=r4;
+let s0=self.valid_range(s0,s1,s2,);
+let s1=0u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+{self.fault=12;return 0;}
+}
+let s0=self.fresh();
+if self.fault!=0 {return 0;}
+r1=s0;
+let s0=r1;
+let s1=r2;
+let s2=r3;
+let s3=r4;
+proof! { assert(self.heap@[r2 as int]==old(self).heap@[r2 as int]); }
+let s0=self.copy(s0,s1,s2,s3,);
+proof! { assert(old(self).copied(self,r2,r3,r4)); assert((self.fault==0)==(old(self).memory>=8*r4)); }
+if self.fault!=0 {return 0;}
+let a=s0;let _=a;
+let s0=r1;
+let s0=self.p(s0,);
+let a=s0;let _=a;
+let s0=0u64;
+return s0;
+}
+let s0=r0;
+let s1=20u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=self.handle();
+if self.fault!=0 {return 0;}
+r2=s0;
+let s0=self.handle();
+if self.fault!=0 {return 0;}
+let s1=r2;
+let s0=self.equal(s0,s1,);
+let s0=self.p(s0,);
+let a=s0;let _=a;
+let s0=0u64;
+return s0;
+}
+let s0=r0;
+let s1=21u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=self.take();
+if self.fault!=0 {return 0;}
+r3=s0;
+let s0=self.handle();
+if self.fault!=0 {return 0;}
+let s1=r3;
+let s0=self.decimal(s0,s1,);
+proof! { let d=old(self).stack@[old(self).stack@.len()-2]; let y=old(self).stack@.last(); assert(old(self).after_args(self).output(self,d,y)); assert((self.fault==0)==(old(self).memory>=8*decimal(y).len())); }
+let a=s0;let _=a;
+let s0=0u64;
+return s0;
+}
+let s0=r0;
+let s1=22u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=self.take();
+if self.fault!=0 {return 0;}
+let a=s0;let _=a;
+let s0=0u64;
+return s0;
+}
+let s0=r0;
+let s1=23u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=self.handle();
+if self.fault!=0 {return 0;}
+let s0=self.pack(s0,);
+if self.fault!=0 {return 0;}
+let a=s0;let _=a;
+{self.fault=23;return 0;}
+}
+let s0=r0;
+let s1=24u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=self.handle();
+if self.fault!=0 {return 0;}
+let s0=self.save_file(s0,);
+if self.fault!=0 {return 0;}
+let a=s0;let _=a;
+let s0=0u64;
+return s0;
+}
+let s0=r0;
+let s1=25u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+let s1=r0;
+let s2=26u64;
+let a=s1;let b=s2;let s1=if a==b {1u64}else{0u64};
+let a=s0;let b=s1;let s0=a|b;
+proof! {assert((s0!=0)==(a!=0||b!=0)) by(bit_vector) requires s0==a|b;}
+if s0!=0{
+let s0=self.take();
+if self.fault!=0 {return 0;}
+r5=s0;
+let s0=self.take();
+if self.fault!=0 {return 0;}
+r4=s0;
+let s0=self.take();
+if self.fault!=0 {return 0;}
+r3=s0;
+let s0=self.take();
+if self.fault!=0 {return 0;}
+r6=s0;
+proof! {let s=old(self).stack@;assert(ext_equal(self.stack@,s.take(s.len()-4)));}
+let s0=r0;
+let s1=25u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r6;
+let s1=r3;
+let s2=r4;
+let s3=r5;
+let a=s0;let b=s1;let c=s2;let d=s3;let s0=m_eval(a,b,c,d);
+r7=s0;
+}else{
+let s0=r6;
+let s1=r3;
+let s2=r4;
+let s3=r5;
+let a=s0;let b=s1;let c=s2;let d=s3;let s0=m_valid(a,b,c,d);
+r7=s0;
+}
+let s0=r7;
+proof! {assert(raw::accepts(r0,old(self).stack@,r7));}
+let s0=self.p(s0,);
+let a=s0;let _=a;
+let s0=0u64;
+return s0;
+}
+let s0=r0;
+let s1=27u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=self.mode;
+let s0=self.p(s0,);
+let a=s0;let _=a;
+let s0=0u64;
+return s0;
+}
+let s0=27u64;
+let s1=r0;
+let a=s0;let b=s1;let s0=if a<b {1u64}else{0u64};
+if s0!=0{
+{self.fault=14;return 0;}
+}
+let s0=0u64;
+s0}
 }
