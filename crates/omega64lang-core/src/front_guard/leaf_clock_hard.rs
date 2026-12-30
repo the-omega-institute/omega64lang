@@ -3406,34 +3406,15 @@ proof fn ordinary_slot_child_context(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<R
     }
 }
 
-/// The decoded child graph permits a buffer instruction only when its
-/// next instruction fails before dispatch.
-pub(super) closed spec fn ordinary_slot_call_graph(fs: Seq<Function>, slots: usize,
-    reachable: vstd::prelude::Set<usize>) -> bool
-{
-    &&& reachable.contains(slots)
-    &&& forall |id: usize, pc: int| id < fs.len() && reachable.contains(id)
-        && 0 <= pc < fs[id as int].code@.len() ==> {
-        let code = fs[id as int].code@;
-        let op = (#[trigger] fs[id as int].code@[pc]).kind;
-        &&& match op {
-            Kind::Call(child) => reachable.contains(child),
-            _ => true,
-        }
-        &&& crate::procedure::buffer_kind(op) ==>
-            op is Text && pc + 1 < code.len() && code[pc + 1].kind == Kind::Op(23)
-    }
-}
-
-proof fn ordinary_slot_graph_frame(fs: Seq<Function>, slots: usize, reachable: vstd::prelude::Set<usize>, a: RowFrame)
-    requires ordinary_slot_call_graph(fs, slots, reachable), reachable.contains(a.id),
+proof fn ordinary_slot_graph_frame(fs: Seq<Function>, slots: usize, reachable: Seq<bool>, a: RowFrame)
+    requires ordinary_slot_call_graph(fs, slots, reachable), ordinary_slot_member(reachable, a.id),
         a.id < fs.len(), a.vm.frame.pc < fs[a.id as int].code@.len(),
     ensures ({
         let op = a.kind(fs);
         let code = fs[a.id as int].code@;
         let pc = a.vm.frame.pc as int;
         &&& match op {
-            Kind::Call(child) => reachable.contains(child),
+            Kind::Call(child) => ordinary_slot_member(reachable, child),
             _ => true,
         }
         &&& crate::procedure::buffer_kind(op) ==>
@@ -3441,18 +3422,19 @@ proof fn ordinary_slot_graph_frame(fs: Seq<Function>, slots: usize, reachable: v
     }),
 {
     reveal(ordinary_slot_call_graph);
-    assert(fs[a.id as int].code@[a.vm.frame.pc as int].kind == a.kind(fs));
+    assert(slot_child_code(fs, a.id as int, reachable));
+    assert(slot_child_ok(fs[a.id as int].code@, a.vm.frame.pc as int, reachable));
 }
 
 #[verifier::spinoff_prover]
 proof fn ordinary_slot_graph_active(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
-    first: int, last: int, slots: usize, reachable: vstd::prelude::Set<usize>)
+    first: int, last: int, slots: usize, reachable: Seq<bool>)
     requires vm_prefix(fs, bytes, v), ordinary_slot_call_graph(fs, slots, reachable),
         0 <= first <= last < v.len(), v[first].active.id == slots,
         forall |i: int| first <= i <= last ==> v[first].callers.len() <= (#[trigger] v[i]).callers.len(),
-    ensures reachable.contains(v[last].active.id),
+    ensures ordinary_slot_member(reachable, v[last].active.id),
         forall |j: int| v[first].callers.len() <= j < v[last].callers.len() ==>
-            reachable.contains((#[trigger] v[last].callers[j]).id),
+            ordinary_slot_member(reachable, (#[trigger] v[last].callers[j]).id),
     decreases last - first,
 {
     reveal(ordinary_slot_call_graph);
@@ -3473,12 +3455,12 @@ proof fn ordinary_slot_graph_active(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<Ro
             },
             Kind::Return | Kind::Finish => {
                 assert(a.resume(fs, b) && a.callers.len() - 1 >= depth);
-                assert(reachable.contains(a.callers.last().id));
+                assert(ordinary_slot_member(reachable, a.callers.last().id));
             },
             _ => {},
         }
         assert forall |j: int| depth <= j < b.callers.len() implies
-            reachable.contains((#[trigger] b.callers[j]).id) by {
+            ordinary_slot_member(reachable, (#[trigger] b.callers[j]).id) by {
             if j < a.callers.len() {
                 assert(b.callers[j] == a.callers[j]);
             } else {
@@ -3490,7 +3472,7 @@ proof fn ordinary_slot_graph_active(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<Ro
 
 #[verifier::spinoff_prover]
 proof fn ordinary_slot_graph_no_buffer(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
-    first: int, last: int, slots: usize, reachable: vstd::prelude::Set<usize>)
+    first: int, last: int, slots: usize, reachable: Seq<bool>)
     requires vm_prefix(fs, bytes, v), ordinary_slot_call_graph(fs, slots, reachable),
         0 <= first <= last < v.len(), v[first].active.id == slots,
         matches!(v.index(last).active.kind(fs), Kind::Return | Kind::Finish),
@@ -3764,11 +3746,11 @@ proof fn ordinary_trial_short_tail(fs: Seq<Function>, bytes: Seq<u8>, path: Driv
 /// the restored caller, onto the existing dispatch certificate.
 #[verifier::spinoff_prover]
 pub(super) proof fn ordinary_trial_short_dispatch(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
-    first: int, limit: int, trial: usize, slots: usize, hard: usize, reachable: vstd::prelude::Set<usize>)
+    first: int, limit: int, trial: usize, slots: usize, hard: usize)
     -> (out: (int, TrialDispatch))
     requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
         trial_dispatch_code(fs, trial, slots, hard),
-        ordinary_slot_call_graph(fs, slots, reachable),
+        clock_slots_closed(fs, slots),
         0 <= first <= limit < path.v.len(),
         ({
             let a = path.v[first];
@@ -3795,6 +3777,9 @@ pub(super) proof fn ordinary_trial_short_dispatch(fs: Seq<Function>, bytes: Seq<
         &&& after[9].value == before[9].value.wrapping_add(1)
     }),
 {
+    reveal(clock_slots_closed);
+    let reachable = choose |members: Seq<bool>| #[trigger]
+        ordinary_slot_call_graph(fs, slots, members);
     let v = path.v;
     ordinary_trial_short_head(fs, bytes, path, first, limit, trial, slots, hard);
     let back = ordinary_short_slot_return(fs, bytes, path, first + 4, limit, trial, slots, hard);
