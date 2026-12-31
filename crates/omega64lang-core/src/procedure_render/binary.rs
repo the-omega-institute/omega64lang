@@ -1672,6 +1672,45 @@ pub(super) fn ordinary_parse_line_count(
     Ghost((read, one, added, stored, input))
 }
 
+// The original line loop tests the physical length before reading a byte.
+#[verifier::spinoff_prover]
+fn ordinary_line_length_read(h: &mut H, source: u64, cursor: u64)
+    -> (out: ((u64, bool), Ghost<Seq<H>>))
+    requires old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@.len() == 0 && old(h).valid(source) && old(h).fuel >= 11,
+    ensures ({
+        let ((length, at_end), view) = out;
+        let states = view@;
+        let start = old(h).fuel;
+        &&& length == old(h).view_cells(source).len()
+        &&& at_end == (cursor == length)
+        &&& states.len() == 6 && states[5] == *final(h)
+        &&& states[0].stack@.len() == 0 && states[0].fuel + 1 == start
+        &&& states[1].stack@ == seq![cursor] && states[1].fuel + 2 == start
+        &&& states[2].stack@ == seq![cursor, source] && states[2].fuel + 3 == start
+        &&& states[3].stack@ == seq![cursor, length] && states[3].fuel + 6 == start
+        &&& states[4].stack@ == seq![if at_end { 1u64 } else { 0u64 }] && states[4].fuel + 10 == start
+        &&& final(h).stack@.len() == 0 && final(h).fuel + 11 == start && final(h).fault == 0
+        &&& old(h).env(final(h)) && old(h).heap@ == final(h).heap@
+    }),
+{
+    let _ = h.tick();
+    let ghost looped = *h;
+    let _ = h.p(cursor);
+    let ghost left = *h;
+    let _ = h.p(source);
+    let ghost len_args = *h;
+    proof { assert(h.ordinary_len_input()); }
+    let _ = h.op(13);
+    let ghost length = *h;
+    let measured_length = h.stack[1];
+    let _ = h.op(10);
+    let ghost end_test = *h;
+    let at_end = h.take() != 0;
+    let ghost states = seq![looped, left, len_args, length, end_test, *h];
+    ((measured_length, at_end), Ghost(states))
+}
+
 // The first line scan on input beginning with LF. The two direct pop
 // bindings come from the callee's original two generated argument locals.
 #[verifier::spinoff_prover]
@@ -1759,21 +1798,8 @@ pub(super) fn ordinary_first_lf_read(
     let cursor = h.take();
     let source = h.take();
     let ghost entered = *h;
-    let _ = h.tick();
-    let ghost looped = *h;
-    let _ = h.p(cursor);
-    let ghost left = *h;
-    let _ = h.p(source);
-    let ghost len_args = *h;
-    proof { assert(h.ordinary_len_input()); }
-    let _ = h.op(13);
-    let ghost length = *h;
-    let measured_length = h.stack[1];
-    let _ = h.op(10);
-    let ghost end_test = *h;
-    let at_end = h.take();
-    let ghost after_end = *h;
-    proof { assert(at_end == 0); }
+    let ((measured_length, at_end), Ghost(head)) = ordinary_line_length_read(h, source, cursor);
+    proof { assert(!at_end); }
     let _ = h.p(source);
     let ghost handle = *h;
     let _ = h.p(cursor);
@@ -1790,7 +1816,7 @@ pub(super) fn ordinary_first_lf_read(
     let ghost after_lf = *h;
     proof { assert(is_lf == 1); }
     let _ = h.p(cursor);
-    let ghost states = seq![entered, looped, left, len_args, length, end_test, after_end, handle, at_args,
+    let ghost states = seq![entered, head[0], head[1], head[2], head[3], head[4], head[5], handle, at_args,
         byte, lf_args, lf_test, after_lf, *h];
     ((measured_length, measured_byte), Ghost(states))
 }
