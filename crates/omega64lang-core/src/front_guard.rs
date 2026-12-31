@@ -24818,7 +24818,7 @@ impl RowTrace {
     /// The suffix begins at the op test, twelve instructions before Call.
     /// General edges constrain stack shape. Use the VM's scalar and local
     /// instruction records as well, so fuel and the equality are determined.
-    pub open spec fn clock_scope(self,fs:Seq<Function>,parent:usize,clock:usize,p:int) -> bool {
+    pub open spec fn clock_path_shape(self,fs:Seq<Function>,parent:usize,p:int) -> bool {
         let j = self.ready.len()-8;
         let r = j-4;
         let d = self.points[1].callers.len();
@@ -24828,6 +24828,12 @@ impl RowTrace {
         &&& self.live_slot(fs,1,j,d,3)
         &&& self.live_slot(fs,1,j,d,23) && self.live_slot(fs,1,j,d,24)
         &&& self.live_slot(fs,1,j,d,25) && self.live_slot(fs,1,j,d,26)
+    }
+
+    pub open spec fn clock_scope(self,fs:Seq<Function>,parent:usize,clock:usize,p:int) -> bool {
+        let j = self.ready.len()-8;
+        let r = j-4;
+        &&& self.clock_path_shape(fs,parent,p)
         &&& clock_site(fs,parent,clock,self.points[r].active.vm.frame.pc+12)
         &&& blank_op(fs,parent,self.points[r+2].active.vm,self.points[r+3].active.vm)
         &&& forall |i:int| r <= i < r+2 || j <= i < j+8 ==> {
@@ -24912,13 +24918,112 @@ impl RowTrace {
     // Determine the owner from the recorded caller depth, independently
     // of the stack calculation for the following four instructions.
     #[verifier::spinoff_prover]
-    proof fn clock_owner(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,clock:usize,p:int)
-        requires self.clock_scope(fs,parent,clock,p), self.table_path(fs,bytes,t),
+    proof fn clock_owner(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,p:int)
+        requires self.clock_path_shape(fs,parent,p), self.table_path(fs,bytes,t),
             self.points[1].active.id == parent, self.points[1].active.slots.len() == 36,
         ensures self.points[self.ready.len()-12].active.id == parent,
     {
         let r = self.ready.len()-12;
         self.saved_slot(fs,bytes,t,1,r+4,self.points[1].callers.len(),3,r);
+    }
+
+    /// The decoded dispatch accepted by the auditor and the observed
+    /// positions of its row read and equality test on the same drive.
+    #[verifier::opaque]
+    pub open spec fn ordinary_render_clock_path(self, fs: Seq<Function>, drive: DrivePath,
+        first: int, call: int, parent: usize, clock: usize, pos: int,
+        head_pc: int, end_pc: int, read_pc: int, call_pc: int) -> bool {
+        &&& 0 <= first <= call < drive.v.len()
+        &&& self.points == drive.v.subrange(first,call+1)
+        &&& clock_dispatch(fs,parent,clock,head_pc,end_pc,read_pc,call_pc)
+        &&& self.points[pos].active.vm.frame.pc == read_pc
+        &&& self.points[self.ready.len()-12].active.vm.frame.pc+12 == call_pc
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_selected_clock_reads(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+        start: int, parent: usize, pc: int, n: nat)
+        requires vm_prefix(fs,bytes,v), 0 <= start && start+n < v.len(), n <= 8,
+            v[start].active.id == parent, v[start].active.vm.frame.pc == pc,
+            forall |k: int| 0 <= k < 8 ==>
+                (#[trigger] fs[parent as int].code@[pc+k]).kind is Local,
+        ensures v[start+n].active.id == parent && v[start+n].active.vm.frame.pc == pc+n,
+            forall |k: int| 0 <= k < n ==>
+                #[trigger] string_local(fs,parent,v[start+k],v[start+k+1]),
+        decreases n,
+    {
+        if n > 0 {
+            let k = (n-1) as nat;
+            Self::ordinary_selected_clock_reads(fs,bytes,v,start,parent,pc,k);
+            let a = v[start+k];
+            let b = v[start+n];
+            assert(a.active.kind(fs) is Local);
+            Self::launch_vm_step(fs,bytes,v,start+k);
+            a.launch_vm_data(fs,bytes,b);
+            assert forall |i: int| 0 <= i < n implies
+                #[trigger] string_local(fs,parent,v[start+i],v[start+i+1]) by {
+                if i == k {
+                    assert(v[start+i] == a && v[start+i+1] == b);
+                }
+            }
+        }
+    }
+
+    // Recover the dispatch records from the ordinary drive that supplied
+    // this row. The selected row determines which side of If was taken.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_selected_clock_scope(self, fs: Seq<Function>, bytes: Seq<u8>,
+        drive: DrivePath, first: int, call: int, table: u64, parent: usize, clock: usize,
+        pos: int, x: u64, y: u64, out: u64, head_pc: int, end_pc: int, read_pc: int, call_pc: int)
+        requires vm_prefix(fs,bytes,drive.v), Self::ordinary_edges(fs,bytes,drive.v,drive.seg),
+            self.ordinary_render_clock_path(fs,drive,first,call,parent,clock,pos,head_pc,end_pc,read_pc,call_pc),
+            self.table_path(fs,bytes,table), self.clock_path_shape(fs,parent,pos),
+            self.column_input(fs,parent,pos,14,x,y,out),
+            self.points[1].active.id == parent, self.points[1].active.slots.len() == 36,
+        ensures self.clock_scope(fs,parent,clock,pos), self.points.last() == drive.v[call],
+    {
+        reveal(RowTrace::ordinary_render_clock_path);
+        let v = drive.v;
+        let r = self.ready.len()-12;
+        let j = r+4;
+        let begin = first+r;
+        let pc = self.points[r].active.vm.frame.pc as int;
+        self.clock_owner(fs,bytes,table,parent,pos);
+        assert(first+self.ready.len() == call);
+        assert forall |i: int| r <= i <= self.ready.len() implies
+            (#[trigger] self.points[i]) == v[first+i] by {}
+        let a = v[begin];
+        let b = v[begin+1];
+        let eq = v[begin+2];
+        let test = v[begin+3];
+        reveal(string_local);
+        Self::launch_vm_step(fs,bytes,v,begin);
+        a.launch_vm_data(fs,bytes,b);
+        Self::launch_vm_step(fs,bytes,v,begin+1);
+        b.launch_vm_data(fs,bytes,eq);
+        Self::launch_vm_step(fs,bytes,v,begin+2);
+        Self::ordinary_operation_on(fs,bytes,v,drive.seg,begin+2);
+        Self::launch_vm_numeric(fs,bytes,eq,test,10);
+        self.column_values(fs,bytes,table,parent,pos,14,x,y,out);
+        self.clock_compare(fs,bytes,table,parent,r);
+        self.clock_branch(fs,bytes,table,r+3,(pc+15) as usize);
+        assert forall |k: int| 0 <= k < 8 implies
+            (#[trigger] fs[parent as int].code@[pc+4+k]).kind is Local by {
+            assert(k == 0 || k == 1 || k == 2 || k == 3 || k == 4 || k == 5 || k == 6 || k == 7);
+        }
+        Self::ordinary_selected_clock_reads(fs,bytes,v,first+j,parent,pc+4,8);
+        assert forall |i: int| r <= i < r+2 || j <= i < j+8 implies ({
+            let a = (#[trigger] self.points[i]).active;
+            let b = self.points[i+1].active;
+            parse_local(fs,parent,a.vm,b.vm,a.slots,b.slots)
+        }) by {
+            if j <= i {
+                assert(string_local(fs,parent,v[first+j+(i-j)],v[first+j+(i-j)+1]));
+                assert(string_local(fs,parent,self.points[i],self.points[i+1]));
+            } else {
+                assert(i == r || i == r+1);
+            }
+        }
     }
 
     #[verifier::spinoff_prover]
@@ -24942,7 +25047,7 @@ impl RowTrace {
         let a = self.points[r];
         let e = self.points[r+3];
         let s = a.active.vm.stack;
-        self.clock_owner(fs,bytes,t,parent,clock,p);
+        self.clock_owner(fs,bytes,t,parent,p);
         let pc = a.active.vm.frame.pc as int;
         let code = fs[parent as int].code@;
         assert(code[pc+3].kind == Kind::If((pc+15) as usize));
@@ -57495,12 +57600,14 @@ impl ColumnCall {
     }
 
     /// Apply the existing clock output proof to the first terminal state
-    /// of the call dispatched by this selected source row.
+    /// of the call dispatched by this selected source row. The audited
+    /// dispatch supplies code positions; the drive supplies the effects.
     #[verifier::spinoff_prover]
     pub(super) proof fn ordinary_selected_clock_output(
         self, fs: Seq<Function>, parent: usize, id: usize, bytes: Seq<u8>,
         run: RowTrace, extra: usize, tail: SumSuffix, path: RowTrace, drive: DrivePath,
-        call: int, limit: int, clock: usize, reader: usize, board: usize, inc: usize,
+        first: int, call: int, limit: int, clock: usize, reader: usize, board: usize, inc: usize,
+        head_pc: int, end_pc: int, read_pc: int, call_pc: int,
         neg: usize, word: usize, trial: usize, guard: usize, parsed: ParsedColumns, k: int, pos: int,
         source: Seq<u8>, nodes: Seq<crate::business_graph::RawNode>,
         obs: Seq<crate::business_graph::Observation>, views: Seq<Layout>, i: int,
@@ -57510,7 +57617,8 @@ impl ColumnCall {
             vm_prefix(fs,bytes,drive.v), RowTrace::ordinary_edges(fs,bytes,drive.v,drive.seg),
             clock_graph(fs,clock,neg,word,trial,guard,inc,reader,board),
             0 <= call && call+1 < limit < drive.v.len(),
-            path.points.last() == drive.v[call],
+            path.ordinary_render_clock_path(fs,drive,first,call,parent,clock,pos,head_pc,end_pc,read_pc,call_pc),
+            path.clock_path_shape(fs,parent,pos),
             drive.v[limit].callers.len() <= drive.v[call+1].callers.len(),
             drive.v[limit].callers.len() == drive.v[call+1].callers.len() ==>
                 matches!(drive.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
@@ -57520,7 +57628,7 @@ impl ColumnCall {
             writes.parse_line_input(fs,bytes,parsed.rows(),writer,source,visits,scan),
             crate::business_input::bound_rows(source,expected,nodes,obs,views),
             i == parsed.advances.len(), i < nodes.len(), nodes[i].op == 14,
-            parsed.nodes_site(fs,k), path.clock_scope(fs,parent,clock,pos),
+            parsed.nodes_site(fs,k),
             path.points[0] == tail.exit(), tail.exit().heaps.len() > 0,
             path.table_path(fs,bytes,self.next.active.slots[25].value),
             19 <= obs[i].out < 28 ==> low_checked(),
@@ -57563,6 +57671,8 @@ impl ColumnCall {
         crate::business_input::bound_row(source,parsed.cells(),nodes,obs,views,i);
         self.clock_buffers(fs,parent,id,bytes,run,extra,tail,path,parsed,k,pos);
         parsed.to_input(fs,bytes,parent,self.buffers.start,path,pos,table,14,g.x,g.y,g.out);
+        path.ordinary_selected_clock_scope(fs,bytes,drive,first,call,table,parent,clock,pos,g.x,g.y,g.out,
+            head_pc,end_pc,read_pc,call_pc);
         path.ordinary_selected_clock_call(fs,bytes,table,parent,clock,pos,g.x,g.y,g.out);
         RowTrace::launch_vm_step(fs,bytes,v,call);
         assert(euclid_code(fs,clock,neg,word)) by { reveal(clock_graph); }
