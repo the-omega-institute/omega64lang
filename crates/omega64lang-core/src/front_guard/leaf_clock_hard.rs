@@ -3992,7 +3992,7 @@ pub(super) proof fn ordinary_proper_trial_tail(fs: Seq<Function>, bytes: Seq<u8>
 
 /// Project the decoded Boolean helper without changing the observed segment.
 #[verifier::spinoff_prover]
-proof fn ordinary_short_child_not(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+pub(super) proof fn ordinary_short_child_not(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
     call: int, limit: int, neg: usize) -> (n: NegCall)
     requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
         0 <= call < limit < path.v.len(), neg_code(fs, neg),
@@ -11987,13 +11987,15 @@ proof fn ordinary_short_clock_ones_copy_flag(fs: Seq<Function>, t: usize,
     }
 }
 
-/// Project the decoded PC971 call to clock_ones through the child's PC32 Finish.
+// GeneralPrefix and SingleScan clock_ones calls.
+/// Project clock_ones from any actual caller of the checked accumulator.
 #[verifier::spinoff_prover]
-pub(super) proof fn ordinary_short_clock_ones_call(fs: Seq<Function>, bytes: Seq<u8>,
+pub(super) proof fn ordinary_clock_ones_call_at(fs: Seq<Function>, bytes: Seq<u8>,
     path: DrivePath, call: int, limit: int, id: usize, neg: usize) -> (out: (int, SumPart))
     requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
         accum_code(fs,id,neg), 0 <= call < limit < path.v.len(),
-        path.v[call].active.id == id && path.v[call].active.vm.frame.pc == 971,
+        path.v[call].active.id < fs.len(),
+        path.v[call].active.vm.frame.pc < fs[path.v[call].active.id as int].code@.len(),
         path.v[call].active.kind(fs) == Call(accum_id(fs,id)),
         path.v[limit].callers.len() <= path.v[call].callers.len(),
     ensures ({
@@ -12010,7 +12012,8 @@ pub(super) proof fn ordinary_short_clock_ones_call(fs: Seq<Function>, bytes: Seq
         &&& y[32].active.kind(fs) == Finish
         &&& y[32].callers == y[0].callers && y[32].heaps == y[0].heaps
         &&& y[32].resume(fs,v[back])
-        &&& v[back].active.id == id && v[back].active.vm.frame.pc == 972
+        &&& v[back].active.id == v[call].active.id
+        &&& v[back].active.vm.frame.pc == v[call].active.vm.frame.pc+1
         &&& v[back].active.slots == v[call].active.slots
         &&& v[back].callers == v[call].callers && v[back].heaps == v[call].heaps
     }),
@@ -12019,6 +12022,7 @@ pub(super) proof fn ordinary_short_clock_ones_call(fs: Seq<Function>, bytes: Seq
     ordinary_short_clock_ones_code(fs,id,neg);
     let v = path.v;
     let t = accum_id(fs,id);
+    assert(fs[v[call].active.id as int].code@.len() <= usize::MAX);
     let back = RowTrace::ordinary_walk_call_return(fs,bytes,v,call,limit);
     let start = call+1;
     let last = back-1;
@@ -12063,6 +12067,38 @@ pub(super) proof fn ordinary_short_clock_ones_call(fs: Seq<Function>, bytes: Seq
     reveal(SumPart::ones_steps);
     assert(code.ones_steps(fs,t));
     (back,code)
+}
+
+/// Original PC971 consumer. Its decoded caller and successor are unchanged.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_short_clock_ones_call(fs: Seq<Function>, bytes: Seq<u8>,
+    path: DrivePath, call: int, limit: int, id: usize, neg: usize) -> (out: (int, SumPart))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        accum_code(fs,id,neg), 0 <= call < limit < path.v.len(),
+        path.v[call].active.id == id && path.v[call].active.vm.frame.pc == 971,
+        path.v[call].active.kind(fs) == Call(accum_id(fs,id)),
+        path.v[limit].callers.len() <= path.v[call].callers.len(),
+    ensures ({
+        let (back,code) = out;
+        let v = path.v;
+        let t = accum_id(fs,id);
+        let y = code.at;
+        &&& call+1 < back <= limit
+        &&& RowTrace::ordinary_shallower(v,call+1).index_of_first(true) == Some(back-call-1)
+        &&& y[0] == v[call+1] && v[call].call(fs,y[0])
+        &&& y[0].active.id == t && y[0].active.vm.frame.pc == 0 && y[0].active.slots.len() == 5
+        &&& code.ones_steps(fs,t)
+        &&& y[32] == v[back-1] && y[32].active.id == t && y[32].active.vm.frame.pc == 32
+        &&& y[32].active.kind(fs) == Finish
+        &&& y[32].callers == y[0].callers && y[32].heaps == y[0].heaps
+        &&& y[32].resume(fs,v[back])
+        &&& v[back].active.id == id && v[back].active.vm.frame.pc == 972
+        &&& v[back].active.slots == v[call].active.slots
+        &&& v[back].callers == v[call].callers && v[back].heaps == v[call].heaps
+    }),
+{
+    reveal(accum_code);
+    ordinary_clock_ones_call_at(fs,bytes,path,call,limit,id,neg)
 }
 
 /// From the last accumulation Break target, splice the real clock_ones result.
