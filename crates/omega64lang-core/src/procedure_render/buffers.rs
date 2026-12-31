@@ -3459,6 +3459,80 @@ fn ordinary_parse_init_model(
     let ghost extended = crate::front_guard::ordinary_parse_init_path(fs, compiler@, turns, path, point);
     ([output, index], Ghost((turns, answers, extended)))
 }
+
+// Record the scalar instructions of the same physical loop guard.
+#[verifier::spinoff_prover]
+fn ordinary_parse_test_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment,
+    Ghost(site): Ghost<(Seq<procedure::Function>, Seq<u8>, render::Output,
+        usize, usize, render::Positions, render::Positions)>,
+) -> (out: Ghost<((H, H, H, H, H),
+    (crate::scalar_closure::ReplaySegment, crate::scalar_closure::ReplaySegment),
+    (expansion::Written, expansion::Written, expansion::Written))>)
+    requires ({
+        let (fs, bytes, files, parse, neg, p, q) = site;
+        &&& parse < fs.len() && crate::front_guard::neg_code(fs, neg)
+        &&& procedure::valid_program(fs, procedure::PRIMITIVES@)
+        &&& 13 < fs[parse as int].code@.len() && p.located(fs, bytes, parse, files) && p.at[8].live
+        &&& q.located(fs, bytes, neg, files) && q.at[0].live
+        &&& fs[parse as int].code@[8].kind == Kind::Op(11)
+        &&& fs[parse as int].code@[9].kind == Kind::Call(neg)
+        &&& fs[parse as int].code@[10].kind == Kind::If(13)
+    }),
+    old(h).fault == 0 && old(h).mode == 0 && old(h).table == 0 && old(h).fuel == 499999789,
+    old(h).stack@ == seq![0u64, old(h).heap@[1]@.len() as u64],
+    0 < old(h).heap@[1]@.len() <= 524288 && old(h).heap@.len() == 44,
+    old(segment).shaped() && old(segment).nodes().len() + 16 <= crate::audit_rules::K5_ROWS,
+    ensures ({
+        let (observed, stages, written) = out@;
+        let (lt, entered, read, zero, eq) = observed;
+        let (compared, negated) = stages;
+        let (less, equal, condition) = written;
+        &&& lt.stack@ == seq![1u64] && lt.fuel == 499999785
+        &&& entered.stack@.len() == 0 && entered.fuel == 499999784
+        &&& read.stack@ == seq![1u64] && read.fuel == 499999783
+        &&& zero.stack@ == seq![1u64, 0u64] && zero.fuel == 499999782
+        &&& eq.stack@ == seq![0u64] && eq.fuel == 499999778
+        &&& final(h).stack@.len() == 0 && final(h).fuel == 499999777
+        &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0
+        &&& expansion::emitted(old(segment), &compared,
+            expansion::Expansion::Numeric(11, expansion::lit(0), expansion::lit(old(h).heap@[1]@.len() as u64)), less)
+        &&& expansion::emitted(&compared, &negated,
+            expansion::Expansion::Numeric(10, less.0, expansion::lit(0)), equal)
+        &&& expansion::emitted(&negated, final(segment), expansion::Expansion::Condition(equal.0), condition)
+        &&& compared.shaped() && negated.shaped() && final(segment).shaped()
+        &&& less.0.value == 1 && equal.0.value == 0 && condition.0.value == 0
+        &&& compared.nodes().len() == old(segment).nodes().len() + 8
+        &&& negated.nodes().len() == compared.nodes().len() + 5
+        &&& final(segment).nodes().len() == negated.nodes().len() + 3
+    }),
+{
+    let length = h.stack[1];
+    let (_, Ghost(observed)) = binary::ordinary_parse_test(h, Ghost(site));
+    let ghost start = *segment;
+    let compare = expansion::Expansion::Numeric(11,
+        ReplayWord { value: 0, origin: None }, ReplayWord { value: length, origin: None });
+    let receipt = segment.expand(compare);
+    let ghost compared = *segment;
+    proof {
+        ordinary_guard_unsealed_rows(&start, &compared, compare, receipt);
+        assert(compared.nodes().len() == start.nodes().len() + 8);
+    }
+    let less = receipt.unwrap().1.unwrap();
+    let not = expansion::Expansion::Numeric(10, less.0, ReplayWord { value: 0, origin: None });
+    let receipt = segment.expand(not);
+    let ghost negated = *segment;
+    proof {
+        ordinary_guard_unsealed_rows(&compared, &negated, not, receipt);
+        assert(negated.nodes().len() == compared.nodes().len() + 5);
+    }
+    let equal = receipt.unwrap().1.unwrap();
+    let decision = expansion::Expansion::Condition(equal.0);
+    let receipt = segment.expand(decision);
+    proof { ordinary_guard_unsealed_rows(&negated, segment, decision, receipt); }
+    let condition = receipt.unwrap().1.unwrap();
+    Ghost((observed, (compared, negated), (less, equal, condition)))
+}
 }
 
 // The host supplies the decoded second argument after a successful read.
