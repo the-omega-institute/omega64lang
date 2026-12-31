@@ -87255,6 +87255,7 @@ pub(crate) use mode_launch::{
     ordinary_field_blank_advance_code, ordinary_field_blank_advance_start,
     ordinary_field_blank_advance_record, ordinary_field_blank_advance_path,
     ordinary_field_body_entry_code, ordinary_field_body_entry_edges, ordinary_field_body_entry_path,
+    ordinary_field_inner_guard_code, ordinary_field_inner_guard_measured, ordinary_field_inner_guard_record, ordinary_field_inner_guard_path,
 };
 #[cfg(verus_keep_ghost)]
 pub(crate) use replay_link::{ModeAnswer, ModeMachine, Waiting};
