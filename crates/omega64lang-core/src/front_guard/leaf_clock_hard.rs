@@ -3770,6 +3770,7 @@ pub(super) proof fn ordinary_trial_short_dispatch(fs: Seq<Function>, bytes: Seq<
         &&& dispatch.start() == v[first] && dispatch.end() == v[back + 6]
         &&& dispatch.code.at[146] == v[first + 8] && dispatch.code.at[147] == v[back]
         &&& dispatch.entered == v[first + 9] && dispatch.exit == v[back - 1]
+        &&& v[first + 8].call(fs, v[first + 9]) && v[back - 1].resume(fs, v[back])
         &&& dispatch.steps(fs, trial, slots, hard)
         &&& dispatch.cost() == 23 + v[first + 9].active.vm.fuel - v[back - 1].active.vm.fuel
         &&& sum_frame(v[first], v[back + 6], 159, dispatch.cost())
@@ -3902,6 +3903,8 @@ pub(super) proof fn ordinary_proper_trial_tail(fs: Seq<Function>, bytes: Seq<u8>
         &&& certified.code.at.take(160) == dispatch.code.at
         &&& certified.code.ready.take(160) == dispatch.code.ready
         &&& certified.start() == dispatch.start()
+        &&& certified.code.at[146] == dispatch.code.at[146]
+        &&& certified.code.at[147] == dispatch.code.at[147]
         &&& certified.entered == dispatch.entered && certified.exit == dispatch.exit
         &&& certified.steps(fs, id, slots, hard)
         &&& certified.tail_steps(fs, id, b, full)
@@ -4078,11 +4081,32 @@ proof fn ordinary_proper_output(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePa
     output
 }
 
+pub(super) struct ShortTrialVisit {
+    pub call: int,
+    pub back: int,
+}
+
+impl ShortTrialVisit {
+    /// The child interval is inclusive, from call + 1 through back - 1.
+    pub(super) open spec fn on_path(self, fs: Seq<Function>, v: Seq<RowPoint>,
+        first: int, finish: int, round: TrialDispatch) -> bool
+    {
+        let call = self.call;
+        let back = self.back;
+        &&& 0 <= first <= call < call + 1 < back < finish < v.len()
+        &&& RowTrace::ordinary_shallower(v, call + 1).index_of_first(true) == Some(back - call - 1)
+        &&& round.code.at[146] == v[call] && round.code.at[147] == v[back]
+        &&& round.entered == v[call + 1] && round.exit == v[back - 1]
+        &&& v[call].call(fs, v[call + 1]) && v[back - 1].resume(fs, v[back])
+    }
+}
+
 /// Read every short scan round and the final output from the same path.
 /// Each continuing round starts the recursion at its actual PC132 edge.
 #[verifier::spinoff_prover]
 pub(super) proof fn ordinary_proper_short_scan(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
-    first: int, limit: int, id: usize, neg: usize, slots: usize, hard: usize) -> (out: (int, ProperScan))
+    first: int, limit: int, id: usize, neg: usize, slots: usize, hard: usize)
+    -> (out: (int, ProperScan, Seq<ShortTrialVisit>))
     requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
         proper_scan_code(fs, id, neg), trial_dispatch_code(fs, id, slots, hard),
         clock_slots_closed(fs, slots), 0 <= first <= limit < path.v.len(),
@@ -4094,11 +4118,16 @@ pub(super) proof fn ordinary_proper_short_scan(fs: Seq<Function>, bytes: Seq<u8>
             &&& matches!(end.active.kind(fs), Kind::Return | Kind::Finish)
         }),
     ensures ({
-        let (finish, scan) = out;
+        let (finish, scan, visits) = out;
         &&& first < finish <= limit && scan.visits.len() > 0
         &&& scan.start() == path.v[first] && scan.exit == path.v[finish]
         &&& scan.exit.active.id == id && scan.exit.active.vm.frame.pc == 177
         &&& scan.steps(fs, id, neg, slots, hard)
+        &&& visits.len() == scan.rounds.len()
+        &&& forall |j: int| 0 <= j < visits.len() ==>
+            (#[trigger] visits[j]).on_path(fs, path.v, first, finish, scan.rounds[j])
+        &&& forall |j: int| 0 <= j < visits.len() - 1 ==>
+            (#[trigger] visits[j]).back < (#[trigger] visits[j + 1]).call
     }),
     decreases limit - first,
 {
@@ -4116,11 +4145,13 @@ pub(super) proof fn ordinary_proper_short_scan(fs: Seq<Function>, bytes: Seq<u8>
             exit: v[target + 3],
             full: false,
         };
-        return (target + 3, scan);
+        return (target + 3, scan, seq![]);
     }
     let (back, dispatch) = ordinary_trial_short_dispatch(fs, bytes, path, target, limit, id, slots, hard);
     let full = dispatch.end().active.slots[8].value == 65280;
     let (next, round) = ordinary_proper_trial_tail(fs, bytes, path, back + 6, limit, id, neg, slots, hard, dispatch);
+    let visit = ShortTrialVisit { call: target + 8, back };
+    assert(visit.on_path(fs, v, first, next, round));
     assert(guard.scan_steps(fs, id, neg, round.start(), false, 132));
     if full {
         let output = ordinary_proper_output(fs, bytes, path, next, limit, id, neg);
@@ -4133,17 +4164,18 @@ pub(super) proof fn ordinary_proper_short_scan(fs: Seq<Function>, bytes: Seq<u8>
             full: true,
         };
         assert(scan.steps(fs, id, neg, slots, hard));
-        return (next + 3, scan);
+        return (next + 3, scan, seq![visit]);
     }
     assert(first < next <= limit);
     assert(v[next].callers == a.callers);
     assert(v[next].active.slots[2] == a.active.slots[2]);
-    let (finish, rest) = ordinary_proper_short_scan(fs, bytes, path, next, limit, id, neg, slots, hard);
+    let (finish, rest, rest_visits) = ordinary_proper_short_scan(fs, bytes, path, next, limit, id, neg, slots, hard);
     let scan = ProperScan {
         visits: seq![guard] + rest.visits,
         rounds: seq![round] + rest.rounds,
         ..rest
     };
+    let visits = seq![visit] + rest_visits;
     let n = scan.rounds.len() as int;
     assert forall |j: int| 0 <= j < n implies {
         let r = #[trigger] scan.rounds[j];
@@ -4169,7 +4201,25 @@ pub(super) proof fn ordinary_proper_short_scan(fs: Seq<Function>, bytes: Seq<u8>
         }
     }
     assert(scan.steps(fs, id, neg, slots, hard));
-    (finish, scan)
+    assert forall |j: int| 0 <= j < visits.len() implies
+        (#[trigger] visits[j]).on_path(fs, v, first, finish, scan.rounds[j]) by {
+        if j == 0 {
+            assert(visits[j] == visit && scan.rounds[j] == round);
+        } else {
+            assert(visits[j] == rest_visits[j - 1] && scan.rounds[j] == rest.rounds[j - 1]);
+            assert(rest_visits[j - 1].on_path(fs, v, next, finish, rest.rounds[j - 1]));
+        }
+    }
+    assert forall |j: int| 0 <= j < visits.len() - 1 implies
+        (#[trigger] visits[j]).back < (#[trigger] visits[j + 1]).call by {
+        if j == 0 {
+            assert(rest_visits[0].on_path(fs, v, next, finish, rest.rounds[0]));
+            assert(visits[0] == visit && visits[1] == rest_visits[0]);
+        } else {
+            assert(visits[j] == rest_visits[j - 1] && visits[j + 1] == rest_visits[j]);
+        }
+    }
+    (finish, scan, visits)
 }
 
 /// Fetch the two actual table indices and build the six digit-sum arguments.
