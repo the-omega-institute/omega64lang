@@ -17163,6 +17163,7 @@ impl OrdinaryTrialProperVisits {
                     let visit = #[trigger] visits[j];
                     let r = scan.rounds[j];
                     &&& visit.on_path(fs,v,first,last,r)
+                    &&& v[visit.call].active.id == id
                     &&& r.entered.active.id == hard && r.exit.active.id == hard
                     &&& r.entered.active.vm.frame.pc == 0 && r.entered.active.slots.len() == 16
                     &&& r.exit.callers == r.entered.callers && r.exit.heaps == r.entered.heaps
@@ -17421,6 +17422,357 @@ impl OrdinaryClockTrialPasses {
 }
 
 
+spec fn ordinary_general_prefix_seed(anchor: RowPoint) -> GeneralPrefix {
+    let blank = SumPart {
+        at: Seq::<RowPoint>::empty(),
+        ready: Seq::<ReplayState>::empty(),
+    };
+    let unused_not = NegCall {
+        caller: anchor,
+        entered: anchor,
+        read: anchor.active.vm,
+        zero: anchor.active.vm,
+        exit: anchor,
+        next: anchor,
+    };
+    GeneralPrefix {
+        code: blank,
+        neg: unused_not,
+        visits: Seq::<SumPart>::empty(),
+        ones: blank,
+        outside: unused_not,
+        broken: unused_not,
+        last: LastCall {
+            code: blank,
+            visits: Seq::<SumPart>::empty(),
+            hit: false,
+            tail: blank,
+            packed: PackedLast {code: blank, visits: Seq::<SumPart>::empty(), hit: false},
+            sparse: SparseLast {visits: Seq::<SumPart>::empty(), hit: false},
+            returned: anchor,
+        },
+        narrow_test: unused_not,
+        wide: Seq::<SumPart>::empty(),
+        paired: Seq::<SumPart>::empty(),
+        narrow: Seq::<SumPart>::empty(),
+    }
+}
+/// The long arm of the original per-round existential.
+pub(super) open spec fn ordinary_long_trial_visit_steps(fs: Seq<Function>, r: TrialDispatch,
+    slots: usize, hard: usize, neg: usize) -> bool
+{
+    let mask = r.entered.active.slots[0].value;
+    if mask == 32512 {
+        exists |t: HardLast| #[trigger] t.steps(r,fs,hard)
+    } else if mask == 61184 {
+        exists |t: HardZero| #[trigger] t.steps(r,fs,hard)
+    } else {
+        exists |t: GeneralPrefix| #[trigger] t.steps(r,fs,hard,slots,neg)
+    }
+}
+
+/// Bind the original FinalScan and ClockSelect contracts once all visited
+/// rounds supply their selected steps witness. The early PC121 arm needs none.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_long_visits_for_final(fs: Seq<Function>, id: usize, neg: usize,
+    used: usize, slots: usize, hard: usize, prefix: TrialStart, select: ClockSelect,
+    final_scan: FinalScan, scan: ProperScan)
+    requires 4 <= select.start().active.slots[11].value < 28,
+        used == called_at(fs,id,75), slots == called_at(fs,id,146), hard == called_at(fs,id,156),
+        select.entered == prefix.start(), prefix.steps(fs,id,neg),
+        final_scan.steps(fs,id,neg,used), final_scan.start() == prefix.end(),
+        if final_scan.returns { final_scan.exit == select.exit } else {
+            &&& scan.steps(fs,id,neg,slots,hard) && scan.start() == final_scan.exit
+            &&& scan.exit == select.exit
+            &&& forall |j: int| 0 <= j < scan.rounds.len() ==> ordinary_long_trial_visit_steps(
+                fs, (#[trigger] scan.rounds[j]), slots, hard, neg)
+        },
+    ensures final_scan.trial_visits(fs,id,neg,used,slots,hard,prefix,select,scan),
+        select.child_visits(fs,id,neg),
+{
+    reveal(FinalScan::trial_visits);
+    if !final_scan.returns {
+        let count = select.start().active.slots[11].value;
+        assert forall |j: int| 0 <= j < scan.rounds.len() implies {
+            let r = #[trigger] scan.rounds[j];
+            &&& !r.late(count,j)
+            &&& ordinary_long_trial_visit_steps(fs,r,slots,hard,neg)
+        } by {
+            assert(!scan.rounds[j].late(count,j));
+            assert(ordinary_long_trial_visit_steps(fs,scan.rounds[j],slots,hard,neg));
+        }
+    }
+    assert(final_scan.trial_visits(fs,id,neg,used,slots,hard,prefix,select,scan));
+    reveal(ClockSelect::child_visits);
+    assert(exists |p: TrialStart, t: FinalScan, s: ProperScan| #[trigger]
+        t.trial_visits(fs,id,neg,called_at(fs,id,75),called_at(fs,id,146),called_at(fs,id,156),
+            p,select,s)) by {
+        assert(final_scan.trial_visits(fs,id,neg,called_at(fs,id,75),called_at(fs,id,146),
+            called_at(fs,id,156),prefix,select,scan));
+    }
+}
+
+/// Dispatch the original long round on the complete incoming mask word.
+#[verifier::spinoff_prover]
+proof fn ordinary_long_trial_visit_project(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    r: TrialDispatch, visit: LongTrialVisit, first: int, finish: int,
+    trial: usize, slots: usize, hard: usize, neg: usize)
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        trial_dispatch_code(fs,trial,slots,hard), called_at(fs,trial,5) == neg,
+        neg_code(fs,neg), accum_code(fs,slots,neg),
+        visit.on_path(fs,path.v,first,finish,r), r.code.at[156].active.id == trial,
+        r.entered.active.id == hard && r.exit.callers == r.entered.callers,
+    ensures ordinary_long_trial_visit_steps(fs,r,slots,hard,neg),
+{
+    reveal(trial_dispatch_code);
+    let mask = r.entered.active.slots[0].value;
+    if mask == 32512 {
+        assert(super::single_missing::ordinary_hard_last_on_path(
+            fs,path.v,r,visit.call,visit.back,hard));
+        let trace = super::single_missing::ordinary_hard_last_project(
+            fs,bytes,path,r,visit.call,visit.back,hard);
+        assert(exists |t: HardLast| #[trigger] t.steps(r,fs,hard))
+            by { assert(trace.steps(r,fs,hard)); }
+    } else if mask == 61184 {
+        let trace = super::single_missing::ordinary_long_hard_zero(
+            fs,bytes,path,r,visit,first,finish,hard);
+        assert(exists |t: HardZero| #[trigger] t.steps(r,fs,hard))
+            by { assert(trace.steps(r,fs,hard)); }
+    } else {
+        let seed = ordinary_general_prefix_seed(r.entered);
+        let (_,trace) = super::general_prefix::ordinary_general_prefix_complete(
+            fs,bytes,path,r,visit,first,finish,trial,hard,slots,neg,seed);
+        assert(exists |t: GeneralPrefix| #[trigger] t.steps(r,fs,hard,slots,neg))
+            by { assert(trace.steps(r,fs,hard,slots,neg)); }
+    }
+}
+
+/// Attach the visited long children to the same outer trial execution.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_long_visits_on_trace(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    id: usize, neg: usize, used: usize, slots: usize, hard: usize, prefix: TrialStart,
+    select: ClockSelect, final_scan: FinalScan, scan: ProperScan, visits: Seq<LongTrialVisit>,
+    first: int, finish: int)
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        4 <= select.start().active.slots[11].value < 28,
+        trial_graph(fs,id,neg,used,slots,hard),
+        used == called_at(fs,id,75), slots == called_at(fs,id,146), hard == called_at(fs,id,156),
+        select.entered == prefix.start(), prefix.steps(fs,id,neg),
+        final_scan.steps(fs,id,neg,used), final_scan.start() == prefix.end(),
+        if final_scan.returns { final_scan.exit == select.exit } else {
+            &&& scan.steps(fs,id,neg,slots,hard) && scan.start() == final_scan.exit
+            &&& scan.exit == select.exit
+            &&& 0 <= first < finish < path.v.len()
+            &&& scan.start() == path.v[first] && scan.exit == path.v[finish]
+            &&& visits.len() == scan.rounds.len()
+            &&& forall |j: int| 0 <= j < visits.len() ==> {
+                let visit = #[trigger] visits[j];
+                let r = scan.rounds[j];
+                &&& visit.on_path(fs,path.v,first,finish,r)
+                &&& path.v[visit.call].active.id == id
+                &&& r.entered.active.id == hard && r.exit.callers == r.entered.callers
+            }
+        },
+    ensures final_scan.trial_visits(fs,id,neg,used,slots,hard,prefix,select,scan),
+        select.child_visits(fs,id,neg),
+{
+    reveal(trial_graph);
+    reveal(trial_start_code);
+    reveal(slots_ones_code);
+    assert(fs[id as int].code@[5].kind == Kind::Call(neg));
+    if !final_scan.returns {
+        assert forall |j: int| 0 <= j < scan.rounds.len() implies
+            ordinary_long_trial_visit_steps(fs,(#[trigger] scan.rounds[j]),slots,hard,neg) by {
+            let r = scan.rounds[j];
+            let visit = visits[j];
+            assert(visit.on_path(fs,path.v,first,finish,r));
+            assert(r.code.at[156] == path.v[visit.call] && r.code.at[156].active.id == id);
+            ordinary_long_trial_visit_project(fs,bytes,path,r,visit,first,finish,id,slots,hard,neg);
+        }
+    }
+    ordinary_long_visits_for_final(fs,id,neg,used,slots,hard,prefix,select,final_scan,scan);
+}
+// Place in leaf_clock_hard's existing verus! block with the composed selector.
+// Use the Some(p) returned with select and the original PC47 path and bounds.
+
+/// Attach the short child certificates for the selected PC54 call.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_clock_select_short_children(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, clock: usize, trial: usize, guard: usize, neg: usize,
+    select: ClockSelect, p: OrdinaryClockTrialPasses)
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        select_clock_code(fs,clock,trial,guard,neg), select.trial_steps(fs,clock,trial),
+        trial_graph(fs,trial,neg,called_at(fs,trial,75),called_at(fs,trial,146),called_at(fs,trial,156)),
+        p.on_path(fs,path.v,first,limit,clock,trial,neg,
+            called_at(fs,trial,75),called_at(fs,trial,146),called_at(fs,trial,156)),
+        path.v[first].active.vm.frame.pc == 47,
+        select.start() == path.v[first],
+        select.entered == p.prefix.start() && select.exit == path.v[p.span.back-1],
+        ({
+            let l = select.start().active.slots;
+            &&& l[11].value < 4
+            &&& l[11].value == crate::native_k5::divisions(l[0].value,l[1].value)
+        }),
+    ensures p.final_scan.trial_visits(fs,trial,neg,called_at(fs,trial,75),
+            called_at(fs,trial,146),called_at(fs,trial,156),p.prefix,select,p.proper_for_contract()),
+        select.child_visits(fs,trial,neg),
+{
+    reveal(OrdinaryClockTrialPasses::on_path);
+    reveal(OrdinaryTrialProperVisits::on_path);
+    let used = called_at(fs,trial,75);
+    let slots = called_at(fs,trial,146);
+    let hard = called_at(fs,trial,156);
+    assert(neg_code(fs,neg)) by {
+        reveal(trial_graph);
+        reveal(trial_start_code);
+    }
+
+    let v = path.v;
+    let count = v[first].active.slots[11].value;
+    let scan = p.proper_for_contract();
+    let finish = p.span.back-1;
+    let visits = match p.proper {
+        None => {
+            assert(p.final_scan.returns && p.cut == finish && p.final_scan.exit == select.exit);
+            Seq::<ShortTrialVisit>::empty()
+        },
+        Some(observed) => {
+            assert(!p.final_scan.returns);
+            assert(observed.on_path(fs,v,p.cut,finish,trial,neg,slots,hard,count));
+            match observed {
+                OrdinaryTrialProperVisits::Short(s,visits) => {
+                    assert(scan == s && scan.start() == p.final_scan.exit && scan.exit == select.exit);
+                    assert(visits.len() == scan.rounds.len());
+                    visits
+                },
+                OrdinaryTrialProperVisits::Long(_,_) => {
+                    assert(4 <= count);
+                    assert(false);
+                    Seq::<ShortTrialVisit>::empty()
+                },
+            }
+        },
+    };
+    ordinary_short_selected_visits(fs,bytes,path,clock,trial,guard,neg,used,slots,hard,
+        p.prefix,select,p.final_scan,scan,visits,p.cut,finish);
+}
+/// Attach the long child certificates for the selected PC54 call.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_clock_select_long_children(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, clock: usize, trial: usize, guard: usize, neg: usize,
+    select: ClockSelect, p: OrdinaryClockTrialPasses)
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        select_clock_code(fs,clock,trial,guard,neg), select.trial_steps(fs,clock,trial),
+        trial_graph(fs,trial,neg,called_at(fs,trial,75),called_at(fs,trial,146),called_at(fs,trial,156)),
+        p.on_path(fs,path.v,first,limit,clock,trial,neg,
+            called_at(fs,trial,75),called_at(fs,trial,146),called_at(fs,trial,156)),
+        path.v[first].active.vm.frame.pc == 47, select.start() == path.v[first],
+        select.entered == p.prefix.start() && select.exit == path.v[p.span.back-1],
+        ({
+            let l = select.start().active.slots;
+            &&& 4 <= l[11].value < 28
+            &&& l[11].value == crate::native_k5::divisions(l[0].value,l[1].value)
+        }),
+    ensures p.final_scan.trial_visits(fs,trial,neg,called_at(fs,trial,75),
+            called_at(fs,trial,146),called_at(fs,trial,156),p.prefix,select,p.proper_for_contract()),
+        select.child_visits(fs,trial,neg),
+{
+    reveal(OrdinaryClockTrialPasses::on_path);
+    reveal(OrdinaryTrialProperVisits::on_path);
+    let used = called_at(fs,trial,75);
+    let slots = called_at(fs,trial,146);
+    let hard = called_at(fs,trial,156);
+    let v = path.v;
+    let count = v[first].active.slots[11].value;
+    let scan = p.proper_for_contract();
+    let finish = p.span.back-1;
+    let visits = match p.proper {
+        None => {
+            assert(p.final_scan.returns && p.cut == finish && p.final_scan.exit == select.exit);
+            Seq::<LongTrialVisit>::empty()
+        },
+        Some(observed) => {
+            assert(!p.final_scan.returns);
+            assert(observed.on_path(fs,v,p.cut,finish,trial,neg,slots,hard,count));
+            match observed {
+                OrdinaryTrialProperVisits::Long(s,visits) => {
+                    assert(scan == s && scan.start() == p.final_scan.exit && scan.exit == select.exit);
+                    assert(visits.len() == scan.rounds.len());
+                    visits
+                },
+                OrdinaryTrialProperVisits::Short(_,_) => {
+                    assert(count < 4);
+                    assert(false);
+                    Seq::<LongTrialVisit>::empty()
+                },
+            }
+        },
+    };
+    ordinary_long_visits_on_trace(fs,bytes,path,trial,neg,used,slots,hard,
+        p.prefix,select,p.final_scan,scan,visits,p.cut,finish);
+}
+/// Project the two physical scans and install the original visited-child certificate
+/// at the same PC47/54/55/60 selection boundary.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_clock_select_with_visits(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, clock: usize, trial: usize, guard: usize, neg: usize,
+    seed: ClockSelect) -> (out: (int, ClockSelect))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        select_clock_code(fs,clock,trial,guard,neg), 0 <= first < limit < path.v.len(),
+        path.v[first].active.id == clock && path.v[first].active.vm.frame.pc == 47,
+        path.v[first].active.slots.len() == 15,
+        path.v[limit].callers.len() <= path.v[first].callers.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        seed.code.at.len() > 93 && seed.code.ready.len() > 93,
+        ({
+            let l = path.v[first].active.slots;
+            let used = called_at(fs,trial,75);
+            let slots = called_at(fs,trial,146);
+            let hard = called_at(fs,trial,156);
+            l[11].value < 28 ==> {
+                &&& l[11].value == crate::native_k5::divisions(l[0].value,l[1].value)
+                &&& trial_graph(fs,trial,neg,used,slots,hard)
+                &&& if l[11].value < 4 {clock_slots_closed(fs,slots)} else {clock_slots_closed(fs,hard)}
+            }
+        }),
+    ensures ({
+        let (next,select) = out;
+        let v = path.v;
+        let a = v[first];
+        let end = v[next];
+        let x = select.code;
+        &&& first < next < limit && select.start() == a && x.at[60] == end
+        &&& select.trial_steps(fs,clock,trial) && sum_frame(a,end,60,select.trial_cost())
+        &&& end.heaps == a.heaps && end.active.slots == a.active.slots.update(8,end.active.slots[8])
+        &&& end.active.slots[8].value == select.trial_mask()
+        &&& select.first == seed.first && select.second == seed.second && select.parity == seed.parity
+        &&& x.at.len() == seed.code.at.len() && x.ready.len() == seed.code.ready.len()
+        &&& forall |pc: int| 60 < pc < x.at.len() ==> (#[trigger] x.at[pc]) == seed.code.at[pc]
+        &&& forall |pc: int| 60 < pc < x.ready.len() ==> (#[trigger] x.ready[pc]) == seed.code.ready[pc]
+        &&& if a.active.slots[11].value < 28 {
+            select.child_visits(fs,trial,neg)
+        } else {
+            &&& next == first+7 && select.trial_cost() == 9 && select.trial_mask() == 65280
+        }
+    }),
+{
+    let (next,select,taken) = ordinary_clock_select_trial_composed(
+        fs,bytes,path,first,limit,clock,trial,guard,neg,seed);
+    let count = path.v[first].active.slots[11].value;
+    match taken {
+        None => { assert(count >= 28); },
+        Some(p) => {
+            reveal(OrdinaryClockTrialPasses::on_path);
+            assert(count < 28);
+            if count < 4 {
+                ordinary_clock_select_short_children(fs,bytes,path,first,limit,clock,trial,guard,neg,select,p);
+            } else {
+                ordinary_clock_select_long_children(fs,bytes,path,first,limit,clock,trial,guard,neg,select,p);
+            }
+        },
+    }
+    (next,select)
+}
 /// Read every short scan round and the final output from the same path.
 /// Each continuing round starts the recursion at its actual PC132 edge.
 #[verifier::spinoff_prover]
