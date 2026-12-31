@@ -3596,7 +3596,8 @@ pub(super) fn ordinary_lookup_long_first_read(
     }
     let _ = h.op(14);
     let first = h.stack[0];
-    (first, Ghost(seq![loaded, at, (h.stack@, h.fuel)]))
+    let ghost steps = seq![loaded, at, (h.stack@, h.fuel)];
+    (first, Ghost(steps))
 }
 
 // The four emitted statements update the cursor on the current receiver.
