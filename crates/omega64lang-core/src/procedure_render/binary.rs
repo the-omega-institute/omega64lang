@@ -2251,7 +2251,7 @@ pub(super) fn ordinary_zero_fields_read(
 // The empty-table branch uses the length read by the same receiver.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_empty_skip_read(
-    h: &mut H, Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+    h: &mut H, table: u64, Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
 ) -> (out: (u64, Ghost<Seq<H>>))
     requires ({
         let (fs, bytes, files, id, p) = site;
@@ -2264,17 +2264,19 @@ pub(super) fn ordinary_empty_skip_read(
         &&& fs[id as int].code@[29].kind == Kind::If(38)
     }),
     old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
-    old(h).stack@ == seq![44u64] && old(h).fuel >= 6
-        && old(h).heap@.len() == 45 && old(h).heap@[44]@.len() == 0,
+    old(h).stack@ == seq![table] && old(h).fuel >= 6
+        && old(h).valid(table) && !crate::buffer_rules::is_stream_spec(0, table)
+        && old(h).heap@[table as int]@.len() == 0,
     ensures ({
         let (condition, view) = out;
         let states = view@;
         &&& condition == 0 && states.len() == 4 && states[3] == *final(h)
         &&& states[0].stack@.len() == 0 && states[0].fuel + 1 == old(h).fuel
-        &&& states[1].stack@ == seq![44u64] && states[1].fuel + 2 == old(h).fuel
+        &&& states[1].stack@ == seq![table] && states[1].fuel + 2 == old(h).fuel
         &&& states[2].stack@ == seq![condition] && states[2].fuel + 5 == old(h).fuel
         &&& final(h).stack@.len() == 0 && final(h).fuel + 6 == old(h).fuel
         &&& final(h).fault == 0 && old(h).env(final(h)) && old(h).heap@ == final(h).heap@
+        &&& site.4.at[38].live
     }),
 {
     proof {
@@ -2332,6 +2334,7 @@ pub(super) fn ordinary_parse_advance_read(
         &&& *final(cursor) as int == stop as int + 1
         &&& final(h).stack@.len() == 0 && final(h).fuel + 7 == old(h).fuel
         &&& final(h).fault == 0 && old(h).env(final(h)) && old(h).heap@ == final(h).heap@
+        &&& site.4.at[4].live
     }),
 {
     proof {

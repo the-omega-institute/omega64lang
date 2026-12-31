@@ -5297,6 +5297,7 @@ proof fn ordinary_line_project_record_at(
 )
     requires mode_zero_parse_prefix(fs, bytes, w, path), 0 <= i < path.v.len(),
     ensures path.seg.len() == path.v.len(), path.seg[i] == w[i].segment,
+        path.v[i] == w[i].launch_point(path.v[i].heaps),
 {
     reveal(mode_zero_parse_prefix);
     reveal(projected_launch);
@@ -6855,20 +6856,22 @@ pub(crate) proof fn ordinary_empty_skip_code(
 proof fn ordinary_empty_skip_turns(
     fs: Seq<Function>, bytes: Seq<u8>, a: ModeMachine, heaps: Seq<ReplayHeap>,
     parse: usize, line: usize, fields: usize, row: usize,
-    steps: Seq<(Seq<u64>, u64)>, next: ReplaySegment, receipt: expansion::Written,
+    table: u64, steps: Seq<(Seq<u64>, u64)>, next: ReplaySegment,
+    recorded: (Option<crate::scalar_closure::Seal>, expansion::Written),
 ) -> (out: Seq<ModeMachine>)
     requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
         fs[parse as int].code@.len() <= usize::MAX,
         a.id == parse && a.vm.frame.pc == 26 && a.vm.frame.base == 0
-            && a.vm.stack == seq![expansion::lit(44)] && a.vm.fuel >= 6 && a.slots.len() == 8,
-        a.heap.kind() == 0 && a.heap.valid() && a.heap.size() == 45
-            && a.heap.words()[44]@.len() == 0,
-        a.segment.shaped() && a.segment.nodes().len() + 3 <= crate::audit_rules::K5_ROWS,
+            && a.vm.stack == seq![expansion::lit(table)] && a.vm.fuel >= 6 && a.slots.len() == 8,
+        a.heap.kind() == 0 && a.heap.valid() && a.heap.handle(table as int) && !crate::buffer_rules::is_stream_spec(0, table)
+            && a.heap.words()[table as int]@.len() == 0,
+        a.segment.shaped() && next.shaped(),
         heaps.len() > 0 && heaps.last().valid() && heaps.last().words() == a.heap.words(),
         crate::mode_heap::covered(&heaps.last(), &a.heap), heaps.last().used() <= quota(),
         steps.len() == 4 && steps[0].1 + 1 == a.vm.fuel && steps[1].1 + 2 == a.vm.fuel
-            && steps[2].1 + 5 == a.vm.fuel && steps[3].1 + 6 == a.vm.fuel && steps[2].0 == seq![0u64],
-        expansion::emitted(&a.segment, &next, expansion::Expansion::Condition(expansion::lit(0)), receipt),
+            && steps[2].1 + 5 == a.vm.fuel && steps[3].1 + 6 == a.vm.fuel && steps[1].0 == seq![table] && steps[2].0 == seq![0u64],
+        expansion::transition(&a.segment, &next, expansion::Expansion::Condition(expansion::lit(0)),
+            Ok((recorded.0, Some(recorded.1)))),
     ensures ({
         let b = out[4];
         &&& out.len() == 5 && out[0] == a
@@ -6877,7 +6880,7 @@ proof fn ordinary_empty_skip_turns(
             let x = #[trigger] out[i];
             &&& x.id == parse && x.vm.frame.pc == 26+i
         })
-        &&& b == (ModeMachine { slots: a.slots.update(6, expansion::lit(44)),
+        &&& b == (ModeMachine { slots: a.slots.update(6, expansion::lit(table)),
             vm: b.vm, segment: next, ..a })
         &&& b.vm.frame == (crate::control::ReplayFrame { pc: 38, ..a.vm.frame })
         &&& b.vm.stack.len() == 0 && b.vm.fuel + 6 == a.vm.fuel && next.shaped()
@@ -6886,9 +6889,12 @@ proof fn ordinary_empty_skip_turns(
     ordinary_empty_skip_code(fs, parse, line, fields, row);
     let (store, _) = ordinary_parse_init_store(fs, bytes, a, heaps, 6, steps[0].1 as usize);
     let (read, _) = ordinary_launch_tail_get(fs, bytes, store, heaps, 6, steps[1].1 as usize);
-    assert(read.vm.stack =~= seq![expansion::lit(44)]);
+    assert(read.vm.stack =~= seq![expansion::lit(table)]);
+    crate::buffer_rules::byte_units();
+    assert(read.heap == a.heap && read.segment == a.segment);
+    assert(read.heap.size() <= usize::MAX);
     let len = ordinary_parse_read_word(fs, bytes, read, heaps, 13, steps[2].0.last(), steps[2].1 as usize);
-    let skip = ordinary_parse_guard_if(fs, bytes, len, heaps, 38, steps[3].1 as usize, next, receipt);
+    let skip = ordinary_parse_recorded_if(fs, bytes, len, heaps, 38, steps[3].1 as usize, next, recorded);
     let out = seq![a, store, read, len, skip];
     assert forall |i: int| 0 <= i < 4 implies #[trigger] mode_turn(fs, bytes, out[i], out[i+1], moved()) by {
         assert(out[0] == a && out[1] == store && out[2] == read && out[3] == len && out[4] == skip);
@@ -6906,60 +6912,67 @@ proof fn ordinary_empty_skip_turns(
 pub(crate) proof fn ordinary_empty_skip_path(
     fs: Seq<Function>, bytes: Seq<u8>, parse: usize, line: usize, fields: usize, row: usize,
     w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath,
-    steps: Seq<(Seq<u64>, u64)>, next: ReplaySegment, receipt: expansion::Written,
+    table: u64, steps: Seq<(Seq<u64>, u64)>, next: ReplaySegment,
+    recorded: (Option<crate::scalar_closure::Seal>, expansion::Written),
 ) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
     requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
         fs[parse as int].code@.len() <= usize::MAX,
-        w.len() == 175 && o.len() == 174 && ordinary_after_second_mode(fs, bytes, w, o, 5, 174),
-        path.v.len() == 175 && mode_zero_parse_prefix(fs, bytes, w, path),
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
+        mode_zero_parse_prefix(fs, bytes, w, path),
         ({
-            let a = w[174];
+            let a = w.last();
             &&& a.id == parse && a.vm.frame.pc == 26 && a.vm.frame.base == 0
-            &&& a.vm.stack == seq![expansion::lit(44)] && a.vm.fuel >= 6 && a.slots.len() == 8
-            &&& a.heap.size() == 45 && a.heap.words()[44]@.len() == 0
-            &&& a.segment.nodes().len() + 3 <= crate::audit_rules::K5_ROWS
+            &&& a.vm.stack == seq![expansion::lit(table)] && a.vm.fuel >= 6 && a.slots.len() == 8
+            &&& a.heap.handle(table as int) && !crate::buffer_rules::is_stream_spec(0, table)
+            &&& a.heap.words()[table as int]@.len() == 0
+            &&& next.shaped()
             &&& steps.len() == 4 && steps[0].1 + 1 == a.vm.fuel && steps[1].1 + 2 == a.vm.fuel
-            &&& steps[2].1 + 5 == a.vm.fuel && steps[3].1 + 6 == a.vm.fuel && steps[2].0 == seq![0u64]
-            &&& expansion::emitted(&a.segment, &next, expansion::Expansion::Condition(expansion::lit(0)), receipt)
+            &&& steps[2].1 + 5 == a.vm.fuel && steps[3].1 + 6 == a.vm.fuel && steps[1].0 == seq![table] && steps[2].0 == seq![0u64]
+            &&& expansion::transition(&a.segment, &next, expansion::Expansion::Condition(expansion::lit(0)),
+            Ok((recorded.0, Some(recorded.1))))
         }),
     ensures ({
         let (turns, answers, extended) = out;
-        let b = turns[178];
-        &&& turns.len() == 179 && answers.len() == 178 && turns.take(175) == w && answers.take(174) == o
-        &&& extended.v.len() == 179 && extended.seg.len() == 179
+        let b = turns.last();
+        &&& turns.len() == w.len()+4 && answers.len()+1 == turns.len()
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
         &&& extended.start == path.start && extended.budget == path.budget
-        &&& extended.v.take(175) == path.v && extended.seg.take(175) == path.seg
+        &&& extended.v.take(w.len() as int) == path.v && extended.seg.take(w.len() as int) == path.seg
         &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
-        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, 178)
-        &&& b == (ModeMachine { slots: w[174].slots.update(6, expansion::lit(44)),
-            vm: b.vm, segment: next, ..w[174] })
-        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 38, ..w[174].vm.frame })
-        &&& b.vm.stack.len() == 0 && b.vm.fuel + 6 == w[174].vm.fuel
-        &&& extended.v[178] == b.launch_point(extended.v[178].heaps)
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& b == (ModeMachine { slots: w.last().slots.update(6, expansion::lit(table)),
+            vm: b.vm, segment: next, ..w.last() })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 38, ..w.last().vm.frame })
+        &&& b.vm.stack.len() == 0 && b.vm.fuel + 6 == w.last().vm.fuel
+        &&& extended.v.last() == b.launch_point(extended.v.last().heaps)
+        &&& extended.seg.last() == next
     }),
 {
     ordinary_parse_path_heap(fs, bytes, w, path);
     reveal(mode_zero_parse_prefix);
-    let a = w[174];
+    let j = w.len()-1;
+    let a = w.last();
     let visit = ordinary_empty_skip_turns(fs, bytes, a, path.v.last().heaps, parse, line, fields, row,
-        steps, next, receipt);
+        table, steps, next, recorded);
     assert(w.last() == a);
     let (turns, answers) = ordinary_parse_append_visit(fs, bytes, w, o, visit);
     ordinary_parse_keep_prefix(fs, bytes, turns, path);
     ordinary_empty_skip_code(fs, parse, line, fields, row);
-    assert(guard_turns(fs, bytes, turns, answers, 174, 4)) by {
-        assert forall |i: int| 174 <= i < 178 implies {
+    assert(guard_turns(fs, bytes, turns, answers, j, 4)) by {
+        assert forall |i: int| j <= i < j+4 implies {
             let x = #[trigger] turns[i];
             &&& turned(fs, bytes, turns, answers, i) && answers[i] == moved()
             &&& x.id < fs.len() && x.vm.frame.pc < fs[x.id as int].code@.len()
             &&& projected_parse_kind(fs, bytes, x)
             &&& projected_buffer_growth(fs[x.id as int].code@[x.vm.frame.pc as int].kind, x.vm.stack) == 0
         } by {
-            assert(turns.subrange(174, 179)[i-174] == visit[i-174] && turns[i] == visit[i-174]);
-            ordinary_parse_turn_at(fs, bytes, turns, answers, i, 178);
+            assert(turns.subrange(j, j+5)[i-j] == visit[i-j] && turns[i] == visit[i-j]);
+            ordinary_parse_turn_at(fs, bytes, turns, answers, i, j+4);
         }
     }
-    assert(turns[178] == visit[4]) by { assert(turns.subrange(174, 179)[4] == visit[4]); }
+    assert(turns[j+4] == visit[4]) by { assert(turns.subrange(j, j+5)[4] == visit[4]); }
     let extended = mode_zero_parse_project_guard(fs, bytes, turns, answers, path, 4);
     reveal(projected_launch);
     (turns, answers, extended)
@@ -7033,7 +7046,8 @@ proof fn ordinary_parse_advance_back(
 proof fn ordinary_parse_advance_turns(
     fs: Seq<Function>, bytes: Seq<u8>, a: ModeMachine, heaps: Seq<ReplayHeap>,
     parse: usize, line: usize, fields: usize, row: usize,
-    steps: Seq<(Seq<u64>, u64)>, next: ReplaySegment, word: expansion::Written,
+    steps: Seq<(Seq<u64>, u64)>, next: ReplaySegment,
+    recorded: (Option<crate::scalar_closure::Seal>, expansion::Written),
 ) -> (visit: Seq<ModeMachine>)
     requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
         fs[parse as int].code@.len() <= usize::MAX,
@@ -7041,14 +7055,14 @@ proof fn ordinary_parse_advance_turns(
             && a.vm.stack.len() == 0 && a.slots.len() == 8 && a.slots[5].value < u64::MAX,
         a.heap.kind() == 0 && a.segment.shaped() && heaps.len() > 0 && heaps.last().valid()
             && heaps.last().words() == a.heap.words(),
-        a.segment.nodes().len() + 1 <= crate::audit_rules::K5_ROWS,
-        expansion::emitted(&a.segment, &next,
-            expansion::Expansion::Numeric(0, a.slots[5], expansion::lit(1)), word),
+        expansion::transition(&a.segment, &next,
+            expansion::Expansion::Numeric(0, a.slots[5], expansion::lit(1)), Ok((recorded.0, Some(recorded.1)))),
         steps.len() == 4 && steps[0].1 + 1 == a.vm.fuel && steps[1].1 + 2 == a.vm.fuel
             && steps[2].1 + 6 == a.vm.fuel && steps[3].1 + 7 == a.vm.fuel,
         steps[2].0.len() == 1 && steps[2].0[0] as int == a.slots[5].value as int + 1,
     ensures visit.len() == 6 && visit[0] == a,
         forall |i: int| 0 <= i < 5 ==> #[trigger] mode_turn(fs, bytes, visit[i], visit[i+1], moved()),
+        forall |i: int| 0 <= i < 5 ==> (#[trigger] visit[i]).callers == a.callers,
         forall |i: int| 0 <= i < 5 ==> ({
             let q = #[trigger] visit[i];
             q.id == parse && q.vm.frame.pc == 38 + i
@@ -7056,11 +7070,11 @@ proof fn ordinary_parse_advance_turns(
         visit[4] == (ModeMachine { vm: ReplayState {
             frame: crate::control::ReplayFrame { pc: 42, ..a.vm.frame },
             fuel: steps[3].1 as usize, ..a.vm
-        }, slots: a.slots.update(3, word.0), segment: next, ..a }),
+        }, slots: a.slots.update(3, recorded.1.0), segment: next, ..a }),
         visit[5] == (ModeMachine { vm: ReplayState {
             frame: crate::control::ReplayFrame { pc: 4, ..visit[4].vm.frame }, ..visit[4].vm
         }, ..visit[4] }),
-        next.shaped() && word.0.value as int == a.slots[5].value as int + 1,
+        next.shaped() && recorded.1.0.value as int == a.slots[5].value as int + 1,
 {
     ordinary_parse_advance_code(fs, parse, line, fields, row);
     let (stop, _) = ordinary_launch_tail_get(fs, bytes, a, heaps, 5, steps[0].1 as usize);
@@ -7068,7 +7082,7 @@ proof fn ordinary_parse_advance_turns(
     assert(one.vm.stack =~= seq![a.slots[5], expansion::lit(1)]);
     assert((a.slots[5].value as int + 1) % 0x10000000000000000 == a.slots[5].value as int + 1);
     assert(crate::audit_rules::word_result(0, a.slots[5].value, 1, steps[2].0[0]));
-    let add = ordinary_parse_guard_numeric(fs, bytes, one, heaps, 0, steps[2], next, word);
+    let add = ordinary_parse_recorded_numeric(fs, bytes, one, heaps, 0, steps[2], next, recorded);
     let (stored, _) = ordinary_parse_init_store(fs, bytes, add, heaps, 3, steps[3].1 as usize);
     assert(stored.vm.stack =~= a.vm.stack);
     let head = ordinary_parse_advance_back(fs, bytes, stored, heaps);
@@ -7077,7 +7091,68 @@ proof fn ordinary_parse_advance_turns(
     assert forall |i: int| 0 <= i < 5 implies #[trigger] mode_turn(fs, bytes, visit[i], visit[i+1], moved()) by {
         assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4);
     }
+    assert forall |i: int| 0 <= i < 5 implies (#[trigger] visit[i]).callers == a.callers by {
+        assert(visit[0] == a && visit[1] == stop && visit[2] == one && visit[3] == add && visit[4] == stored);
+    }
     visit
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_parse_advance_history(
+    fs: Seq<Function>, bytes: Seq<u8>, turns: Seq<ModeMachine>, extended: DrivePath, j: int,
+)
+    requires mode_zero_parse_prefix(fs, bytes, turns, extended), 120 <= j, j+5 < extended.v.len(),
+        extended.v[j].heaps.len() > 0,
+        forall |i: int| j <= i < j+5 ==> ({
+            let x = #[trigger] turns[i];
+            &&& x.id < fs.len() && x.vm.frame.pc < fs[x.id as int].code@.len()
+            &&& !buffer_kind(fs[x.id as int].code@[x.vm.frame.pc as int].kind)
+        }),
+    ensures extended.v[j+4].heaps == extended.v[j].heaps && extended.v[j+5].heaps == extended.v[j].heaps,
+{
+    reveal(mode_zero_parse_prefix);
+    reveal(projected_launch);
+    reveal(ModeMachine::launch_point);
+    let v = extended.v;
+    assert forall |i: int| j <= i < j+5 implies !buffer_kind((#[trigger] v[i]).active.kind(fs)) by {
+        assert(v[i] == turns[i].launch_point(v[i].heaps));
+        assert(v[i].active.vm == turns[i].vm && v[i].active.id == turns[i].id);
+    }
+    ordinary_parse_count_history(fs, bytes, v, j, j+4);
+    ordinary_parse_count_history(fs, bytes, v, j, j+5);
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_parse_advance_sites(
+    fs: Seq<Function>, bytes: Seq<u8>, visit: Seq<ModeMachine>,
+    parse: usize, line: usize, fields: usize, row: usize,
+)
+    requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
+        fs[parse as int].code@.len() <= usize::MAX, visit.len() == 6,
+        forall |i: int| 0 <= i < 5 ==> ({
+            let x = #[trigger] visit[i];
+            x.id == parse && x.vm.frame.pc == 38+i
+        }),
+    ensures forall |i: int| 0 <= i < visit.len()-1 ==> ({
+        let x = #[trigger] visit[i];
+        &&& x.id < fs.len() && x.vm.frame.pc < fs[x.id as int].code@.len()
+        &&& projected_parse_kind(fs, bytes, x)
+        &&& projected_buffer_growth(fs[x.id as int].code@[x.vm.frame.pc as int].kind, x.vm.stack) == 0
+        &&& !buffer_kind(fs[x.id as int].code@[x.vm.frame.pc as int].kind)
+    }),
+{
+    ordinary_parse_advance_code(fs, parse, line, fields, row);
+    assert forall |i: int| 0 <= i < 5 implies ({
+        let x = #[trigger] visit[i];
+        &&& x.id < fs.len() && x.vm.frame.pc < fs[x.id as int].code@.len()
+        &&& projected_parse_kind(fs, bytes, x)
+        &&& projected_buffer_growth(fs[x.id as int].code@[x.vm.frame.pc as int].kind, x.vm.stack) == 0
+        &&& !buffer_kind(fs[x.id as int].code@[x.vm.frame.pc as int].kind)
+    }) by {
+        let x = visit[i];
+        assert(x.id == parse && x.vm.frame.pc == 38+i);
+        assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4);
+    }
 }
 
 // Append the actual four observations and the closing brace to the same prefix.
@@ -7085,86 +7160,72 @@ proof fn ordinary_parse_advance_turns(
 pub(crate) proof fn ordinary_parse_advance_path(
     fs: Seq<Function>, bytes: Seq<u8>, parse: usize, line: usize, fields: usize, row: usize,
     w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath,
-    steps: Seq<(Seq<u64>, u64)>, next: ReplaySegment, word: expansion::Written,
+    steps: Seq<(Seq<u64>, u64)>, next: ReplaySegment,
+    recorded: (Option<crate::scalar_closure::Seal>, expansion::Written),
 ) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
     requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
         fs[parse as int].code@.len() <= usize::MAX,
-        w.len() == 179 && o.len() == 178 && ordinary_after_second_mode(fs, bytes, w, o, 5, 178),
-        path.v.len() == 179 && mode_zero_parse_prefix(fs, bytes, w, path),
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
+        mode_zero_parse_prefix(fs, bytes, w, path),
         ({
-            let a = w[178];
+            let a = w.last();
             &&& a.id == parse && a.vm.frame.pc == 38 && a.vm.frame.base == 0
             &&& a.vm.stack.len() == 0 && a.slots.len() == 8 && a.slots[5].value < u64::MAX
-            &&& a.segment.nodes().len() + 1 <= crate::audit_rules::K5_ROWS
-            &&& expansion::emitted(&a.segment, &next,
-                expansion::Expansion::Numeric(0, a.slots[5], expansion::lit(1)), word)
+            &&& expansion::transition(&a.segment, &next,
+                expansion::Expansion::Numeric(0, a.slots[5], expansion::lit(1)), Ok((recorded.0, Some(recorded.1))))
             &&& steps.len() == 4 && steps[0].1 + 1 == a.vm.fuel && steps[1].1 + 2 == a.vm.fuel
             &&& steps[2].1 + 6 == a.vm.fuel && steps[3].1 + 7 == a.vm.fuel
             &&& steps[2].0.len() == 1 && steps[2].0[0] as int == a.slots[5].value as int + 1
         }),
     ensures ({
         let (turns, answers, extended) = out;
-        let a = w[178];
-        let b = turns[182];
-        let c = turns[183];
-        &&& turns.len() == 184 && answers.len() == 183
-        &&& turns.take(179) == w && answers.take(178) == o
-        &&& extended.v.len() == 184 && extended.seg.len() == 184
+        let a = w.last();
+        let b = turns[w.len() as int+3];
+        let c = turns.last();
+        let j = w.len()-1;
+        &&& turns.len() == w.len()+5 && answers.len()+1 == turns.len()
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
         &&& extended.start == path.start && extended.budget == path.budget
-        &&& extended.v.take(179) == path.v && extended.seg.take(179) == path.seg
+        &&& extended.v.take(w.len() as int) == path.v && extended.seg.take(w.len() as int) == path.seg
         &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
-        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, 183)
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
         &&& b == (ModeMachine { vm: ReplayState {
             frame: crate::control::ReplayFrame { pc: 42, ..a.vm.frame },
             fuel: steps[3].1 as usize, ..a.vm
-        }, slots: a.slots.update(3, word.0), segment: next, ..a })
+        }, slots: a.slots.update(3, recorded.1.0), segment: next, ..a })
         &&& c == (ModeMachine { vm: ReplayState {
             frame: crate::control::ReplayFrame { pc: 4, ..b.vm.frame }, ..b.vm
         }, ..b })
-        &&& word.0.value as int == a.slots[5].value as int + 1
-        &&& extended.v[182] == b.launch_point(path.v.last().heaps)
-        &&& extended.v[183] == c.launch_point(path.v.last().heaps)
-        &&& extended.v[182].heaps == path.v.last().heaps && extended.v[183].heaps == path.v.last().heaps
-        &&& extended.seg[182] == next && extended.seg[183] == next
+        &&& recorded.1.0.value as int == a.slots[5].value as int + 1
+        &&& extended.v[j+4] == b.launch_point(path.v.last().heaps)
+        &&& extended.v[j+5] == c.launch_point(path.v.last().heaps)
+        &&& extended.v[j+4].heaps == path.v.last().heaps && extended.v[j+5].heaps == path.v.last().heaps
+        &&& extended.seg[j+4] == next && extended.seg[j+5] == next
     }),
 {
     ordinary_parse_path_heap(fs, bytes, w, path);
-    reveal(mode_zero_parse_prefix);
-    let a = w[178];
-    let visit = ordinary_parse_advance_turns(fs, bytes, a, path.v.last().heaps,
-        parse, line, fields, row, steps, next, word);
-    assert(w.last() == a);
-    let (turns, answers) = ordinary_parse_append_visit(fs, bytes, w, o, visit);
-    ordinary_parse_keep_prefix(fs, bytes, turns, path);
-    ordinary_parse_advance_code(fs, parse, line, fields, row);
-    assert(guard_turns(fs, bytes, turns, answers, 178, 5)) by {
-        assert forall |i: int| 178 <= i < 183 implies {
-            let x = #[trigger] turns[i];
-            &&& turned(fs, bytes, turns, answers, i) && answers[i] == moved()
-            &&& x.id < fs.len() && x.vm.frame.pc < fs[x.id as int].code@.len()
-            &&& projected_parse_kind(fs, bytes, x)
-            &&& projected_buffer_growth(fs[x.id as int].code@[x.vm.frame.pc as int].kind, x.vm.stack) == 0
-        } by {
-            assert(turns.subrange(178, 184)[i-178] == visit[i-178] && turns[i] == visit[i-178]);
-            ordinary_parse_turn_at(fs, bytes, turns, answers, i, 183);
-        }
+    let j = w.len()-1;
+    let visit = ordinary_parse_advance_turns(fs, bytes, w.last(), path.v.last().heaps,
+        parse, line, fields, row, steps, next, recorded);
+    ordinary_parse_advance_sites(fs, bytes, visit, parse, line, fields, row);
+    let (turns, answers, extended) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
+    assert(turns[j+4] == visit[4] && turns.last() == visit[5]) by {
+        assert(turns.subrange(j, turns.len() as int)[4] == visit[4]);
+        assert(turns.subrange(j, turns.len() as int)[5] == visit[5]);
     }
-    let extended = mode_zero_parse_project_guard(fs, bytes, turns, answers, path, 5);
-    let v = extended.v;
-    reveal(projected_launch);
-    assert(turns[182] == visit[4] && turns[183] == visit[5]) by {
-        assert(turns.subrange(178, 184)[4] == visit[4] && turns.subrange(178, 184)[5] == visit[5]);
+    assert forall |i: int| j <= i < j+5 implies ({
+        let x = #[trigger] turns[i];
+        &&& x.id < fs.len() && x.vm.frame.pc < fs[x.id as int].code@.len()
+        &&& !buffer_kind(fs[x.id as int].code@[x.vm.frame.pc as int].kind)
+    }) by {
+        assert(turns[i] == visit[i-j]);
     }
-    assert forall |i: int| 178 <= i < 183 implies (#[trigger] v[i+1]).heaps == v[i].heaps by {
-        assert(v[i] == turns[i].launch_point(v[i].heaps));
-        assert(turns.subrange(178, 184)[i-178] == visit[i-178] && turns[i] == visit[i-178]);
-        assert(!buffer_kind(v[i].active.kind(fs)));
-        ordinary_parse_guard_edge(fs, bytes, v, i);
-        ordinary_parse_guard_heap_step(fs, bytes, v[i], v[i+1]);
-    }
-    assert(v[178] == path.v.last());
-    assert(v[179].heaps == v[178].heaps && v[180].heaps == v[179].heaps
-        && v[181].heaps == v[180].heaps && v[182].heaps == v[181].heaps && v[183].heaps == v[182].heaps);
+    assert(extended.v[j] == path.v.last());
+    ordinary_parse_advance_history(fs, bytes, turns, extended, j);
+    ordinary_line_project_record_at(fs, bytes, turns, extended, j+4);
+    ordinary_line_project_record_at(fs, bytes, turns, extended, j+5);
     (turns, answers, extended)
 }
 
