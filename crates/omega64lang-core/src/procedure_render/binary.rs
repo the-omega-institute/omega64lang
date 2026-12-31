@@ -3225,6 +3225,63 @@ pub(super) fn ordinary_row_call_setup_enter(
     out
 }
 
+// Read rows on the existing receiver and take the length into local 5.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_row_length_read(
+    h: &mut H, rows: u64, Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+) -> (out: (u64, Ghost<Seq<(Seq<u64>, u64)>>))
+    requires ({
+        let (fs, bytes, files, row, p) = site;
+        &&& row < fs.len() && crate::front_guard::parse_write_code(fs,row)
+        &&& procedure::valid_program(fs,PRIMITIVES@)
+        &&& fs[row as int].code@.len() <= usize::MAX
+        &&& p.located(fs,bytes,row,files) && p.at[0].live
+    }),
+    old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+    old(h).stack@.len() == 0 && old(h).valid(rows)
+        && !crate::buffer_rules::is_stream_spec(0,rows) && old(h).fuel >= 5,
+    ensures ({
+        let (length, observed) = out;
+        let steps = observed@;
+        &&& length == old(h).heap@[rows as int]@.len()
+        &&& steps.len() == 3
+        &&& steps[0].0 == seq![rows] && steps[0].1+1 == old(h).fuel
+        &&& steps[1].0 == seq![length] && steps[1].1+4 == old(h).fuel
+        &&& steps[2] == (final(h).stack@, final(h).fuel)
+        &&& final(h).stack@.len() == 0 && final(h).fault == 0
+        &&& final(h).fuel+5 == old(h).fuel
+        &&& old(h).env(final(h)) && final(h).heap == old(h).heap
+        &&& site.4.at[3].live
+    }),
+{
+    proof {
+        let (fs, bytes, files, row, p) = site;
+        crate::front_guard::ordinary_row_length_code(fs,row);
+        render::flow::follow(p,fs,bytes,files,row,0,1);
+        render::flow::follow(p,fs,bytes,files,row,1,2);
+        render::flow::follow(p,fs,bytes,files,row,2,3);
+        assert forall |pc:int| 0 <= pc < 3 implies #[trigger] p.emit[pc] by {
+            assert(pc == 0 || pc == 1 || pc == 2);
+            render::flow::emitted(p,fs,bytes,files,row,pc);
+            ordinary_guard_statement(p,fs,bytes,files,row,pc);
+        }
+    }
+    let ghost before = *h;
+    let _ = h.p(rows);
+    let ghost loaded = (h.stack@, h.fuel);
+    proof {
+        assert(h.stack@ =~= seq![rows]);
+        assert(h.ordinary_len_input());
+        assert(h.view_cells(rows) == before.heap@[rows as int]@);
+    }
+    let _ = h.op(13);
+    proof { assert(h.stack@ =~= seq![before.heap@[rows as int]@.len() as u64]); }
+    let ghost read = (h.stack@, h.fuel);
+    let length = h.take();
+    let ghost steps = seq![loaded,read,(h.stack@,h.fuel)];
+    (length, Ghost(steps))
+}
+
 // The four emitted statements update the cursor on the current receiver.
 // The closing brace has no H operation, including no tick.
 #[verifier::spinoff_prover]
