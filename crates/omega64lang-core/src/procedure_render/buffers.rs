@@ -2523,7 +2523,7 @@ spec fn ordinary_native_guarded(
     &&& path.v.last().heaps.last().used() <= ordinary_initial_replay_charge()+64
     &&& a.heap.words()[42]@.len() == 0
     &&& h.mode == 0 && h.table == 0 && h.fault == 0
-    &&& a.vm.fuel == h.fuel && h.fuel == 499999777 && h.stack@.len() == 0
+    &&& a.vm.fuel == h.fuel && h.fuel == 499999777 && h.stack@.len() == 0 && a.vm.stack.len() == 0
 }
 
 // Execute the same loop guard for both empty and nonempty loaded source.
@@ -10487,6 +10487,65 @@ fn ordinary_first_row_capacity_model(
     let (_, Ghost(next)) = ordinary_row_limit_model(h, segment, length, compiler,
         Ghost(fs), Ghost(files), Ghost(row_at), Ghost(sites.row), Ghost(0nat), Ghost(start))?;
     Ok(Ghost(next))
+}
+
+type NativeOrdinaryFirstLine = (crate::scalar_closure::ReplaySegment, ReplayWord, OrdinaryRowScan,
+    Ghost<(OrdinaryLineTrace, H, render::Positions)>);
+
+// Use the admitted native PC13 state as the actual first nonempty line's caller.
+#[verifier::spinoff_prover]
+fn ordinary_first_line_from_native_guard(
+    h: &mut H, entered: NativeOrdinaryGuarded, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(root): Ghost<crate::procedure::ReplayStart>, Ghost(sites): Ghost<OrdinaryParseSites>,
+    Ghost(input): Ghost<Seq<u8>>,
+) -> (out: Result<NativeOrdinaryFirstLine, crate::scalar_closure::SealFault>)
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        crate::front_guard::parse_write_code(fs, sites.row), procedure::valid_program(fs, procedure::PRIMITIVES@),
+        fs[sites.parse as int].code@.len() <= usize::MAX && fs[sites.row as int].code@.len() <= usize::MAX,
+        ordinary_native_guarded(fs, compiler@, files, root, sites.parse, input, old(h), entered),
+        !entered.2 && 0 < crate::front_guard::line_limit(input, 0),
+    ensures out.is_ok() ==> ({
+        let (segment, counted, scan, view) = out.unwrap();
+        let (ready, before, row_at) = view@;
+        let (admitted, parse_at) = entered.3@;
+        &&& ordinary_line_extends(admitted, ready) && ready.0.len() >= 121
+        &&& before.fuel == 499999768 && before.heap@ == old(h).heap@
+        &&& before.heap@[42]@.len() == 0 && counted.value == 1 && expansion::sourced(&segment, counted)
+        &&& ready.0.last().slots == admitted.0.last().slots.update(4, counted)
+        &&& row_at.located(fs, compiler@, sites.row, files) && segment.shaped()
+        &&& ordinary_nonempty_line_scan_result(fs, compiler@, parse_at, row_at, sites, input,
+            ready, expansion::lit(1), expansion::lit(0), seq![42u64, 7u64, 43u64, counted.value],
+            &before, final(h), &segment, scan)
+    }),
+{
+    reveal(ordinary_native_guarded);
+    let (mut segment, handles, _, Ghost(entry)) = entered;
+    let ghost (trace, parse_at) = entry;
+    let ghost space = crate::front_guard::ordinary_field_space_id(fs, sites.fields);
+    proof {
+        crate::front_guard::ordinary_parse_count_code(fs, sites.parse, sites.line, sites.fields, sites.row);
+        crate::front_guard::ordinary_row_call_setup_code(fs, sites.parse, sites.line, sites.fields, sites.row);
+        crate::front_guard::ordinary_field_space_code(fs, sites.parse, sites.line, sites.fields, sites.row);
+        assert(render::has_positions(fs, compiler@, files, sites.line));
+        assert(render::has_positions(fs, compiler@, files, sites.fields));
+        assert(render::has_positions(fs, compiler@, files, space));
+        assert(render::has_positions(fs, compiler@, files, sites.row));
+        assert(trace.0.last().heap.handle(42));
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, trace.0, trace.2);
+        crate::front_guard::ordinary_line_limit_step(input, 0);
+        assert(!crate::buffer_rules::is_stream_spec(0, handles[0]));
+    }
+    let ghost line_at = choose |p: render::Positions| #[trigger] p.located(fs, compiler@, sites.line, files);
+    let ghost fields_at = choose |p: render::Positions| #[trigger] p.located(fs, compiler@, sites.fields, files);
+    let ghost space_at = choose |p: render::Positions| #[trigger] p.located(fs, compiler@, space, files);
+    let ghost row_at = choose |p: render::Positions| #[trigger] p.located(fs, compiler@, sites.row, files);
+    let mut count = 0;
+    let (counted, scan, Ghost(receipt)) = ordinary_first_counted_row_model(h, &mut segment, &mut count,
+        handles[0], 7, handles[1], compiler, Ghost(input), Ghost(fs), Ghost(files), Ghost(parse_at), Ghost(line_at),
+        Ghost(fields_at), Ghost(space_at), Ghost(row_at), Ghost(sites), Ghost(trace))?;
+    let ghost (ready, before) = receipt;
+    Ok((segment, counted, scan, Ghost((ready, before, row_at))))
 }
 
 // Feed the actual f4 result and saved byte to the original blank decision.
