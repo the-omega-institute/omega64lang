@@ -2390,8 +2390,46 @@ pub(super) fn ordinary_field_space_digit(
     }
 }
 
-// The parent's form-feed test shares the same two loads, Eq and Or as f4.
-// The generated If consumes the physical result of that Or.
+// The two fields sites do the same four operations on the f4 result.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_field_blank_prefix_read(
+    h: &mut H, byte: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions, int)>,
+) -> (out: Ghost<Seq<(Seq<u64>, u64)>>)
+    requires ({
+        let (fs, bytes, files, id, p, pc) = site;
+        &&& id < fs.len() && procedure::valid_function(fs, PRIMITIVES@, id as int)
+        &&& crate::front_guard::ordinary_field_blank_prefix_at(fs[id as int].code@, pc)
+        &&& p.located(fs, bytes, id, files) && p.at[pc].live
+    }),
+    old(h).fault == 0 && old(h).stack@.len() == 1 && old(h).fuel >= 10,
+    ensures ({
+        let s = out@;
+        &&& crate::front_guard::ordinary_space_measured(old(h).stack@, old(h).fuel as int, byte, 12, true, s)
+        &&& final(h).stack@ == seq![old(h).stack@.last() | (byte == 12) as u64]
+        &&& final(h).fuel + 10 == old(h).fuel && final(h).fault == 0
+        &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@
+        &&& site.4.at[site.5+4].live
+    }),
+{
+    proof {
+        let (fs, bytes, files, id, p, pc) = site;
+        render::flow::follow(p, fs, bytes, files, id, pc, pc+1);
+        render::flow::follow(p, fs, bytes, files, id, pc+1, pc+2);
+        render::flow::follow(p, fs, bytes, files, id, pc+2, pc+3);
+        render::flow::follow(p, fs, bytes, files, id, pc+3, pc+4);
+        assert forall |i: int| pc <= i < pc+4 implies #[trigger] p.emit[i] by {
+            assert(i == pc || i == pc+1 || i == pc+2 || i == pc+3);
+            render::flow::emitted(p, fs, bytes, files, id, i);
+            ordinary_guard_statement(p, fs, bytes, files, id, i);
+        }
+    }
+    let Ghost(measured) = ordinary_field_space_digit(h, byte, 12, true);
+    proof { assert(measured.last() == measured[3]); }
+    Ghost(measured)
+}
+
+// At the outer site the generated If also takes the result.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_field_blank_read(
     h: &mut H, byte: u64,
@@ -2418,24 +2456,13 @@ pub(super) fn ordinary_field_blank_read(
         &&& p.at[28].live && p.at[33].live
     }),
 {
+    let ghost (fs, bytes, files, id, p) = site;
+    let Ghost(measured) = ordinary_field_blank_prefix_read(h, byte, Ghost((fs, bytes, files, id, p, 23int)));
     proof {
-        let (fs, bytes, files, id, p) = site;
-        render::flow::follow(p, fs, bytes, files, id, 23, 24);
-        render::flow::follow(p, fs, bytes, files, id, 24, 25);
-        render::flow::follow(p, fs, bytes, files, id, 25, 26);
-        render::flow::follow(p, fs, bytes, files, id, 26, 27);
         render::flow::follow(p, fs, bytes, files, id, 27, 28);
         render::flow::follow(p, fs, bytes, files, id, 27, 33);
-        assert forall |pc: int| 23 <= pc <= 27 implies #[trigger] p.emit[pc] by {
-            assert(p.at[pc].live);
-            render::flow::emitted(p, fs, bytes, files, id, pc);
-            ordinary_guard_statement(p, fs, bytes, files, id, pc);
-        }
-    }
-    let Ghost(measured) = ordinary_field_space_digit(h, byte, 12, true);
-    proof {
-        assert(measured.last() == measured[3]);
-        assert(h.stack@ == seq![old(h).stack@.last() | (byte == 12) as u64]);
+        render::flow::emitted(p, fs, bytes, files, id, 27);
+        ordinary_guard_statement(p, fs, bytes, files, id, 27);
     }
     let taken = h.take() != 0;
     (taken, Ghost(measured))
@@ -3092,6 +3119,75 @@ pub(super) fn ordinary_field_slice_arguments(
 }
 
 // Append the already allocated Slice handle on the same receiver.
+// Read the count on the live field table and tick the loop only if it continues.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_field_count_read(
+    h: &mut H, table: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+) -> (out: ((u64, bool), Ghost<Seq<(Seq<u64>, u64)>>))
+    requires ({
+        let (fs, bytes, files, fields, p) = site;
+        &&& crate::front_guard::ordinary_field_count_site(fs, fields)
+        &&& p.located(fs, bytes, fields, files) && p.at[74].live
+    }),
+    old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+    old(h).stack@.len() == 0 && old(h).valid(table) && !crate::buffer_rules::is_stream_spec(0, table),
+    old(h).fuel >= if old(h).view_cells(table).len() == 5 { 10u64 } else { 11u64 },
+    ensures ({
+        let ((length, full), view) = out;
+        let measured = view@;
+        let fuel = old(h).fuel;
+        &&& length == old(h).heap@[table as int]@.len() && full == (length == 5)
+        &&& measured.len() == 6
+        &&& measured[0].0 == seq![table] && measured[0].1 + 1 == fuel
+        &&& measured[1].0 == seq![length] && measured[1].1 + 4 == fuel
+        &&& measured[2].0 == seq![length, 5u64] && measured[2].1 + 5 == fuel
+        &&& measured[3].0 == seq![full as u64] && measured[3].1 + 9 == fuel
+        &&& measured[4].0.len() == 0 && measured[4].1 + 10 == fuel
+        &&& measured[5] == (final(h).stack@, final(h).fuel)
+        &&& final(h).stack@.len() == 0 && final(h).fuel + (if full { 10int } else { 11int }) == fuel
+        &&& final(h).fault == 0 && old(h).env(final(h)) && final(h).heap@ == old(h).heap@
+        &&& site.4.at[if full { 83int } else { 3int }].live
+    }),
+{
+    proof {
+        let (fs, bytes, files, fields, p) = site;
+        render::flow::follow(p, fs, bytes, files, fields, 74, 75);
+        render::flow::follow(p, fs, bytes, files, fields, 75, 76);
+        render::flow::follow(p, fs, bytes, files, fields, 76, 77);
+        render::flow::follow(p, fs, bytes, files, fields, 77, 78);
+        render::flow::follow(p, fs, bytes, files, fields, 78, 79);
+        render::flow::follow(p, fs, bytes, files, fields, 78, 81);
+        render::flow::follow(p, fs, bytes, files, fields, 79, 83);
+        render::flow::follow(p, fs, bytes, files, fields, 81, 82);
+        render::flow::follow(p, fs, bytes, files, fields, 82, 2);
+        render::flow::follow(p, fs, bytes, files, fields, 2, 3);
+        assert forall |pc: int| 74 <= pc <= 79 || pc == 81 || pc == 82 || pc == 2
+            implies #[trigger] p.emit[pc] by {
+            assert(p.at[pc].live);
+            render::flow::emitted(p, fs, bytes, files, fields, pc);
+            ordinary_guard_statement(p, fs, bytes, files, fields, pc);
+        }
+    }
+    let _ = h.p(table);
+    let ghost loaded = (h.stack@, h.fuel);
+    proof { assert(h.ordinary_len_input()); }
+    let _ = h.op(13);
+    let length = h.stack[0];
+    let ghost read = (h.stack@, h.fuel);
+    let _ = h.p(5);
+    let ghost operands = (h.stack@, h.fuel);
+    let _ = h.op(10);
+    let ghost equal = (h.stack@, h.fuel);
+    let full = h.take() != 0;
+    let ghost branch = (h.stack@, h.fuel);
+    if !full {
+        let _ = h.tick();
+    }
+    let ghost states = seq![loaded, read, operands, equal, branch, (h.stack@, h.fuel)];
+    ((length, full), Ghost(states))
+}
+
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_field_append(
     h: &mut H,
