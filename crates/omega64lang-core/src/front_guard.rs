@@ -83040,6 +83040,8 @@ pub use field_scan::{
     FieldReturn, hash_steps, byte_steps, first_scan_cost,
 };
 #[cfg(verus_keep_ghost)]
+pub(crate) use field_scan::{ordinary_field_body_fold, ordinary_field_body_visit_heaps};
+#[cfg(verus_keep_ghost)]
 use field_scan::ordinary_field_byte_witness;
 
 // The field scanner derives byte locations, allocation failures and costs
@@ -84769,8 +84771,8 @@ impl FieldBody {
         &&& step_result::<()>(fs, id as int, self.head, y.vm, Ok(ReplayProgress::Moved))
         &&& y.id == id && self.heads[0].heaps == a.heaps && self.heads[0].callers == a.callers
         &&& self.heads.last().active.vm.frame.pc != 36
-        &&& forall |i:int| 0 <= i < self.visits.len() ==> self.heads[i].active.vm.frame.pc == 36
-            && #[trigger] self.visit(fs, id, i)
+        &&& forall |i: int| 0 <= i < self.visits.len() ==> (#[trigger] self.heads[i]).active.vm.frame.pc == 36
+        &&& forall |i: int| 0 <= i < self.visits.len() ==> #[trigger] self.visit(fs, id, i)
     }
 
     proof fn prefix(self, fs: Seq<Function>, id: usize, a: RowPoint, s: Seq<u8>,
@@ -84898,6 +84900,143 @@ impl FieldBody {
         same_range(s, p, p, lf, content_limit(s,p), q, h);
         assert(s.subrange(q,h) == source_field(s,p,0));
     }
+}
+
+// The physical path keeps each At snapshot. Ending directly at the limit has
+// no At; a visit that reads a byte adds exactly the current heap once.
+pub(crate) open spec fn ordinary_field_body_visit_heaps(
+    v: Seq<RowPoint>, points: Seq<int>, visits: Seq<FieldInnerVisit>,
+) -> bool {
+    &&& points.len() == visits.len()+1
+    &&& forall |i: int| 0 <= i < visits.len() ==> ({
+        let visit = #[trigger] visits[i];
+        let before = v[points[i]].heaps;
+        let after = v[points[i+1]].heaps;
+        &&& 0 <= points[i] < points[i+1] < v.len()
+        &&& after == if visit.read.len() == 0 { before } else { before.push(before.last()) }
+    })
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_field_body_heap_prefix(
+    v: Seq<RowPoint>, points: Seq<int>, visits: Seq<FieldInnerVisit>, n: nat,
+)
+    requires ordinary_field_body_visit_heaps(v, points, visits),
+        0 <= points[0] < v.len(), v[points[0]].heaps.len() > 0, n <= visits.len(),
+    ensures ({
+        let first = v[points[0]].heaps;
+        let raw = v[points[n as int]].heaps;
+        &&& 0 <= points[n as int] < v.len()
+        &&& first.len() <= raw.len() && raw.take(first.len() as int) == first
+        &&& raw.last() == first.last()
+        &&& forall |k: int| first.len() <= k < raw.len() ==> #[trigger] raw[k] == first.last()
+    }),
+    decreases n,
+{
+    let first = v[points[0]].heaps;
+    if n == 0 {
+        assert(first.take(first.len() as int) =~= first);
+    } else {
+        let i = n-1;
+        ordinary_field_body_heap_prefix(v, points, visits, i as nat);
+        let before = v[points[i]].heaps;
+        let after = v[points[n as int]].heaps;
+        let visit = visits[i];
+        if visit.read.len() != 0 {
+            assert(after == before.push(before.last()));
+            assert(after.take(first.len() as int) =~= before.take(first.len() as int));
+            assert forall |k: int| first.len() <= k < after.len() implies #[trigger] after[k] == first.last() by {
+                if k < before.len() { assert(after[k] == before[k]); }
+                else { assert(after[k] == before.last()); }
+            }
+        } else {
+            assert(after == before);
+        }
+    }
+}
+
+/// Fold recorded visits without replacing the drive's heaps or scalar segments.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_field_body_fold(
+    fs: Seq<Function>, id: usize, path: DrivePath, start: int, initial: RowPoint,
+    points: Seq<int>, visits: Seq<FieldInnerVisit>,
+) -> (body: FieldBody)
+    requires ({
+        let v = path.v;
+        &&& id < fs.len() && 0 <= start && start+3 < v.len() == path.seg.len()
+        &&& v[start].active.id == id && v[start].active.vm.frame.pc == 33
+        &&& initial == (RowPoint { heaps: initial.heaps, ..v[start] })
+        &&& initial.heaps.len() > 0 && v[start].heaps.len() > 0
+        &&& initial.heaps.last() == v[start].heaps.last()
+        &&& super::ordinary_field_body_entry_edges(fs, id, v, start)
+        &&& ordinary_field_body_visit_heaps(v, points, visits)
+        &&& visits.len() > 0 && points[0] == start+3
+        &&& 0 <= points.last() < v.len() && v[points.last()].active.vm.frame.pc == 66
+        &&& v[points.last()].active.id == id
+        &&& forall |i: int| 0 <= i < visits.len() ==> ({
+            let visit = #[trigger] visits[i];
+            let a = v[points[i]];
+            let b = v[points[i+1]];
+            &&& a.active.id == id && a.active.vm.frame.pc == 36
+            &&& visit.steps(fs, id, RowPoint { heaps: initial.heaps, ..a }, RowPoint { heaps: initial.heaps, ..b })
+        })
+    }),
+    ensures ({
+        let v = path.v;
+        let first = v[start].heaps;
+        let raw_end = v[points.last()].heaps;
+        &&& body.steps(fs, id, initial) && body.visits == visits
+        &&& body.store == v[start+1].active.vm && body.head == v[start+2].active.vm
+        &&& body.heads.len() == points.len()
+        &&& forall |i: int| 0 <= i < points.len() ==> ({
+            let h = #[trigger] body.heads[i];
+            &&& 0 <= points[i] < v.len()
+            &&& h == (RowPoint { heaps: initial.heaps, ..v[points[i]] })
+            &&& v[points[i]].heaps.len() > 0
+            &&& v[points[i]].heaps.last() == h.heaps.last()
+        })
+        &&& body.heads.last() == (RowPoint { heaps: initial.heaps, ..v[points.last()] })
+        &&& body.heads.last().active.id == id && body.heads.last().active.vm.frame.pc == 66
+        &&& first.len() <= raw_end.len() && raw_end.take(first.len() as int) == first
+        &&& raw_end.last() == initial.heaps.last()
+        &&& forall |k: int| first.len() <= k < raw_end.len() ==> #[trigger] raw_end[k] == first.last()
+    }),
+{
+    let v = path.v;
+    let heads = Seq::new(points.len(), |i: int| RowPoint { heaps: initial.heaps, ..v[points[i]] });
+    let body = FieldBody { store: v[start+1].active.vm, head: v[start+2].active.vm, heads, visits };
+    assert(body.heads[0] == (RowPoint { heaps: initial.heaps, ..v[start+3] }));
+    assert(points.last() == points[visits.len() as int]);
+    assert(body.heads.last() == body.heads[visits.len() as int]);
+    assert(body.heads.last().active.vm.frame.pc == 66);
+    let x = initial.active;
+    let y = body.heads[0].active;
+    assert(parse_local(fs, id, x.vm, body.store, x.slots, x.slots));
+    assert(parse_local(fs, id, body.store, body.head, x.slots, y.slots));
+    assert(step_result::<()>(fs, id as int, body.head, y.vm, Ok(ReplayProgress::Moved)));
+    assert(y.id == id && body.heads[0].heaps == initial.heaps && body.heads[0].callers == initial.callers);
+    assert forall |i: int| 0 <= i < body.visits.len()
+        implies (#[trigger] body.heads[i]).active.vm.frame.pc == 36 by {
+        assert(body.heads[i] == (RowPoint { heaps: initial.heaps, ..v[points[i]] }));
+        assert(visits[i] == body.visits[i]);
+    }
+    assert forall |i: int| 0 <= i < body.visits.len() implies #[trigger] body.visit(fs, id, i) by {
+        assert(visits[i].steps(fs, id, heads[i], heads[i+1]));
+    }
+    reveal(FieldBody::steps);
+    assert(body.steps(fs, id, initial));
+    assert(v[points[0]].heaps == v[start].heaps);
+    assert forall |i: int| 0 <= i < points.len() implies ({
+        let h = #[trigger] body.heads[i];
+        &&& 0 <= points[i] < v.len()
+        &&& h == (RowPoint { heaps: initial.heaps, ..v[points[i]] })
+        &&& v[points[i]].heaps.len() > 0
+        &&& v[points[i]].heaps.last() == h.heaps.last()
+    }) by {
+        ordinary_field_body_heap_prefix(v, points, visits, i as nat);
+    }
+    ordinary_field_body_heap_prefix(v, points, visits, visits.len());
+    body
 }
 
 /// Replay the five loads, subtraction, slice and push at PCs 66..73.
