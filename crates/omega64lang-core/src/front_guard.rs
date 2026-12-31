@@ -83042,6 +83042,8 @@ pub use field_scan::{
 #[cfg(verus_keep_ghost)]
 pub(crate) use field_scan::{ordinary_field_body_fold, ordinary_field_body_visit_heaps};
 #[cfg(verus_keep_ghost)]
+pub(crate) use field_scan::ordinary_field_commit_history;
+#[cfg(verus_keep_ghost)]
 use field_scan::ordinary_field_byte_witness;
 
 // The field scanner derives byte locations, allocation failures and costs
@@ -85270,6 +85272,45 @@ impl FieldCount {
             assert(back.frame.pc == 82 && head.frame.pc == 2);
         }
     }
+}
+
+/// Carry the two recorded writes into the field scan's canonical history.
+/// The raw DrivePath keeps its At and Len snapshots.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_field_commit_history(
+    fs: Seq<Function>, id: usize, start: RowPoint, raw_append: FieldAppend, raw_count: FieldCount,
+) -> (out: (FieldAppend, FieldCount))
+    requires id < fs.len(), raw_append.steps(fs, id), raw_count.steps(fs, id), raw_count.start == raw_append.next,
+        start == (RowPoint { heaps: start.heaps, ..raw_append.start }),
+        start.heaps.len() > 0 && raw_append.start.heaps.len() > 0,
+        start.heaps.last() == raw_append.start.heaps.last(),
+    ensures ({
+        let (append, count) = out;
+        let after = raw_append.next.heaps.last();
+        &&& append.steps(fs, id) && count.steps(fs, id)
+        &&& append.start == start && count.start == append.next
+        &&& append == (FieldAppend { start: start, next: append.next, ..raw_append })
+        &&& append.next == (RowPoint { heaps: start.heaps.push(raw_append.copy).push(after), ..raw_append.next })
+        &&& append.next.heaps.last() == after
+        &&& count == (FieldCount { start: append.next, next: count.next, ..raw_count })
+        &&& count.next == (RowPoint { heaps: append.next.heaps, ..raw_count.next })
+    }),
+{
+    reveal(FieldAppend::steps);
+    reveal(FieldAppend::prepare);
+    let after = raw_append.next.heaps.last();
+    let heaps = start.heaps.push(raw_append.copy).push(after);
+    let next = RowPoint { heaps, ..raw_append.next };
+    let append = FieldAppend { start, next, ..raw_append };
+    assert(heaps.last() == after);
+    assert(FieldAppend::sliced(fs, id, start, raw_append.states, &raw_append.copy));
+    assert(append.steps(fs, id));
+
+    reveal(FieldCount::steps);
+    let count = FieldCount { start: next, next: RowPoint { heaps, ..raw_count.next }, ..raw_count };
+    assert(count.start.heaps.last() == raw_count.start.heaps.last());
+    assert(count.steps(fs, id));
+    (append, count)
 }
 
 /// Every cursor reached on this line sees the same line and comment limits.
