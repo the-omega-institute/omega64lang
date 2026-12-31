@@ -6530,7 +6530,7 @@ proof fn ordinary_zero_fields_preface(
         crate::mode_heap::covered(&heaps.last(), &a.heap),
         heap.valid() && heap.balanced() && heap.kind() == 0,
         a.heap.text_effect(&heap, Seq::empty(), Ok(a.heap.size() as usize)),
-        steps.len() == 10 && steps[1].1 + 2 == a.vm.fuel && steps[2].1 + 3 == a.vm.fuel
+        steps.len() >= 4 && steps[1].1 + 2 == a.vm.fuel && steps[2].1 + 3 == a.vm.fuel
             && steps[3].1 + 4 == a.vm.fuel,
     ensures ({
         let (visit, hs) = out;
@@ -6547,6 +6547,8 @@ proof fn ordinary_zero_fields_preface(
             &&& p.slots == if i < 2 { a.slots } else { a.slots.update(4, arg(a.heap.size() as u64)) }
         })
         &&& b.vm.fuel == steps[3].1 && b.vm.stack.len() == 0
+        &&& visit[1].vm.stack == seq![arg(a.heap.size() as u64)] && visit[1].vm.fuel == steps[1].1
+        &&& visit[2].vm.fuel == steps[2].1
         &&& b.slots[1] == a.slots[1] && b.slots[2] == a.slots[2]
         &&& b.slots[4] == arg(a.heap.size() as u64) && b.slots.len() == 7 && b.segment == a.segment
     }),
@@ -6979,13 +6981,129 @@ proof fn ordinary_zero_fields_visit(
     visit
 }
 
-pub(crate) open spec fn ordinary_zero_fields_machine(a: ModeMachine, parse: usize) -> bool {
+pub(crate) open spec fn ordinary_fields_call_machine(a: ModeMachine, parse: usize) -> bool {
     &&& a.id == parse && a.vm.frame == (crate::control::ReplayFrame { pc: 25, base: 0, depth: 3 })
     &&& a.slots.len() == 8
     &&& a.vm.stack == seq![a.slots[0], a.slots[3], a.slots[5], expansion::lit(1)]
-    &&& a.slots[3].value == a.slots[5].value
     &&& a.heap.valid() && a.heap.kind() == 0 && a.heap.size() <= crate::buffer_rules::HANDLE_LIMIT
     &&& a.segment.shaped()
+}
+
+pub(crate) open spec fn ordinary_zero_fields_machine(a: ModeMachine, parse: usize) -> bool {
+    ordinary_fields_call_machine(a, parse) && a.slots[3].value == a.slots[5].value
+}
+
+pub(crate) open spec fn ordinary_nonempty_fields_machine(a: ModeMachine, parse: usize) -> bool {
+    let source = a.slots[0].value;
+    &&& ordinary_fields_call_machine(a, parse)
+    &&& a.heap.handle(source as int) && !crate::buffer_rules::is_stream_spec(0, source)
+    &&& a.slots[3].value < a.slots[5].value <= a.heap.words()[source as int]@.len() <= 524288
+}
+
+pub(crate) open spec fn ordinary_nonempty_fields_steps(a: ModeMachine, s: Seq<(Seq<u64>, u64)>) -> bool {
+    &&& s.len() == 8
+    &&& s[0].0.len() == 0 && s[0].1 + 4 == a.vm.fuel
+    &&& s[1].0 == seq![a.heap.size() as u64] && s[1].1 + 6 == a.vm.fuel
+    &&& s[2].0.len() == 0 && s[2].1 + 7 == a.vm.fuel
+    &&& s[3].0.len() == 0 && s[3].1 + 8 == a.vm.fuel
+    &&& s[4].0 == seq![a.slots[3].value] && s[4].1 + 9 == a.vm.fuel
+    &&& s[5].0 == seq![a.slots[3].value, a.slots[5].value] && s[5].1 + 10 == a.vm.fuel
+    &&& s[6].0 == seq![0u64] && s[6].1 + 14 == a.vm.fuel
+    &&& s[7].0.len() == 0 && s[7].1 + 15 == a.vm.fuel
+}
+
+pub(crate) open spec fn ordinary_fields_head_record(
+    a: ModeMachine, compared: ReplaySegment, next: ReplaySegment,
+    eq: (Option<crate::scalar_closure::Seal>, expansion::Written),
+    branch: (Option<crate::scalar_closure::Seal>, expansion::Written),
+) -> bool {
+    &&& next.shaped()
+    &&& expansion::transition(&a.segment, &compared,
+        expansion::Expansion::Numeric(10, a.vm.stack[1], a.vm.stack[2]), Ok((eq.0, Some(eq.1))))
+    &&& expansion::transition(&compared, &next, expansion::Expansion::Condition(eq.1.0),
+        Ok((branch.0, Some(branch.1))))
+}
+
+// Build the child on the actual call receipt and the allocated empty table.
+#[verifier::spinoff_prover]
+proof fn ordinary_nonempty_fields_visit(
+    fs: Seq<Function>, bytes: Seq<u8>, parse: usize, line: usize, fields: usize, row: usize,
+    a: ModeMachine, heaps: Seq<ReplayHeap>, popped: Seq<u64>, steps: Seq<(Seq<u64>, u64)>,
+    heap: ModeHeap, compared: ReplaySegment, next: ReplaySegment,
+    eq: (Option<crate::scalar_closure::Seal>, expansion::Written),
+    branch: (Option<crate::scalar_closure::Seal>, expansion::Written),
+) -> (visit: Seq<ModeMachine>)
+    requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
+        fs[parse as int].code@.len() <= usize::MAX,
+        ordinary_nonempty_fields_machine(a, parse), ordinary_nonempty_fields_steps(a, steps),
+        popped == values(a.vm.stack),
+        heaps.len() > 0 && heaps.last().valid() && heaps.last().words() == a.heap.words()
+            && crate::mode_heap::covered(&heaps.last(), &a.heap),
+        heap.valid() && heap.balanced() && heap.kind() == 0,
+        a.heap.text_effect(&heap, Seq::empty(), Ok(a.heap.size() as usize)),
+        ordinary_fields_head_record(a, compared, next, eq, branch),
+    ensures ({
+        let b = visit[8];
+        let saved = a.callers.push(Waiting { id: a.id, vm: a.vm, slots: a.slots });
+        &&& visit.len() == 9 && visit[0] == a
+        &&& forall |i: int| 0 <= i < 8 ==> #[trigger] mode_turn(fs, bytes, visit[i], visit[i+1], moved())
+        &&& forall |i: int| 1 <= i <= 8 ==> ({
+            let x = #[trigger] visit[i];
+            &&& x.id == fields && x.callers == saved && x.files == a.files
+            &&& x.vm.frame == (crate::control::ReplayFrame {
+                pc: (if i == 8 { 9int } else { i-1 }) as usize, base: 0, depth: 4 })
+            &&& x.vm.fuel == steps[i-1].1
+        })
+        &&& visit[1].slots.take(4) == a.vm.stack && visit[1].vm.stack.len() == 0
+        &&& visit[2].vm.stack == seq![arg(a.heap.size() as u64)]
+        &&& visit[4].slots[4] == arg(a.heap.size() as u64) && visit[4].vm.stack.len() == 0
+        &&& visit[6].vm.stack == seq![a.vm.stack[1], a.vm.stack[2]]
+        &&& visit[6].segment == a.segment && visit[7].segment == compared && b.segment == next
+        &&& b.slots.len() == 7 && b.slots.take(4) == a.vm.stack
+        &&& b.slots[4] == arg(a.heap.size() as u64)
+        &&& b.vm.stack.len() == 0 && b.heap == heap
+    }),
+{
+    ordinary_zero_fields_code(fs, parse, line, fields, row);
+    let args = crate::procedure_render::entry_slots(fs[fields as int], popped, 4);
+    let (child, _) = ordinary_launch_tail_call(fs, bytes, a, heaps, fields, steps[0].1 as usize, args);
+    let (preface, hs) = ordinary_zero_fields_preface(fs, bytes, child, heaps, parse, line, fields, row, steps, heap);
+    let head = preface[3];
+    let (lhs, _) = ordinary_launch_tail_get(fs, bytes, head, hs, 1, steps[4].1 as usize);
+    let (rhs, _) = ordinary_launch_tail_get(fs, bytes, lhs, hs, 2, steps[5].1 as usize);
+    assert(rhs.vm.stack =~= seq![a.vm.stack[1], a.vm.stack[2]]);
+    let checked = ordinary_parse_recorded_numeric(fs, bytes, rhs, hs, 10, steps[6], compared, eq);
+    assert(checked.vm.stack.last().value == 0);
+    let next_head = ordinary_parse_recorded_if(fs, bytes, checked, hs, 9, steps[7].1 as usize, next, branch);
+    let visit = seq![a] + preface + seq![lhs, rhs, checked, next_head];
+    assert(visit[0] == a && visit[1] == child && visit[4] == head);
+    assert(visit[5] == lhs && visit[6] == rhs && visit[7] == checked && visit[8] == next_head);
+    assert forall |i: int| 0 <= i < 8 implies #[trigger] mode_turn(fs, bytes, visit[i], visit[i+1], moved()) by {
+        if 1 <= i < 4 {
+            assert(0 <= i-1 < 3);
+            assert(visit[i] == preface[i-1] && visit[i+1] == preface[(i-1)+1]);
+            assert(mode_turn(fs, bytes, preface[i-1], preface[(i-1)+1], moved()));
+        } else {
+            assert(i == 0 || i == 4 || i == 5 || i == 6 || i == 7);
+        }
+    }
+    assert forall |i: int| 1 <= i <= 8 implies ({
+        let x = #[trigger] visit[i];
+        &&& x.id == fields && x.callers == a.callers.push(Waiting { id: a.id, vm: a.vm, slots: a.slots })
+        &&& x.files == a.files
+        &&& x.vm.frame == (crate::control::ReplayFrame {
+            pc: (if i == 8 { 9int } else { i-1 }) as usize, base: 0, depth: 4 })
+        &&& x.vm.fuel == steps[i-1].1
+    }) by {
+        if i <= 4 {
+            assert(visit[i] == preface[i-1]);
+            assert(i == 1 || i == 2 || i == 3 || i == 4);
+        } else {
+            assert(i == 5 || i == 6 || i == 7 || i == 8);
+        }
+    }
+    assert(next_head.slots.take(4) =~= child.slots.take(4));
+    visit
 }
 
 pub(crate) open spec fn ordinary_zero_fields_observation(
@@ -7199,6 +7317,170 @@ pub(crate) proof fn ordinary_zero_fields_scan_at(
     let (run, scan) = calls.ordinary_walk_zero_fields(fs, bytes, path, line, fields, row, source, cursor);
     reveal(line_progress::line_price);
     (run, scan)
+}
+
+// Recover the original call and allocation from the appended eight states.
+#[verifier::spinoff_prover]
+proof fn ordinary_nonempty_fields_project(
+    fs: Seq<Function>, bytes: Seq<u8>, parse: usize, fields: usize,
+    turns: Seq<ModeMachine>, path: DrivePath, j: int, visit: Seq<ModeMachine>,
+)
+    requires mode_zero_parse_prefix(fs, bytes, turns, path),
+        120 <= j && j+9 == turns.len() == path.v.len(),
+        visit.len() == 9 && turns.subrange(j, turns.len() as int) == visit,
+        path.v[j].heaps.len() > 0 && path.v[j].heaps.last().valid(),
+        ({
+            let a = visit[0];
+            &&& a.id == parse && a.vm.frame.pc == 25
+            &&& fields < parse < fs.len() && 25 < fs[parse as int].code@.len()
+            &&& fs[parse as int].code@[25].kind == Kind::Call(fields)
+            &&& ({
+                let c = fs[fields as int].code@;
+                &&& c.len() == 85 && c[0].kind == Kind::Op(12)
+                &&& c[1].kind == Kind::Local(Local::Set(4)) && c[2].kind == Kind::Loop
+                &&& c[3].kind == Kind::Local(Local::Get(1)) && c[4].kind == Kind::Local(Local::Get(2))
+                &&& c[5].kind == Kind::Op(10) && c[6].kind == Kind::If(9)
+            })
+            &&& forall |i: int| 1 <= i <= 8 ==> ({
+                let x = #[trigger] visit[i];
+                &&& x.id == fields && x.callers == a.callers.push(Waiting { id: a.id, vm: a.vm, slots: a.slots })
+                &&& x.vm.frame.pc == (if i == 8 { 9int } else { i-1 })
+            })
+        }),
+    ensures ({
+        let v = path.v;
+        let s = path.seg;
+        &&& v[j].call(fs, v[j+1])
+        &&& v[j+1].active.slots == visit[1].slots && v[j+1].active.id == fields
+        &&& v[j+2].heaps == v[j].heaps.push(v[j+2].heaps.last())
+        &&& v[j].heaps.last().added(&v[j+2].heaps.last(), Seq::empty())
+        &&& v.last().heaps == v[j+2].heaps
+        &&& v.last().callers == v[j].callers.push(v[j].active)
+        &&& v[j+4].active.vm == visit[4].vm && v[j+4].active.slots == visit[4].slots
+        &&& v[j+6].active.vm.stack == visit[6].vm.stack
+        &&& s[j+6] == visit[6].segment && s[j+7] == visit[7].segment && s.last() == visit[8].segment
+        &&& RowTrace::ordinary_operation(fs, bytes, v[j+6], v[j+7], s[j+6], s[j+7])
+        &&& RowTrace::ordinary_operation(fs, bytes, v[j+7], v[j+8], s[j+7], s[j+8])
+    }),
+{
+    reveal(mode_zero_parse_prefix);
+    reveal(projected_launch);
+    let v = path.v;
+    let end = j+8;
+    assert(v.last() == v[end] && turns.last() == visit[8]);
+    assert forall |i: int| j <= i <= end implies (#[trigger] v[i]) == visit[i-j].launch_point(v[i].heaps) by {
+        assert(turns[i] == visit[i-j]);
+    }
+    assert(v[j].active.kind(fs) == Kind::Call(fields));
+    ordinary_parse_guard_edge(fs, bytes, v, j);
+    ordinary_parse_guard_edge(fs, bytes, v, j+1);
+    assert(v[j].call(fs, v[j+1]));
+    let child = v[j+1];
+    let opened = v[j+2];
+    assert(child.heaps == v[j].heaps);
+    assert(child.active.kind(fs) == Kind::Op(12));
+    child.launch_vm_data(fs, bytes, opened);
+    let ready = child.dispatch_input(fs, opened);
+    assert(child.moved(fs, bytes, opened, ready));
+    child.allocate_word(fs, bytes, opened, ready);
+    assert forall |i: int| j+2 <= i < end implies !buffer_kind((#[trigger] v[i]).active.kind(fs)) by {
+        assert(visit[i-j].id == fields && visit[i-j].vm.frame.pc == i-j-1);
+        assert(i-j == 2 || i-j == 3 || i-j == 4 || i-j == 5 || i-j == 6 || i-j == 7);
+    }
+    ordinary_parse_count_history(fs, bytes, v, j+2, end);
+    let k = j+6;
+    ordinary_line_project_record_at(fs, bytes, turns, path, k);
+    ordinary_line_project_record_at(fs, bytes, turns, path, k+1);
+    ordinary_line_project_record_at(fs, bytes, turns, path, end);
+    let s = path.seg;
+    assert(s.last() == s[end]);
+    assert(RowTrace::ordinary_operation(fs, bytes, v[k], v[k+1], s[k], s[k+1]));
+    let k = k+1;
+    assert(k+1 == end);
+    assert(RowTrace::ordinary_operation(fs, bytes, v[k], v[k+1], s[k], s[k+1]));
+}
+
+// Add the fields call and its first nonempty guard to the same ordinary prefix.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_nonempty_fields_path(
+    fs: Seq<Function>, bytes: Seq<u8>, parse: usize, line: usize, fields: usize, row: usize,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, popped: Seq<u64>, steps: Seq<(Seq<u64>, u64)>,
+    heap: ModeHeap, compared: ReplaySegment, next: ReplaySegment,
+    eq: (Option<crate::scalar_closure::Seal>, expansion::Written),
+    branch: (Option<crate::scalar_closure::Seal>, expansion::Written),
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
+        fs[parse as int].code@.len() <= usize::MAX,
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
+        mode_zero_parse_prefix(fs, bytes, w, path),
+        ordinary_nonempty_fields_machine(w.last(), parse), ordinary_nonempty_fields_steps(w.last(), steps),
+        popped == values(w.last().vm.stack),
+        heap.valid() && heap.balanced() && heap.kind() == 0,
+        w.last().heap.text_effect(&heap, Seq::empty(), Ok(w.last().heap.size() as usize)),
+        ordinary_fields_head_record(w.last(), compared, next, eq, branch),
+    ensures ({
+        let (turns, answers, extended) = out;
+        let a = w.last();
+        let b = turns.last();
+        let j = w.len()-1;
+        let v = extended.v;
+        let s = extended.seg;
+        &&& turns.len() == w.len()+8 && answers.len() == o.len()+8
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
+        &&& extended.start == path.start && extended.budget == path.budget
+        &&& v.len() == turns.len() && s.len() == turns.len()
+        &&& v.take(w.len() as int) == path.v && s.take(w.len() as int) == path.seg
+        &&& v[j].call(fs, v[j+1]) && v[j+1].active.slots.take(4) == a.vm.stack
+        &&& v[j+2].heaps == path.v.last().heaps.push(v[j+2].heaps.last())
+        &&& path.v.last().heaps.last().added(&v[j+2].heaps.last(), Seq::empty())
+        &&& v.last().heaps == v[j+2].heaps && v.last().callers == v[j].callers.push(v[j].active)
+        &&& v[j+4].active.vm.frame.pc == 3 && v[j+4].active.slots[4] == expansion::lit(a.heap.size() as u64)
+        &&& b.vm.fuel + 7 == v[j+4].active.vm.fuel
+        &&& v[j+6].active.vm.stack == seq![a.vm.stack[1], a.vm.stack[2]]
+        &&& s[j+6] == a.segment && s[j+7] == compared && s.last() == next
+        &&& RowTrace::ordinary_operation(fs, bytes, v[j+6], v[j+7], s[j+6], s[j+7])
+        &&& RowTrace::ordinary_operation(fs, bytes, v[j+7], v[j+8], s[j+7], s[j+8])
+        &&& ordinary_field_read_start(b, fields)
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 9, base: 0, depth: 4 })
+        &&& b.vm.fuel == steps[7].1 && b.vm.fuel + 15 == a.vm.fuel && b.vm.stack.len() == 0
+        &&& b.slots.take(4) == a.vm.stack && b.slots[4] == expansion::lit(a.heap.size() as u64)
+        &&& b.heap == heap && b.segment == next && b.files == a.files
+    }),
+{
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    ordinary_zero_fields_code(fs, parse, line, fields, row);
+    let j = w.len()-1;
+    let a = w.last();
+    let visit = ordinary_nonempty_fields_visit(fs, bytes, parse, line, fields, row, a, path.v.last().heaps,
+        popped, steps, heap, compared, next, eq, branch);
+    let (turns, answers) = ordinary_parse_append_visit(fs, bytes, w, o, visit);
+    assert forall |i: int| 0 <= i < 8 implies ({
+        let x = #[trigger] visit[i];
+        &&& x.id < fs.len() && x.vm.frame.pc < fs[x.id as int].code@.len()
+        &&& projected_parse_kind(fs, bytes, x)
+        &&& projected_buffer_growth(fs[x.id as int].code@[x.vm.frame.pc as int].kind, x.vm.stack) == 0
+    }) by {
+        if i == 0 { assert(visit[i] == a); }
+        else { assert(visit[i].id == fields && visit[i].vm.frame.pc == i-1); }
+    }
+    ordinary_parse_keep_prefix(fs, bytes, turns, path);
+    ordinary_line_visit_sites(fs, bytes, turns, answers, visit, j);
+    let extended = mode_zero_parse_project_guard(fs, bytes, turns, answers, path, 8);
+    assert(extended.v[j] == path.v.last());
+    ordinary_nonempty_fields_project(fs, bytes, parse, fields, turns, extended, j, visit);
+    assert(turns.last() == visit[8]);
+    let b = turns.last();
+    assert(b.slots[0] == a.vm.stack[0] && b.slots[1] == a.vm.stack[1]
+        && b.slots[2] == a.vm.stack[2] && b.slots[3] == a.vm.stack[3]);
+    let source = b.slots[0].value;
+    let empty = Seq::<u8>::empty();
+    assert(a.heap.opened(&heap, Seq::new(empty.len(), |i: int| empty[i] as u64)));
+    assert(heap.words()[source as int] == a.heap.words()[source as int]);
+    assert(ordinary_field_read_start(b, fields));
+    (turns, answers, extended)
 }
 
 // Consume the original two first returns. The byte sequence is bound
