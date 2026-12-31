@@ -84604,6 +84604,84 @@ pub struct FieldInnerVisit {
 }
 
 impl FieldInnerVisit {
+    // Only the raw path keeps the additional At observation. The scanner
+    // certificate carries the same tip through this visit without that duplicate.
+    #[verifier::spinoff_prover]
+    pub(crate) proof fn ordinary_inner_visit_from_read(
+        fs: Seq<Function>, id: usize, start: RowPoint, canonical: RowPoint, guard: FieldGuard,
+        read: Seq<ReplayState>, blank: FieldInnerBlank, skip: Option<FieldSkip>, end: RowPoint,
+    ) -> (visit: FieldInnerVisit)
+        requires
+            start.heaps.len() > 0 && canonical.heaps.len() > 0,
+            canonical == (RowPoint { heaps: canonical.heaps, ..start }),
+            canonical.heaps.last() == start.heaps.last(),
+            guard.steps(fs, id, start), guard.next.active.vm.frame.pc == 42,
+            read.len() == 5 && byte_steps(fs, id, guard.next, read, blank.start.active.slots),
+            blank.start == (RowPoint {
+                active: RowFrame { id, vm: read[4], slots: blank.start.active.slots },
+                heaps: guard.next.heaps.push(guard.next.heaps.last()), ..guard.next
+            }),
+            blank.steps(fs, id),
+            if blank.next.active.vm.frame.pc == 61 {
+                &&& skip is Some && skip.unwrap().start == blank.next
+                &&& skip.unwrap().steps(fs, id) && skip.unwrap().next == end
+            } else {
+                skip is None && blank.next == end
+            },
+        ensures visit.steps(fs, id, canonical, RowPoint { heaps: canonical.heaps, ..end }),
+            visit.guard == (FieldGuard { next: RowPoint { heaps: canonical.heaps, ..guard.next }, ..guard }),
+            visit.read == read,
+            end.heaps == start.heaps.push(start.heaps.last()),
+    {
+        let heaps = canonical.heaps;
+        let f = blank.prefix;
+        reveal(FieldGuard::steps);
+        reveal(FieldInnerBlank::steps);
+        reveal(FieldSpace::steps);
+        reveal(FieldSpace::piece);
+        reveal(byte_steps);
+        let observed_guard = FieldGuard { next: RowPoint { heaps, ..guard.next }, ..guard };
+        assert(observed_guard.steps(fs, id, canonical));
+        reveal(FieldSkip::steps);
+        let prefix = FieldSpace {
+            call: RowPoint { heaps, ..f.call }, entered: RowPoint { heaps, ..f.entered },
+            exit: RowPoint { heaps, ..f.exit }, resumed: RowPoint { heaps, ..f.resumed }, ..f
+        };
+        let body = FieldInnerBlank {
+            start: RowPoint { heaps, ..blank.start }, prefix,
+            next: RowPoint { heaps, ..blank.next }, ..blank
+        };
+        assert(prefix.call.call(fs, prefix.entered));
+        assert(prefix.exit.resume(fs, prefix.resumed));
+        assert(f.steps(fs, id, blank.start));
+        assert(prefix.piece(fs, 0) && prefix.piece(fs, 3) && prefix.piece(fs, 7) && prefix.piece(fs, 11));
+        assert(prefix.steps(fs, id, body.start));
+        assert(FieldInnerBlank::suffix_steps(fs, id, prefix.test, prefix.resumed, body.at, body.jump, body.next));
+        assert(body.steps(fs, id));
+        let back = if let Some(s) = skip {
+            let y = FieldSkip { start: RowPoint { heaps, ..s.start }, next: RowPoint { heaps, ..s.next }, ..s };
+            assert(y.steps(fs, id));
+            Some(y)
+        } else { None };
+        reveal(FieldInnerVisit::steps);
+        FieldInnerVisit { guard: observed_guard, read, blank: Some(body), skip: back }
+    }
+
+    pub(crate) proof fn ordinary_inner_visit_at_limit(
+        fs: Seq<Function>, id: usize, start: RowPoint, canonical: RowPoint, guard: FieldGuard,
+    ) -> (visit: FieldInnerVisit)
+        requires guard.steps(fs, id, start), guard.next.active.vm.frame.pc == 66,
+            canonical == (RowPoint { heaps: canonical.heaps, ..start }),
+            canonical.heaps.len() > 0 && start.heaps.len() > 0 && canonical.heaps.last() == start.heaps.last(),
+        ensures visit.steps(fs, id, canonical, RowPoint { heaps: canonical.heaps, ..guard.next }),
+            visit.read.len() == 0 && guard.next.heaps == start.heaps,
+    {
+        reveal(FieldInnerVisit::steps);
+        reveal(FieldGuard::steps);
+        let guard = FieldGuard { next: RowPoint { heaps: canonical.heaps, ..guard.next }, ..guard };
+        FieldInnerVisit { guard, read: seq![], blank: None, skip: None }
+    }
+
     #[verifier::opaque]
     pub closed spec fn steps(self, fs: Seq<Function>, id: usize, a: RowPoint, b: RowPoint) -> bool {
         let g = self.guard.next;

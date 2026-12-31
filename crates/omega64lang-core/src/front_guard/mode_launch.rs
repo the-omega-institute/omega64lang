@@ -2282,6 +2282,70 @@ spec fn ordinary_field_space_witness_sites(
     })
 }
 
+// Join the guard, At, f4, and decision from this visit's contiguous ordinary path.
+#[verifier::spinoff_prover]
+proof fn ordinary_field_inner_visit_witness(
+    fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, path: DrivePath,
+    fields: usize, child: usize, i: int,
+    canonical: RowPoint, guard: FieldGuard, read: Seq<ReplayState>, at: Seq<ReplayState>, jump: Option<ReplayState>,
+    skip: Option<FieldSkip>,
+) -> (visit: FieldInnerVisit)
+    requires
+        mode_zero_parse_prefix(fs, bytes, w, path),
+        ({
+            let v = path.v;
+            let j = i+8;
+            let t = j+22;
+            let b = if skip is Some { t+7 } else { t+8 };
+            let e = if skip is Some { t+13 } else { b };
+            &&& 0 <= i && e < v.len()
+            &&& v[i].heaps.len() > 0 && canonical.heaps.len() > 0
+            &&& canonical == (RowPoint { heaps: canonical.heaps, ..v[i] })
+            &&& canonical.heaps.last() == v[i].heaps.last()
+            &&& guard.steps(fs, fields, v[i]) && guard.next == v[i+4]
+            &&& guard.next.active.vm.frame.pc == 42
+            &&& read == Seq::new(5, |k: int| v[i+4+k].active.vm)
+            &&& field_scan::byte_steps(fs, fields, guard.next, read, v[j].active.slots)
+            &&& v[j] == (RowPoint {
+                active: RowFrame { id: fields, vm: read[4], slots: v[j].active.slots },
+                heaps: guard.next.heaps.push(guard.next.heaps.last()), ..guard.next
+            })
+            &&& ordinary_field_space_witness_sites(fs, v, fields, child, j, 46)
+            &&& FieldInnerBlank::suffix_steps(fs, fields, v[t].active.vm, v[t], at, jump, v[b])
+            &&& if skip is Some {
+                &&& v[b].active.vm.frame.pc == 61 && skip.unwrap().start == v[b]
+                &&& skip.unwrap().next == v[e] && skip.unwrap().steps(fs, fields)
+            } else { v[b].active.vm.frame.pc == 66 }
+        }),
+    ensures ({
+        let v = path.v;
+        let e = if skip is Some { i+43 } else { i+38 };
+        &&& visit.steps(fs, fields, canonical, RowPoint { heaps: canonical.heaps, ..v[e] })
+        &&& visit.read == read
+        &&& v[e].heaps == v[i].heaps.push(v[i].heaps.last())
+    }),
+{
+    reveal(mode_zero_parse_prefix);
+    let v = path.v;
+    let j = i+8;
+    let t = j+22;
+    let b = if skip is Some { t+7 } else { t+8 };
+    let e = if skip is Some { t+13 } else { b };
+    let prefix = ordinary_field_space_witness(fs, bytes, w, path, fields, child, j, 46);
+    assert forall |k: int| j+18 <= k < t implies ({
+        let site = (#[trigger] v[k]).active.kind(fs);
+        matches!(site, Kind::Local(_) | Kind::Op(8 | 10))
+    }) by {
+        assert(k == j+18 || k == j+19 || k == j+20 || k == j+21);
+    }
+    ordinary_field_space_witness_context(fs, bytes, v, j+18, t);
+    assert(prefix.resumed.active.slots == v[t].active.slots);
+    assert(FieldInnerBlank::suffix_steps(fs, fields, prefix.test, prefix.resumed, at, jump, v[b]));
+    let blank = FieldInnerBlank { start: v[j], prefix, at, jump, next: v[b] };
+    reveal(FieldInnerBlank::steps);
+    FieldInnerVisit::ordinary_inner_visit_from_read(fs, fields, v[i], canonical, guard, read, blank, skip, v[e])
+}
+
 // Reuse the field scan's decoded code and obtain the five actual depths.
 #[verifier::spinoff_prover]
 pub(crate) proof fn ordinary_field_blank_code(
