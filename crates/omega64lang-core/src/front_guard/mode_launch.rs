@@ -12121,6 +12121,84 @@ pub(crate) proof fn ordinary_row_call_setup_path(
     (turns,answers,extended,entry)
 }
 
+#[verifier::spinoff_prover]
+proof fn ordinary_row_write_resume_segment(
+    fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, seg: Seq<ReplaySegment>, i: int,
+)
+    requires RowTrace::ordinary_edges(fs,bytes,v,seg), 0 <= i < v.len()-1,
+        matches!(v.index(i).active.kind(fs), Kind::Return | Kind::Finish | Kind::Op(22)),
+    ensures seg[i] == seg[i+1],
+{
+    assert(RowTrace::ordinary_operation(fs,bytes,v[i],v[i+1],seg[i],seg[i+1]));
+}
+
+// Use the continuation of the same PC35 call. A nested return does not
+// count as the row writer returning to the parser.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_row_write_first_return(
+    fs: Seq<Function>, bytes: Seq<u8>, prefix: DrivePath, path: DrivePath,
+    entry: RowEntry, parse: usize, line: usize, fields: usize, row: usize, limit: int,
+) -> (back: int)
+    requires
+        field_sites(fs,parse,line,fields,row),
+        vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        7 <= prefix.v.len() && prefix.v.len() == prefix.seg.len(),
+        path.start == prefix.start && path.budget == prefix.budget,
+        path.v.take(prefix.v.len() as int) == prefix.v,
+        path.seg.take(prefix.seg.len() as int) == prefix.seg,
+        prefix.v.len()-1 < limit && limit+1 < path.v.len(),
+        ({
+            let j = prefix.v.len()-7;
+            let a = prefix.v[j+5];
+            let c = prefix.v[j+6];
+            &&& a.active.id == parse && a.active.vm.frame.pc == 35
+            &&& c.active.vm.frame.pc == 0 && a.call(fs,c)
+            &&& entry.states == Seq::new(6, |i:int| prefix.v[j+i].active.vm)
+            &&& entry.slots == a.active.slots && entry.loads(fs,parse,row,c.active)
+            &&& path.v[limit].callers.len() <= a.callers.len()
+        }),
+    ensures ({
+        let call = prefix.v.len()-2;
+        let v = path.v;
+        let a = v[call];
+        let c = v[call+1];
+        let end = v[back-1];
+        let resumed = v[back];
+        let next = v[back+1];
+        &&& call+1 < back <= limit
+        &&& RowTrace::ordinary_shallower(v,call+1).index_of_first(true) == Some(back-call-1)
+        &&& a == prefix.v[call] && c == prefix.v[call+1]
+        &&& path.seg[call+1] == prefix.seg[call+1]
+        &&& entry.loads(fs,parse,row,c.active) && a.call(fs,c)
+        &&& forall |i:int| call+1 <= i < back
+            ==> (#[trigger] v[i]).callers.len() > a.callers.len()
+        &&& end.active.id == row && end.callers == c.callers
+        &&& end.resume(fs,resumed)
+        &&& resumed.active.id == parse && resumed.active.vm.frame.pc == 36
+        &&& resumed.active.kind(fs) == Kind::Op(22)
+        &&& resumed.moved(fs,seq![],next,resumed.dispatch_input(fs,next))
+        &&& next.active.id == parse && next.active.vm.frame.pc == 37
+        &&& next.active.slots == a.active.slots && next.callers == a.callers
+        &&& next.active.vm.stack == end.active.vm.stack.drop_last()
+        &&& next.active.vm.fuel+2 == end.active.vm.fuel && next.heaps == end.heaps
+        &&& path.seg[back-1] == path.seg[back] && path.seg[back] == path.seg[back+1]
+    }),
+{
+    reveal(field_sites);
+    reveal(parse_write_dispatch);
+    reveal(parse_loop_code);
+    let call = prefix.v.len()-2;
+    let v = path.v;
+    assert(v[call] == prefix.v[call] && v[call+1] == prefix.v[call+1]);
+    let back = RowTrace::ordinary_walk_call_return(fs,bytes,v,call,limit);
+    assert(v[back-1].callers == v[call+1].callers);
+    ordinary_column_loop_actor(fs,bytes,v,call,back-1,row);
+    ordinary_column_loop_drop(fs,bytes,v,back);
+    ordinary_row_write_resume_segment(fs,bytes,v,path.seg,back-1);
+    ordinary_row_write_resume_segment(fs,bytes,v,path.seg,back);
+    back
+}
+
 // The decoded loop advances from the line_end result in slot 5.
 pub(crate) proof fn ordinary_parse_advance_code(
     fs: Seq<Function>, parse: usize, line: usize, fields: usize, row: usize,
