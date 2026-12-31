@@ -1,4 +1,4 @@
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -922,12 +922,12 @@ pub open spec fn runtime_method_boundary(prefix: Seq<u8>, marks: Seq<RuntimeMark
 /// Each successful comparison binds the checked bytes to the expected
 /// projection supplied for that method.
 pub open spec fn runtime_method_matched(
-    prefix: Seq<u8>, marks: Seq<RuntimeMark>, expected: Seq<&[u8]>, method: int,
+    prefix: Seq<u8>, marks: Seq<RuntimeMark>, expected: Seq<String>, method: int,
 ) -> bool {
     let start = runtime_method_boundary(prefix, marks, method);
     let end = runtime_method_boundary(prefix, marks, method + 1);
     &&& 0 <= start <= end <= prefix.len()
-    &&& prefix.subrange(start, end) == expected[method]@
+    &&& prefix.subrange(start, end) == vstd::utf8::encode_utf8(expected[method]@)
 }
 }
 
@@ -946,14 +946,15 @@ pub open spec fn runtime_method_matched(
             &&& line == marks[RUNTIME_METHOD_MARKERS@[method as int] as int].line
             &&& start as int == runtime_method_boundary(prefix@, marks@, method as int)
             &&& end as int == runtime_method_boundary(prefix@, marks@, method as int + 1)
-            &&& first <= expected[method as int].len() && first <= end - start
+            &&& first <= vstd::utf8::encode_utf8(expected@[method as int]@).len()
+                && first <= end - start
             &&& forall |i: int| 0 <= i < method ==>
                 #[trigger] runtime_method_matched(prefix@, marks@, expected@, i)
         },
     }
 ))]
 pub fn compare_runtime_methods(
-    prefix: &[u8], marks: &[RuntimeMark], expected: &[&[u8]; 14],
+    prefix: &[u8], marks: &[RuntimeMark], expected: &[String; 14],
 ) -> Result<usize, RuntimeMethodFault> {
     let mut start = marks[RUNTIME_METHOD_MARKERS[0]].start;
     let mut method = 0;
@@ -972,7 +973,8 @@ pub fn compare_runtime_methods(
         if end < start {
             return Err(RuntimeMethodFault::Boundary(end));
         }
-        let next = match compare_next(prefix, start, end, expected[method]) {
+        let body = expected[method].as_str().as_bytes();
+        let next = match compare_next(prefix, start, end, body) {
             Ok(next) => next,
             Err(first) => return Err(RuntimeMethodFault::Bytes {
                 method, line: marks[RUNTIME_METHOD_MARKERS[method]].line, start, end, first,

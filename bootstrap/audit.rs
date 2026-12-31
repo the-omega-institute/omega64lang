@@ -19,11 +19,11 @@ mod tests;
 mod meter;
 
 use omega64lang_core::audit_rules::{
-    compare_next, first_difference, scan_runtime_markers, LaunchSectionFault,
-    RuntimeMethodFault, RUNTIME_MARKERS,
+    compare_next, first_difference, LaunchSectionFault, RuntimeMark, RuntimeMethodFault,
+    RUNTIME_MARKERS,
 };
 use omega64lang_core::procedure::ARTIFACT_LIMIT;
-use omega64lang_core::procedure_render::{prepare_runtime_sections, RuntimeRun, RuntimeSectionFault};
+use omega64lang_core::procedure_render::{self, RuntimePreparationFault, RuntimeRun, RuntimeSectionFault};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -480,9 +480,8 @@ fn check_stops(methods: &str, calls: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-// Recognize the generator's standalone boundary lines, not arbitrary Rust.
-// verus-boundary 5b25b3d98add20ba3e41b9c677856061baffac5384637cb71c74873e7ccef4fc 按原次序调用宿主投影及已验证的字节比较，将原拒绝翻译成首差诊断或交还同次 run。
-fn prepare_runtime(prefix: &[u8]) -> Result<RuntimeRun, String> {
+// verus-boundary de58f40c6d9cd7ae105795ab233f74e6f21a913d2971dd9e5154aadf7ce246d3 核对数值前缀并交回原边界与后续状态起始行。
+fn read_runtime_reference(prefix: &[u8]) -> Result<(usize, usize), String> {
     // The bootstrap shares the numeric methods up to the business-only row wrapper.
     let proved = omega64lang_core::business_runtime::proved_prefix()?;
     let numeric = omega64lang_core::business_runtime::bootstrap_numeric_prefix(proved.as_bytes())
@@ -490,31 +489,50 @@ fn prepare_runtime(prefix: &[u8]) -> Result<RuntimeRun, String> {
     let end = numeric.len();
     let mut at = 0;
     compare_at("program.rs numeric", numeric, prefix, 1, &mut at, end.min(prefix.len()))?;
+    Ok((end, proved[..end].lines().count() + 1))
+}
 
-    let invalid = |offset| format!("program.rs: byte {offset}: missing or ambiguous runtime method boundaries");
-    let marks = scan_runtime_markers(prefix).map_err(invalid)?;
+// verus-boundary bbaeedda8e6ce97159e905846669c04c7302460195c5dbb6382a8e92b56c1f43 将核心判定的标记拒绝位置格式化。
+fn invalid_runtime_boundary(offset: usize) -> String {
+    format!("program.rs: byte {offset}: missing or ambiguous runtime method boundaries")
+}
+
+// verus-boundary 5c8d4c32eaa45b8c41e17c3bd43f4facac490335a2ead27d914a2066ae157656 供应固定源码的方法投影并核对标记前的宿主状态布局。
+fn approve_runtime_methods(
+    prefix: &[u8], (end, line): (usize, usize), marks: &[RuntimeMark],
+) -> Result<[String; 14], String> {
     let methods = runtime_methods()?;
     let owner = marks[0].start;
     let tick = marks[1].start;
-    if tick != owner + RUNTIME_MARKERS[0].len() { return Err(invalid(tick)); }
-    if owner < end { return Err(invalid(owner)); }
-    compare_at("program.rs H::state", STATE.as_bytes(), prefix,
-        proved[..end].lines().count() + 1, &mut at, owner)?;
-    let sections = methods.each_ref().map(|method| method.as_bytes());
+    if tick != owner + RUNTIME_MARKERS[0].len() { return Err(invalid_runtime_boundary(tick)); }
+    if owner < end { return Err(invalid_runtime_boundary(owner)); }
+    let mut at = end;
+    compare_at("program.rs H::state", STATE.as_bytes(), prefix, line, &mut at, owner)?;
+    Ok(methods)
+}
+
+// verus-boundary d1105611734eee847ca9fd1895769e1f760fad8fde0e53ecb5922547f6cc48de 从同一固定模型读发布与启动投影，保留原次序。
+fn project_startup() -> Result<(String, String), String> {
     let buffers = include_str!("../crates/omega64lang-core/src/procedure_render/buffers.rs");
+    Ok((project_publish(buffers)?, project_launch(buffers)?))
+}
+
+// verus-boundary ef0535a4aea66ecbc8452cae83fd25f0734d4c15131b06cfe0363096be86e46b 产生固定 run 的投影，并计算该投影在原文件中的起始行。
+fn project_runtime_run(line: usize, publication: &str, launch: &str) -> Result<(usize, Vec<u8>), String> {
     let binary = include_str!("../crates/omega64lang-core/src/procedure_render/binary.rs");
-    prepare_runtime_sections(
-        prefix,
-        &marks,
-        &sections,
-        || Ok((project_publish(buffers)?, project_launch(buffers)?)),
-        |publication, launch| {
-            let line = marks[18].line + publication.lines().count() + launch.lines().count();
-            Ok((line, project_run(binary)?))
-        },
-    ).map_err(|fault| match fault {
+    Ok((line + publication.lines().count() + launch.lines().count(), project_run(binary)?))
+}
+
+// verus-boundary b09302b1be1cab2689df0ea0db6b31be4491e018a8ff290b01b90d61a479ea0b 保留联合核心产生的首个宿主拒绝并还原其原诊断文本。
+fn runtime_preparation_error(prefix: &[u8], failure: RuntimePreparationFault<String>) -> String {
+    let (fault, marks, methods) = match failure {
+        RuntimePreparationFault::Reference(error) | RuntimePreparationFault::Approval(error) => return error,
+        RuntimePreparationFault::Markers(offset) => return invalid_runtime_boundary(offset),
+        RuntimePreparationFault::Sections(fault, marks, methods) => (fault, marks, methods),
+    };
+    match fault {
         RuntimeSectionFault::Method(RuntimeMethodFault::Boundary(offset))
-        | RuntimeSectionFault::PublishBoundary(offset) => invalid(offset),
+        | RuntimeSectionFault::PublishBoundary(offset) => invalid_runtime_boundary(offset),
         RuntimeSectionFault::Method(RuntimeMethodFault::Bytes { method, line, start, end, first }) => {
             let subject = [
                 "program.rs H::tick/p/take", "program.rs H::charge",
@@ -525,7 +543,7 @@ fn prepare_runtime(prefix: &[u8]) -> Result<RuntimeRun, String> {
                 "program.rs H::pack", "program.rs H::save",
                 "program.rs H::binary", "program.rs H::op",
             ][method];
-            comparison_error(subject, sections[method], prefix, line, start, end, first)
+            comparison_error(subject, methods[method].as_bytes(), prefix, line, start, end, first)
         },
         RuntimeSectionFault::Launch { publish, publication, launch, error } => match error {
             LaunchSectionFault::Publish { end, first } => comparison_error(
@@ -537,7 +555,14 @@ fn prepare_runtime(prefix: &[u8]) -> Result<RuntimeRun, String> {
             ),
         },
         RuntimeSectionFault::Projection(error) => error,
-    })
+    }
+}
+
+#[cfg(test)]
+fn prepare_runtime(prefix: &[u8]) -> Result<RuntimeRun, String> {
+    procedure_render::prepare_runtime(
+        prefix, read_runtime_reference, approve_runtime_methods, project_startup, project_runtime_run,
+    ).map_err(|error| runtime_preparation_error(prefix, error))
 }
 
 // verus-boundary 81f9339b7fa7f76103d6b64b9bcfd89f0e5749a7ee2ecb64c14b8d529b6b3741 用末段原比较位置格式化宿主首错。

@@ -1,7 +1,8 @@
 //! Canonical user functions and v2 node records consumed by the self audit.
 //! Ghost prefixes retain the PC of an omitted statement as well as live lines.
-use alloc::vec::Vec;
 use alloc::string::String;
+use alloc::vec::Vec;
+use crate::audit_rules::{RuntimeMark, scan_runtime_markers};
 use crate::business_render::{append, write_decimal};
 use crate::control::Reach;
 use crate::procedure::{Function, Kind};
@@ -2325,7 +2326,7 @@ verus! {
 /// which will subsequently be compared with the returned run.
 pub open spec fn prepared_runtime_sections(
     prefix: Seq<u8>, run: RuntimeRun, marks: Seq<crate::audit_rules::RuntimeMark>,
-    methods: Seq<&[u8]>, publication: Seq<u8>, launch: Seq<u8>,
+    methods: Seq<String>, publication: Seq<u8>, launch: Seq<u8>,
 ) -> bool {
     let publish_start = crate::audit_rules::runtime_method_boundary(prefix, marks, 14);
     let launch_start = publish_start + publication.len();
@@ -2336,6 +2337,24 @@ pub open spec fn prepared_runtime_sections(
     &&& 0 <= publish_start <= launch_start <= run.start <= prefix.len()
     &&& prefix.subrange(publish_start, launch_start) == publication
     &&& prefix.subrange(launch_start, run.start as int) == launch
+}
+
+/// Connect the selected section bytes to the host projections that supplied them.
+#[verifier::prophetic]
+pub open spec fn runtime_prepared<'a, E, A, P>(
+    prefix: Seq<u8>, run: RuntimeRun, approve: A, project: P,
+) -> bool
+where
+    A: FnOnce(&'a [u8], (usize, usize), &[RuntimeMark]) -> Result<[String; 14], E>,
+    P: FnOnce() -> Result<(String, String), E>,
+{
+    exists |input: &'a [u8], reference: (usize, usize), marks: &[RuntimeMark],
+            methods: [String; 14], startup: (String, String)|
+        #[trigger] approve.ensures((input, reference, marks), Ok(methods))
+        && #[trigger] project.ensures((), Ok(startup))
+        && input@ == prefix
+        && prepared_runtime_sections(prefix, run, marks@, methods@,
+            encode_utf8(startup.0@), encode_utf8(startup.1@))
 }
 
 /// The host preparation and the final comparison concern one prefix and run.
@@ -2383,21 +2402,22 @@ pub fn compare_runtime_run(prefix: &[u8], run: &RuntimeRun) -> Result<(), usize>
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires crate::audit_rules::checked_marks(prefix@, marks@),
         project.requires(()),
-        forall |publication: &str, launch: &str| #[trigger] make_run.requires((publication, launch)),
+        forall |line: usize, publication: &str, launch: &str|
+            #[trigger] make_run.requires((line, publication, launch)),
     ensures match out {
-            Ok(run) => exists |text: (String, String)| #[trigger] project.ensures((), Ok(text))
-                && prepared_runtime_sections(prefix@, run, marks@, methods@,
-                    encode_utf8(text.0@), encode_utf8(text.1@)),
-            Err(_) => true,
+        Ok(run) => exists |text: (String, String)| #[trigger] project.ensures((), Ok(text))
+            && prepared_runtime_sections(prefix@, run, marks@, methods@,
+                encode_utf8(text.0@), encode_utf8(text.1@)),
+        Err(_) => true,
     },
 ))]
-pub fn prepare_runtime_sections<E, P, F>(
-    prefix: &[u8], marks: &[crate::audit_rules::RuntimeMark], methods: &[&[u8]; 14],
+fn prepare_runtime_sections<E, P, F>(
+    prefix: &[u8], marks: &[RuntimeMark], methods: &[String; 14],
     project: P, make_run: F,
 ) -> Result<RuntimeRun, RuntimeSectionFault<E>>
 where
     P: FnOnce() -> Result<(String, String), E>,
-    F: FnOnce(&str, &str) -> Result<(usize, Vec<u8>), E>,
+    F: FnOnce(usize, &str, &str) -> Result<(usize, Vec<u8>), E>,
 {
     let publish = match crate::audit_rules::compare_runtime_methods(prefix, marks, methods) {
         Ok(publish) => publish,
@@ -2422,7 +2442,7 @@ where
         Ok(start) => start,
         Err(error) => return Err(RuntimeSectionFault::Launch { publish, publication, launch, error }),
     };
-    let (line, bytes) = match make_run(publication.as_str(), launch.as_str()) {
+    let (line, bytes) = match make_run(marks[18].line, publication.as_str(), launch.as_str()) {
         Ok(out) => out,
         Err(e) => return Err(RuntimeSectionFault::Projection(e)),
     };
@@ -2446,6 +2466,61 @@ pub enum RuntimeSectionFault<E> {
         error: crate::audit_rules::LaunchSectionFault,
     },
     Projection(E),
+}
+
+pub enum RuntimePreparationFault<E> {
+    Reference(E),
+    Markers(usize),
+    Approval(E),
+    Sections(RuntimeSectionFault<E>, Vec<RuntimeMark>, [String; 14]),
+}
+
+/// Prepare the original runtime on the exact slice supplied by the audit.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires read_reference.requires((prefix,)),
+        forall |reference: (usize, usize), marks: &[RuntimeMark]|
+            #[trigger] approve.requires((prefix, reference, marks)),
+        project.requires(()),
+        forall |line: usize, publication: &str, launch: &str|
+            #[trigger] make_run.requires((line, publication, launch)),
+    ensures match out {
+        Ok(run) => runtime_prepared(prefix@, run, approve, project),
+        Err(_) => true,
+    },
+))]
+pub fn prepare_runtime<'a, E, N, A, P, F>(
+    prefix: &'a [u8], read_reference: N, approve: A, project: P, make_run: F,
+) -> Result<RuntimeRun, RuntimePreparationFault<E>>
+where
+    N: FnOnce(&'a [u8]) -> Result<(usize, usize), E>,
+    A: FnOnce(&'a [u8], (usize, usize), &[RuntimeMark]) -> Result<[String; 14], E>,
+    P: FnOnce() -> Result<(String, String), E>,
+    F: FnOnce(usize, &str, &str) -> Result<(usize, Vec<u8>), E>,
+{
+    let reference = match read_reference(prefix) {
+        Ok(value) => value,
+        Err(error) => return Err(RuntimePreparationFault::Reference(error)),
+    };
+    let marks = match scan_runtime_markers(prefix) {
+        Ok(value) => value,
+        Err(first) => return Err(RuntimePreparationFault::Markers(first)),
+    };
+    let marked = marks.as_slice();
+    let methods = match approve(prefix, reference, marked) {
+        Ok(value) => value,
+        Err(error) => return Err(RuntimePreparationFault::Approval(error)),
+    };
+    match prepare_runtime_sections(prefix, marked, &methods, project, make_run) {
+        Ok(run) => {
+            #[cfg(verus_keep_ghost)]
+            vstd::prelude::proof! {
+                assert(approve.ensures((prefix, reference, marked), Ok(methods)));
+                assert(runtime_prepared(prefix@, run, approve, project));
+            }
+            Ok(run)
+        },
+        Err(error) => Err(RuntimePreparationFault::Sections(error, marks, methods)),
+    }
 }
 
 /// Prepare the runtime and compare its final run on the core audit's split.
@@ -2525,4 +2600,66 @@ pub fn audit_with_runtime<'a, O: ReplayObserver, E, C: FnOnce(&'a [u8]) -> Resul
         },
         Err(e) => Err(RuntimeAuditError::Runtime(e)),
     }
+}
+
+/// Audit a bootstrap whose approved runtime projections come from the host.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires forall |prefix: &'a [u8]| #[trigger] read_reference.requires((prefix,)),
+        forall |prefix: &'a [u8], reference: (usize, usize), marks: &[RuntimeMark]|
+            #[trigger] approve.requires((prefix, reference, marks)),
+        project.requires(()),
+        forall |line: usize, publication: &str, launch: &str|
+            #[trigger] make_run.requires((line, publication, launch)),
+    ensures match out {
+        Ok((root, seal)) => {
+            &&& audited(fs@, bytes@, rust@, split, nodes@, budget, root, seal)
+            &&& split <= rust.len()
+            &&& exists |run: RuntimeRun| #[trigger]
+                runtime_prepared(rust@.take(split as int), run, approve, project)
+                && run.start <= split
+                && rust@.subrange(run.start as int, split as int) == run.bytes@
+            &&& bytes@.len() <= 524288 && budget == 500000000 ==>
+                audited_erasure(fs@, bytes@, rust@, split, nodes@, budget, root, seal)
+        },
+        Err(RuntimeAuditError::Core(e)) => {
+            &&& rejected(fs@, bytes@, rust@, split, nodes@, budget, e)
+            &&& if let AuditError::Files(saved) = &e {
+                bytes@.len() <= 524288 && budget == 500000000 ==>
+                    saved_replay_erasure(fs@, bytes@, rust@, split, nodes@, budget, saved.view())
+            } else { true }
+        },
+        Err(_) => true,
+    },
+))]
+pub fn audit_with_runtime_projections<'a, O: ReplayObserver, E, N, A, P, F>(
+    fs: &[Function], bytes: &[u8], limit: usize, rust: &'a [u8], split: usize, nodes: &[u8],
+    budget: usize, observe: &mut O, read_reference: N, approve: A, project: P, make_run: F,
+) -> Result<(ReplayStart, Option<Seal>), RuntimeAuditError<RuntimePreparationFault<E>>>
+where
+    N: FnOnce(&'a [u8]) -> Result<(usize, usize), E>,
+    A: FnOnce(&'a [u8], (usize, usize), &[RuntimeMark]) -> Result<[String; 14], E> + Copy,
+    P: FnOnce() -> Result<(String, String), E> + Copy,
+    F: FnOnce(usize, &str, &str) -> Result<(usize, Vec<u8>), E>,
+{
+    let check = move |prefix: &'a [u8]| {
+        #[cfg(verus_keep_ghost)]
+        vstd::prelude::ensures(|out: Result<RuntimeRun, RuntimePreparationFault<E>>| [match out {
+            Ok(run) => runtime_prepared(prefix.view(), run, approve, project),
+            Err(_) => true,
+        }]);
+        prepare_runtime(prefix, read_reference, approve, project, make_run)
+    };
+    let out = audit_with_runtime(fs, bytes, limit, rust, split, nodes, budget, observe, check);
+    #[cfg(verus_keep_ghost)]
+    vstd::prelude::proof! {
+        if out.is_ok() {
+            let ghost prepared = |prefix: Seq<u8>, run: RuntimeRun|
+                runtime_prepared(prefix, run, approve, project);
+            assert forall |prefix: &'a [u8], run: RuntimeRun|
+                #[trigger] check.ensures((prefix,), Ok(run)) implies prepared(prefix@, run) by {
+            }
+            assert(runtime_checked_with(rust@, split, check, prepared));
+        }
+    }
+    out
 }
