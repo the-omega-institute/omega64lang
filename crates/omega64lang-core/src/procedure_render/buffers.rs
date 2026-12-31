@@ -4859,6 +4859,86 @@ fn ordinary_field_body_enter_model(
     (saved, Ghost(result))
 }
 
+// Run the inner cursor/stop test on the same H, then record its original words.
+#[verifier::spinoff_prover]
+fn ordinary_field_inner_guard_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, cursor: ReplayWord, stop: ReplayWord, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>, Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<(bool, Ghost<OrdinaryLineTrace>, Ghost<crate::front_guard::FieldGuard>), crate::scalar_closure::SealFault>)
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        p.located(fs, compiler@, sites.fields, files) && p.at[36].live,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == sites.fields && a.vm.frame == (crate::control::ReplayFrame { pc: 36, base: 0, depth: 4 })
+            &&& a.slots.len() == 7 && a.slots[1] == cursor && a.slots[2] == stop && a.vm.stack.len() == 0
+            &&& a.vm.fuel == old(h).fuel && a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.segment == *old(segment)
+            &&& expansion::sourced(old(segment), cursor) && expansion::sourced(old(segment), stop)
+        }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0 && old(h).stack@.len() == 0 && old(h).fuel >= 7,
+    ensures old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0,
+        final(h).stack@.len() == 0 && final(h).fuel + 7 == old(h).fuel && final(segment).shaped(),
+        forall |word: ReplayWord| #[trigger] expansion::sourced(old(segment), word)
+            ==> expansion::sourced(final(segment), word),
+        out.is_ok() ==> ({
+            let (equal, view, recorded) = out.unwrap();
+            let (w, o, path) = trace;
+            let (turns, answers, extended) = view@;
+            let a = w.last();
+            let b = turns.last();
+            let j = w.len()-1;
+            let n = if equal { 5int } else { 4int };
+            let guard = recorded@;
+            &&& equal == (cursor.value == stop.value)
+            &&& p.at[if equal { 66int } else { 42int }].live
+            &&& ordinary_line_extends(trace, view@)
+            &&& turns.len() == w.len()+n && answers.len() == o.len()+n
+            &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, extended)
+            &&& guard.steps(fs, sites.fields, path.v.last()) && guard.next == extended.v.last()
+            &&& guard.limit.stack == seq![cursor] && guard.compare.stack == seq![cursor, stop]
+            &&& (guard.test.stack.last().value != 0) == equal
+            &&& guard.jump == if equal { Some(extended.v[j+4].active.vm) } else { None }
+            &&& b == (ModeMachine { vm: b.vm, segment: *final(segment), ..a })
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: if equal { 66 } else { 42 }, ..a.vm.frame })
+            &&& b.vm.stack.len() == 0 && b.vm.fuel == final(h).fuel && b.heap.words() == final(h).heap@
+            &&& extended.v.last().heaps == path.v.last().heaps && extended.v.last().callers == path.v.last().callers
+            &&& extended.seg[j+2] == *old(segment) && extended.seg[j+4] == *final(segment)
+            &&& extended.seg.last() == *final(segment)
+        }),
+{
+    let ghost (w, o, path) = trace;
+    let ghost a = w.last();
+    proof {
+        crate::front_guard::ordinary_field_inner_guard_code(fs, sites.parse, sites.line, sites.fields, sites.row);
+        crate::front_guard::ordinary_space_prefix_state(fs, compiler@, w, path);
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+    }
+    let (equal, Ghost(measured)) = binary::ordinary_field_inner_guard_read(h, cursor.value, stop.value,
+        Ghost((fs, compiler@, files, sites.fields, p)));
+    let (Ghost(compared), equality, conditional) = ordinary_record_line_compare(segment, cursor, stop);
+    let (eq_seal, eq) = equality?;
+    let eq = eq.unwrap();
+    let (condition_seal, branch) = conditional.unwrap()?;
+    let branch = branch.unwrap();
+    let ghost (turns, answers, extended, guard) = crate::front_guard::ordinary_field_inner_guard_path(
+        fs, compiler@, sites.parse, sites.line, sites.fields, sites.row, w, o, path, measured, h.fuel,
+        (eq_seal, eq, compared), (condition_seal, branch, *segment));
+    proof {
+        assert(ordinary_line_extends(trace, (turns, answers, extended)));
+        assert(guard.limit.stack == seq![cursor] && guard.compare.stack == seq![cursor, stop]);
+        assert((guard.test.stack.last().value != 0) == equal);
+    }
+    Ok((equal, Ghost((turns, answers, extended)), Ghost(guard)))
+}
+
 // Carry the one physical Slice into the projected path at the same PC.
 #[verifier::spinoff_prover]
 fn ordinary_field_slice_model(
