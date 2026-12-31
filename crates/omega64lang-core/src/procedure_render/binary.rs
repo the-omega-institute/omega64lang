@@ -71,6 +71,15 @@ spec fn ordinary_len_input(&self)->bool {
     &&& self.mode==0 && self.table==0 && self.fault==0
     &&& 0<self.stack@.len()<=16384 && self.valid(self.stack@.last())
 }
+spec fn ordinary_at_input(&self) -> bool {
+    let stack = self.stack@;
+    let handle = stack[stack.len() - 2];
+    let index = stack.last();
+    &&& self.mode == 0 && self.table == 0 && self.fault == 0
+    &&& 2 <= stack.len() <= 16384 && self.valid(handle)
+    &&& !crate::buffer_rules::is_stream_spec(self.mode, handle)
+    &&& index < self.view_cells(handle).len() && self.fuel >= 4
+}
 spec fn ordinary_word_append_input(&self)->bool {
     let s=self.stack@;
     let dst=s[s.len()-2];
@@ -3896,7 +3905,7 @@ let a=s0;self.table=a;
 }
 let s0=r0;
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<=27,25<=r0<=26 ==> 4<=old(self).stack@.len(),r0==24 ==> old(self).save_ready(),r0==23 ==> old(self).ready() && 0<old(self).stack@.len(),r0==19 ==> old(self).bounded() && 3<=old(self).stack@.len(),16<=r0<=21 ==> 2<=old(self).stack@.len() && (old(self).bounded() || (r0==16 && old(self).ordinary_word_append_input())),13<=r0<=15 ==> arity(r0)<=old(self).stack@.len() && (old(self).ready() || (r0==13 && old(self).ordinary_len_input() && 3<=old(self).fuel)),old(self).fault==0,old(self).stack@.len()<=16384,r0==12 ==> old(self).admissible(),ensures r0==27 ==> old(self).read_mode(final(self)),25<=r0<=26 ==> old(self).changed(final(self),r0),r0==24 ==> old(self).stored(final(self)),r0==23 ==> old(self).halted(final(self)),r0==22 ==> old(self).dropped(final(self)),r0==21 ==> old(self).printed(final(self)),r0==20 ==> old(self).equal_result(final(self)),r0==19 ==> old(self).sliced(final(self)),16<=r0<=18 ==> old(self).edit_result(final(self),r0),r0<=15 ==> old(self).env(final(self)),13<=r0<=15 && old(self).ready() ==> old(self).ran(final(self),r0),r0==13 && old(self).ordinary_len_input() ==> old(self).ordinary_len_read(final(self)),r0<12 ==> effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 && old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 ==> final(self).heap@==old(self).heap@ && final(self).memory==old(self).memory,r0==12 ==> old(self).op12(final(self)),out==0,))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<=27,25<=r0<=26 ==> 4<=old(self).stack@.len(),r0==24 ==> old(self).save_ready(),r0==23 ==> old(self).ready() && 0<old(self).stack@.len(),r0==19 ==> old(self).bounded() && 3<=old(self).stack@.len(),16<=r0<=21 ==> 2<=old(self).stack@.len() && (old(self).bounded() || (r0==16 && old(self).ordinary_word_append_input())),13<=r0<=15 ==> arity(r0)<=old(self).stack@.len() && (old(self).ready() || (r0==13 && old(self).ordinary_len_input() && 3<=old(self).fuel) || (r0==14 && old(self).ordinary_at_input())),old(self).fault==0,old(self).stack@.len()<=16384,r0==12 ==> old(self).admissible(),ensures r0==27 ==> old(self).read_mode(final(self)),25<=r0<=26 ==> old(self).changed(final(self),r0),r0==24 ==> old(self).stored(final(self)),r0==23 ==> old(self).halted(final(self)),r0==22 ==> old(self).dropped(final(self)),r0==21 ==> old(self).printed(final(self)),r0==20 ==> old(self).equal_result(final(self)),r0==19 ==> old(self).sliced(final(self)),16<=r0<=18 ==> old(self).edit_result(final(self),r0),r0<=15 ==> old(self).env(final(self)),13<=r0<=15 && old(self).ready() ==> old(self).ran(final(self),r0),r0==13 && old(self).ordinary_len_input() ==> old(self).ordinary_len_read(final(self)),r0==14 && old(self).ordinary_at_input() ==> old(self).ran(final(self),14),r0<12 ==> effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 && old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 ==> final(self).heap@==old(self).heap@ && final(self).memory==old(self).memory,r0==12 ==> old(self).op12(final(self)),out==0,))]
 fn op(&mut self,mut r0:u64,)->u64{
 proof! { parts(self.stack@); }
 let mut r1=0u64;
@@ -3999,7 +4008,24 @@ let a=s0;let _=a;
 let s0=r2;
 let s1=r6;
 let s0=self.raw(s0,s1,);
+proof! {
+    if old(self).ordinary_at_input() {
+        let stack = old(self).stack@;
+        let n = stack.len() - 2;
+        assert(r2 == stack[n] && r6 == stack.last());
+        assert(self.heap@ == old(self).heap@ && self.mode == 0);
+        assert(self.view_cells(r2) == old(self).heap@[r2 as int]@);
+        assert(self.stack@ =~= stack.take(n));
+        assert(self.fuel + 3 == old(self).fuel && self.fault == 0);
+        assert(s0 == old(self).heap@[r2 as int]@[r6 as int]);
+    }
+}
 let s0=self.p(s0,);
+proof! {
+    if old(self).ordinary_at_input() {
+        assert(old(self).ran(self, 14));
+    }
+}
 let a=s0;let _=a;
 }
 let s0=0u64;
