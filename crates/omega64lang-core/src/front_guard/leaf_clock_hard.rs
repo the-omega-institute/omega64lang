@@ -15467,6 +15467,343 @@ pub(super) proof fn ordinary_trial_start_path(fs: Seq<Function>, bytes: Seq<u8>,
     (next,start)
 }
 
+// Insert in leaf_clock_hard.rs's existing verus! block.
+// Call ordinary_clock_select_trial_head with the original clock PC47 index and
+// an enclosing Return/Finish bound at clock depth or shallower. For Some(visit),
+// project the trial body on [visit.call + 1, visit.back - 1] in the same path.
+// The actual child terminal is v[visit.back - 1]. The caller supplies equality
+// of its heaps with v[visit.call + 1].heaps to ordinary_clock_select_trial_close.
+// FinalScan::from_entry supplies this on the PC121 arm; on the PC177 arm,
+// compose it with ProperScan::finish. A no-buffer interval also suffices.
+// The saturating arm returns None and has no child obligation.
+// The close seed supplies the later guard/parity witnesses and code storage.
+// Existing code and ready entries beyond PC60 are retained.
+// The selector uses the count in the actual PC47 slot 11. Consumers that
+// need its mathematical value can bind PC47 to EuclidPrefix::counted.
+
+pub(super) struct ClockTrialVisit {
+    pub call: int,
+    pub back: int,
+}
+
+impl ClockTrialVisit {
+    pub(super) open spec fn on_path(self, fs: Seq<Function>, v: Seq<RowPoint>, first: int,
+        limit: int, clock: usize, trial: usize) -> bool
+    {
+        let call = self.call;
+        let back = self.back;
+        let entered = v[call+1];
+        let exit = v[back-1];
+        let a = entered.active.vm;
+        let b = exit.active.vm;
+        &&& 0 <= first && call == first+7 && call+1 < back < limit < v.len()
+        &&& v[call].active.id == clock && v[call].active.vm.frame.pc == 54
+        &&& v[call].call(fs,entered) && entered.active.id == trial && a.frame.pc == 0
+        &&& RowTrace::ordinary_shallower(v,call+1).index_of_first(true) == Some(back-call-1)
+        &&& exit.resume(fs,v[back]) && exit.active.id == trial && exit.callers == entered.callers
+        &&& b.frame.base == a.frame.base && b.frame.depth == a.frame.depth && b.fuel <= a.fuel
+        &&& b.stack == a.stack.push(b.stack.last())
+        &&& v[back].active.id == clock && v[back].active.vm.frame.pc == 55
+        &&& v[back].callers == v[call].callers && v[back].active.slots == v[call].active.slots
+        &&& (forall |j: int| call+1 <= j < back ==>
+            entered.callers.len() <= (#[trigger] v[j]).callers.len())
+        &&& ((forall |j: int| call+1 <= j < back-1 ==>
+            !crate::procedure::buffer_kind((#[trigger] v[j]).active.kind(fs)))
+            ==> exit.heaps == entered.heaps)
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_clock_select_trial_table(fs: Seq<Function>, clock: usize, trial: usize,
+    guard: usize, neg: usize)
+    requires select_clock_code(fs,clock,trial,guard,neg),
+    ensures ({
+        let c = fs[clock as int].code@;
+        &&& trial < clock < fs.len() && c.len() > 93
+        &&& fs[trial as int].args == 3
+        &&& c[50].kind == Kind::If(57) && c[51].kind == Kind::Local(Local::Get(0))
+        &&& c[54].kind == Kind::Call(trial) && c[55].kind == Kind::Local(Local::Set(8))
+        &&& c[56].kind == Kind::Else(60) && c[57].kind == Kind::Local(Local::Push(65280))
+        &&& c[59].kind == Kind::End(None) && c[60].kind == Kind::Local(Local::Get(11))
+        &&& forall |pc: int| 47 <= pc < 50 || 51 <= pc < 54 || pc == 55 || 57 <= pc < 59 ==> {
+            let op = (#[trigger] c[pc]).kind;
+            matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+        }
+    }),
+{
+    use Kind::{Local as L, Op, If, Call, Else, End};
+    use Local::{Get, Push, Set};
+    reveal(select_clock_code);
+    let c = fs[clock as int].code@;
+    let ops = seq![
+        L(Get(11)), L(Push(28)), Op(11), If(57),
+        L(Get(0)), L(Get(1)), L(Get(11)), Call(0),
+        L(Set(8)), Else(60), L(Push(65280)), L(Set(8)), End(None), L(Get(11)),
+    ];
+    assert(CLOCK_SELECT@.subrange(0,14) == ops) by (compute);
+    assert forall |pc: int| 47 <= pc < 50 || 51 <= pc < 54 || pc == 55 || 57 <= pc < 59 implies {
+        let op = (#[trigger] c[pc]).kind;
+        matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+    } by {
+        assert(c[pc].kind == ops[pc-47]);
+    }
+}
+
+/// Derive the physical single-word result without a heap-preservation premise.
+#[verifier::spinoff_prover]
+proof fn ordinary_clock_select_trial_return(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    first: int, limit: int, clock: usize, trial: usize, guard: usize, neg: usize)
+    -> (visit: ClockTrialVisit)
+    requires vm_prefix(fs,bytes,v), select_clock_code(fs,clock,trial,guard,neg),
+        0 <= first && first+7 < limit < v.len(),
+        v[first+7].active.id == clock && v[first+7].active.vm.frame.pc == 54,
+        v[limit].callers.len() <= v[first+7].callers.len(),
+        matches!(v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+    ensures visit.on_path(fs,v,first,limit,clock,trial),
+{
+    ordinary_clock_select_trial_table(fs,clock,trial,guard,neg);
+    let call = first+7;
+    let back = RowTrace::ordinary_walk_call_return(fs,bytes,v,call,limit);
+    let entry = call+1;
+    let last = back-1;
+    let a = v[entry].active.vm;
+    let b = v[last].active.vm;
+    assert(v[back].active.kind(fs) == Kind::Local(Local::Set(8)) && back < limit);
+    vm_project(fs,bytes,v,last as nat);
+    vm_trace(fs,v,last as nat).nested_progress(fs,bytes,last as nat);
+    assert(v[last].active.linked(fs,v[last].callers,v[0].active));
+    assert(v[last].active.id == trial && v[last].callers == v[entry].callers);
+    assert(b.frame.base == a.frame.base);
+    vm_project(fs,bytes,v,entry as nat);
+    assert(b.frame.depth == a.frame.depth);
+    assert forall |j: int| entry <= j < back implies
+        v[entry].callers.len() <= (#[trigger] v[j]).callers.len() by {
+        assert(v[entry].callers.len() == v[call].callers.len()+1);
+    }
+    ordinary_slot_child_context(fs,bytes,v,entry,last);
+    RowTrace::ordinary_parse_fuel(fs,bytes,v,entry,last);
+    assert(step_result::<()>(fs,trial as int,b,b,Ok(ReplayProgress::Returned)));
+    assert(b.stack.len() == b.frame.base+1 && a.frame.base == a.stack.len());
+    assert(b.stack.take(b.frame.base as int) == a.stack);
+    assert(b.stack =~= a.stack.push(b.stack.last()));
+    ClockTrialVisit {call,back}
+}
+
+pub(super) closed spec fn ordinary_clock_select_trial_head_on_path(fs: Seq<Function>, v: Seq<RowPoint>,
+    first: int, limit: int, clock: usize, trial: usize, code: SumPart, visit: Option<ClockTrialVisit>) -> bool
+{
+    let z = code.at;
+    let l = v[first].active.slots;
+    let take = l[11].value < 28;
+    &&& 0 <= first && first+4 < limit < v.len()
+    &&& v[first].active.id == clock && v[first].active.vm.frame.pc == 47 && l.len() == 15
+    &&& z.len() == 94 && code.ready.len() == 94 && code.steps(fs,clock,47,50)
+    &&& (forall |pc: int| 47 <= pc <= 50 ==> (#[trigger] z[pc]) == v[first+pc-47])
+    &&& take == (z[50].active.vm.stack.last().value != 0)
+    &&& string_dispatch(fs,clock,z[50],z[if take {51int} else {57int}])
+    &&& match visit {
+        Some(span) => {
+            let c = v[span.call];
+            let e = v[span.call+1].active;
+            &&& take && span.on_path(fs,v,first,limit,clock,trial)
+            &&& code.steps(fs,clock,51,54)
+            &&& (forall |pc: int| 51 <= pc <= 54 ==> (#[trigger] z[pc]) == v[first+pc-47])
+            &&& e.slots[0] == l[0] && e.slots[1] == l[1] && e.slots[2] == l[11]
+            &&& e.vm.stack == v[first].active.vm.stack && e.vm.fuel+3 == c.active.vm.fuel
+        },
+        None => {
+            &&& !take && z[57] == v[first+4]
+            &&& z[57].active.id == clock && z[57].active.vm.frame.pc == 57
+        },
+    }
+}
+
+/// Recover the selector and its actual child interval, if the comparison calls trial.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_clock_select_trial_head(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, clock: usize, trial: usize, guard: usize, neg: usize)
+    -> (out: (SumPart, Option<ClockTrialVisit>))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        select_clock_code(fs,clock,trial,guard,neg), 0 <= first < limit < path.v.len(),
+        path.v[first].active.id == clock && path.v[first].active.vm.frame.pc == 47,
+        path.v[first].active.slots.len() == 15,
+        path.v[limit].callers.len() <= path.v[first].callers.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+    ensures ordinary_clock_select_trial_head_on_path(fs,path.v,first,limit,clock,trial,out.0,out.1),
+{
+    ordinary_clock_select_trial_table(fs,clock,trial,guard,neg);
+    let v = path.v;
+    let test = first+3;
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,clock,47,50);
+    let take = v[test].active.vm.stack.last().value != 0;
+    RowTrace::parse_recover_line_control(fs,bytes,v,test,limit);
+    let arm = first+4;
+    assert(v[arm].active.vm.frame.pc == if take {51int} else {57int});
+    assert(v[arm].active.kind(fs) is Local && arm < limit);
+    let at = Seq::new(94, |pc: int| {
+        if 47 <= pc <= 50 || take && 51 <= pc <= 54 {v[first+pc-47]}
+        else if !take && pc == 57 {v[arm]}
+        else {v[first]}
+    });
+    let code = SumPart {at, ready: Seq::new(94, |pc: int| at[pc].active.vm)};
+    ordinary_short_shifted_line(fs,v,code,first,clock,47,50);
+    assert(string_dispatch(fs,clock,at[50],at[if take {51int} else {57int}]));
+    code.select_limit(fs,clock,trial,guard,neg,47,28,57);
+    let visit = if take {
+        ordinary_proper_scalar_run(fs,bytes,path,arm,limit,clock,51,54);
+        let call = first+7;
+        assert(v[call].active.kind(fs) == Kind::Call(trial) && call < limit);
+        assert(v[call].callers == v[first].callers);
+        let span = ordinary_clock_select_trial_return(fs,bytes,v,first,limit,clock,trial,guard,neg);
+        ordinary_short_shifted_line(fs,v,code,arm,clock,51,54);
+        code.select_op(fs,clock,trial,guard,neg,51);
+        code.select_op(fs,clock,trial,guard,neg,52);
+        code.select_op(fs,clock,trial,guard,neg,53);
+        let s = v[first].active.vm.stack;
+        let l = v[first].active.slots;
+        assert(v[call].active.vm.stack == s.push(l[0]).push(l[1]).push(l[11]));
+        let e = v[call+1].active;
+        assert(e.vm.frame.base == s.len() && e.vm.stack =~= s);
+        assert(e.slots[0] == l[0] && e.slots[1] == l[1] && e.slots[2] == l[11]);
+        Some(span)
+    } else { None };
+    assert(ordinary_clock_select_trial_head_on_path(fs,v,first,limit,clock,trial,code,visit));
+    (code,visit)
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_clock_select_keep_trial_head(fs: Seq<Function>, clock: usize, head: SumPart,
+    code: SumPart, take: bool)
+    requires head.steps(fs,clock,47,50), take ==> head.steps(fs,clock,51,54),
+        code.at.len() > 93 && code.ready.len() > 93,
+        forall |pc: int| 47 <= pc <= 50 || take && 51 <= pc <= 54 ==>
+            (#[trigger] code.at[pc]) == head.at[pc],
+        forall |pc: int| 47 <= pc < 50 || take && 51 <= pc < 54 ==>
+            (#[trigger] code.ready[pc]) == head.ready[pc],
+    ensures code.steps(fs,clock,47,50), take ==> code.steps(fs,clock,51,54),
+{
+    reveal(SumPart::steps);
+    reveal(SumPart::edge);
+    assert forall |pc: int| 47 <= pc < 50 || take && 51 <= pc < 54
+        implies #[trigger] code.edge(fs,clock,pc) by {
+        assert(head.edge(fs,clock,pc));
+        assert(code.at[pc] == head.at[pc] && code.at[pc+1] == head.at[pc+1]);
+        assert(code.ready[pc] == head.ready[pc]);
+    }
+}
+
+/// Close the two selector arms through actual PC60. Only the taken arm needs
+/// the heap equality for the child endpoints in this visit.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_clock_select_trial_close(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, clock: usize, trial: usize, guard: usize, neg: usize,
+    head: SumPart, visit: Option<ClockTrialVisit>, seed: ClockSelect) -> (out: (int, ClockSelect))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        select_clock_code(fs,clock,trial,guard,neg),
+        ordinary_clock_select_trial_head_on_path(fs,path.v,first,limit,clock,trial,head,visit),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        seed.code.at.len() > 93 && seed.code.ready.len() > 93,
+        match visit {
+            Some(span) => path.v[span.call+1].heaps == path.v[span.back-1].heaps,
+            None => true,
+        },
+    ensures ({
+        let (next,select) = out;
+        let v = path.v;
+        let a = v[first];
+        let end = v[next];
+        let x = select.code;
+        &&& first < next < limit && select.trial_steps(fs,clock,trial)
+        &&& select.start() == a && x.at[60] == end
+        &&& select.first == seed.first && select.second == seed.second && select.parity == seed.parity
+        &&& x.at.len() == seed.code.at.len() && x.ready.len() == seed.code.ready.len()
+        &&& forall |pc: int| 60 < pc < x.at.len() ==> (#[trigger] x.at[pc]) == seed.code.at[pc]
+        &&& forall |pc: int| 60 < pc < x.ready.len() ==> (#[trigger] x.ready[pc]) == seed.code.ready[pc]
+        &&& sum_frame(a,end,60,select.trial_cost()) && end.heaps == a.heaps
+        &&& end.active.slots == a.active.slots.update(8,end.active.slots[8])
+        &&& end.active.slots[8].value == select.trial_mask()
+        &&& match visit {
+            Some(span) => {
+                &&& next == span.back+2 && x.at[54] == v[span.call] && x.at[55] == v[span.back]
+                &&& select.entered == v[span.call+1] && select.exit == v[span.back-1]
+                &&& end.active.slots[8] == select.exit.active.vm.stack.last()
+                &&& select.trial_cost() == 14 + select.entered.active.vm.fuel - select.exit.active.vm.fuel
+            },
+            None => {
+                &&& next == first+7 && select.trial_cost() == 9 && select.trial_mask() == 65280
+            },
+        }
+    }),
+{
+    reveal(ordinary_clock_select_trial_head_on_path);
+    ordinary_clock_select_trial_table(fs,clock,trial,guard,neg);
+    let v = path.v;
+    let take = visit is Some;
+    let (tail,lo,hi,entered,exit) = match visit {
+        Some(span) => (span.back,55int,56int,v[span.call+1],v[span.back-1]),
+        None => (first+4,57int,59int,seed.entered,seed.exit),
+    };
+    assert(v[tail].active.id == clock && v[tail].active.vm.frame.pc == lo);
+    ordinary_proper_scalar_run(fs,bytes,path,tail,limit,clock,lo,hi);
+    let edge = tail+hi-lo;
+    // The checked row at hi is Else(60) or End(None). Both have the same
+    // parent stack and no data operation. Else uses launch_vm_step directly.
+    assert(v[edge].active.kind(fs) == if take {Kind::Else(60)} else {Kind::End(None)});
+    assert(edge < limit);
+    RowTrace::launch_vm_step(fs,bytes,v,edge);
+    let next = edge+1;
+    assert(string_dispatch(fs,clock,v[edge],v[next]));
+    assert(v[next].active.vm.frame.pc == 60 && v[next].active.kind(fs) is Local);
+    assert(next < limit);
+
+    let at = Seq::new(seed.code.at.len(), |pc: int| {
+        if 47 <= pc <= 50 || take && 51 <= pc <= 54 {head.at[pc]}
+        else if lo <= pc <= hi {v[tail+pc-lo]}
+        else if pc == 60 {v[next]}
+        else {seed.code.at[pc]}
+    });
+    let ready = Seq::new(seed.code.ready.len(), |pc: int| {
+        if 47 <= pc <= 50 || take && 51 <= pc <= 54 {head.ready[pc]}
+        else if lo <= pc <= hi || pc == 60 {at[pc].active.vm}
+        else {seed.code.ready[pc]}
+    });
+    let code = SumPart {at,ready};
+    ordinary_clock_select_keep_trial_head(fs,clock,head,code,take);
+    ordinary_short_shifted_line(fs,v,code,tail,clock,lo,hi);
+    assert(string_dispatch(fs,clock,at[hi],at[60]));
+    assert(at[50] == head.at[50]);
+    assert(take == (at[50].active.vm.stack.last().value != 0));
+    if take {
+        assert(at[51] == head.at[51] && at[54] == v[visit.unwrap().call]);
+        assert(at[55] == v[visit.unwrap().back]);
+    } else {
+        assert(at[57] == head.at[57]);
+    }
+    let select = ClockSelect {code,entered,exit,..seed};
+    reveal(ClockSelect::trial_steps);
+    assert(select.trial_steps(fs,clock,trial));
+    select.trials(fs,clock,trial,guard,neg);
+    if take {
+        code.select_op(fs,clock,trial,guard,neg,55);
+        assert(v[tail].active.vm.stack == exit.active.vm.stack);
+        assert(at[55] == v[tail] && at[56] == v[tail+1]);
+        assert(v[tail].active.kind(fs) == L(Set(8)));
+        assert(v[tail+1].active.slots == crate::control::local_slots(Set(8),
+            v[tail].active.vm.stack,v[tail].active.slots));
+        code.select_limit(fs,clock,trial,guard,neg,47,28,57);
+        code.select_op(fs,clock,trial,guard,neg,51);
+        code.select_op(fs,clock,trial,guard,neg,52);
+        code.select_op(fs,clock,trial,guard,neg,53);
+        assert(at[54].active.slots == at[47].active.slots);
+        assert(v[tail].active.slots == at[54].active.slots);
+        assert(v[tail].active.slots.len() == 15);
+        assert(v[tail+1].active.slots == v[tail].active.slots.update(8,exit.active.vm.stack.last()));
+        assert(v[tail+1].active.slots[8] == exit.active.vm.stack.last());
+        assert(v[next].active.slots == v[tail+1].active.slots);
+    }
+    (next,select)
+}
+
 /// Read every short scan round and the final output from the same path.
 /// Each continuing round starts the recursion at its actual PC132 edge.
 #[verifier::spinoff_prover]
