@@ -10289,6 +10289,73 @@ fn ordinary_row_call_setup_model(
     (actual, Ghost(((turns, answers, extended), entry)))
 }
 
+// The original row argument supplies the handle to the Len instruction.
+#[verifier::spinoff_prover]
+fn ordinary_row_length_model(
+    h: &mut H, segment: &crate::scalar_closure::ReplaySegment, rows: u64, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(row): Ghost<usize>, Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: (u64, Ghost<OrdinaryLineTrace>))
+    requires crate::front_guard::parse_write_code(fs,row), procedure::valid_program(fs,procedure::PRIMITIVES@),
+        fs[row as int].code@.len() <= usize::MAX, p.located(fs,compiler@,row,files) && p.at[0].live,
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0
+            && old(h).stack@.len() == 0 && old(h).fuel >= 5,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs,compiler@,w,o,5,o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs,compiler@,w,path)
+            &&& a.id == row && a.vm.frame.pc == 0 && a.vm.frame.base == 0
+            &&& a.vm.stack.len() == 0 && a.slots.len() == 24 && a.slots[1].value == rows
+            &&& a.heap.handle(rows as int) && !crate::buffer_rules::is_stream_spec(0,rows)
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.vm.fuel == old(h).fuel && a.segment == *segment
+        }),
+    ensures ({
+        let (length, view) = out;
+        let (turns, answers, path) = view@;
+        let a = trace.0.last();
+        let j = trace.0.len()-1;
+        let b = turns.last();
+        let h0 = trace.2.v.last().heaps;
+        &&& ordinary_line_extends(trace,view@)
+        &&& turns.len() == trace.0.len()+3 && answers.len()+1 == turns.len()
+        &&& path.v.len() == turns.len() && path.seg.len() == turns.len()
+        &&& crate::front_guard::ordinary_after_second_mode(fs,compiler@,turns,answers,5,answers.len() as int)
+        &&& crate::front_guard::mode_zero_parse_prefix(fs,compiler@,turns,path)
+        &&& length == old(h).heap@[rows as int]@.len()
+        &&& path.v[j+1].active.vm.stack == seq![a.slots[1]] && path.v[j+1].heaps == h0
+        &&& path.v[j+2].active.vm.stack == seq![expansion::lit(length)] && path.v[j+2].heaps == h0.push(h0.last())
+        &&& b == (ModeMachine { vm: b.vm, slots: a.slots.update(5,expansion::lit(length)), ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 3, ..a.vm.frame })
+        &&& b.vm.stack.len() == 0 && b.vm.fuel == final(h).fuel
+        &&& b.heap.words() == final(h).heap@ && b.heap.free() == final(h).memory
+        &&& path.v.last().heaps == h0.push(h0.last())
+        &&& path.seg[j+1] == *segment && path.seg[j+2] == *segment && path.seg.last() == *segment
+        &&& final(h).fault == 0 && final(h).stack@.len() == 0 && final(h).fuel+5 == old(h).fuel
+        &&& old(h).env(final(h)) && final(h).heap == old(h).heap && p.at[3].live
+    }),
+{
+    let ghost (w, o, path) = trace;
+    proof {
+        let a = w.last();
+        crate::front_guard::ordinary_row_length_code(fs,row);
+        crate::front_guard::ordinary_parse_path_heap(fs,compiler@,w,path);
+        crate::buffer_rules::byte_units();
+        assert(a.heap.valid());
+        assert(0 < rows as int && rows < a.heap.size() <= 2_000_001);
+        crate::buffer_rules::buffer_bound(a.heap.words(),rows as int,a.heap.size());
+        assert(h.view_cells(rows) == h.heap@[rows as int]@);
+        assert(h.view_cells(rows).len() <= a.heap.active());
+        assert(h.valid(rows));
+    }
+    let (length, Ghost(measured)) =
+        binary::ordinary_row_length_read(h,rows,Ghost((fs,compiler@,files,row,p)));
+    let ghost out = crate::front_guard::ordinary_row_length_path(fs,compiler@,row,w,o,path,measured);
+    (length, Ghost(out))
+}
+
 // An empty field table follows the original Len/If branch and Add/End backedge.
 #[verifier::spinoff_prover]
 fn ordinary_empty_backedge_model(
