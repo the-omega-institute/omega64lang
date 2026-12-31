@@ -19799,6 +19799,458 @@ pub(super) proof fn ordinary_clock_columns_keep_increment(fs: Seq<Function>, clo
     assert(w.code.at[95] == d.caller && w.code.at[96] == d.next);
 }
 
+// Insert in leaf_clock_hard's existing verus! block.
+// One reader visit preserves the original DivHead, SumPart and DivTail boundaries.
+
+#[verifier::spinoff_prover]
+proof fn ordinary_clock_reader_code(fs: Seq<Function>, reader: usize)
+    requires digit_code(fs,reader),
+    ensures reader < fs.len(), fs[reader as int].code@.len() == 41,
+        ({
+            let c = fs[reader as int].code@;
+            &&& c[0].kind == Kind::Loop && c[4].kind == Kind::If(7) && c[5].kind == Kind::Break(39)
+            &&& c[7].kind == Kind::Local(Local::Get(0))
+            &&& c[32].kind == Kind::Op(14) && c[33].kind == Kind::Op(17)
+            &&& c[34].kind == Kind::Local(Local::Get(6)) && c[38].kind == Kind::End(Some(0))
+            &&& c[39].kind == Kind::Local(Local::Push(0)) && c[40].kind == Kind::Finish
+        }),
+        forall |pc: int| 1 <= pc < 4 || 7 <= pc < 32 || 34 <= pc < 38 || pc == 39 ==> {
+            let op = (#[trigger] fs[reader as int].code@[pc]).kind;
+            matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+        },
+        forall |pc: int| 0 <= pc < 40 ==>
+            {
+                let kind = (#[trigger] fs[reader as int].code@[pc]).kind;
+                !matches!(kind, Kind::Return | Kind::Finish)
+            },
+{
+    use Kind::{Local as L, Op};
+    use Local::{Get, Push};
+    reveal(digit_code);
+    let c = fs[reader as int].code@;
+    let body = seq![
+        L(Get(0)), L(Get(1)),
+        L(Get(2)), L(Get(6)), Op(6), L(Push(3)), Op(7), L(Push(4)), Op(5),
+        L(Get(3)), L(Get(6)), Op(6), L(Push(3)), Op(7), L(Push(2)), Op(5), Op(8),
+        L(Get(4)), L(Get(6)), Op(6), L(Push(3)), Op(7), Op(8),
+        L(Push(48)), Op(0), Op(14), Op(17),
+    ];
+    assert(DIGIT_OPS@ == body) by(compute);
+    assert forall |pc: int| 1 <= pc < 4 || 7 <= pc < 32 || 34 <= pc < 38 || pc == 39 implies {
+        let op = (#[trigger] c[pc]).kind;
+        matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+    } by {
+        if 7 <= pc < 32 { assert(c[pc].kind == body[pc-7]); }
+    }
+    assert forall |pc: int| 0 <= pc < 40 implies
+        { let kind = (#[trigger] c[pc]).kind; !matches!(kind, Kind::Return | Kind::Finish) } by {
+        if 7 <= pc < 32 {
+            let kind = c[pc].kind;
+            assert(matches!(kind, Kind::Local(_) | Kind::Op(0..=11)));
+        }
+    }
+}
+
+/// Select the first shallow resume of the actual clock PC111 call.
+#[verifier::spinoff_prover]
+proof fn ordinary_clock_reader_call_window(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    call: int, limit: int, clock: usize, reader: usize) -> (back: int)
+    requires vm_prefix(fs,bytes,path.v), digit_code(fs,reader),
+        0 <= call < limit < path.v.len(), clock < fs.len(),
+        ({
+            let a = path.v[call];
+            &&& a.active.id == clock && a.active.vm.frame.pc == 111
+            &&& a.active.vm.frame.pc < fs[clock as int].code@.len()
+            &&& a.active.kind(fs) == Kind::Call(reader)
+            &&& path.v[limit].callers.len() <= a.callers.len()
+        }),
+    ensures ({
+        let v = path.v;
+        let a = v[call];
+        let entry = v[call+1];
+        let finish = v[back-1];
+        let s = a.active.vm.stack;
+        &&& call+1 < back <= limit
+        &&& RowTrace::ordinary_shallower(v,call+1).index_of_first(true) == Some(back-call-1)
+        &&& a.call(fs,entry) && entry.active.id == reader && entry.active.vm.frame.pc == 0
+        &&& entry.active.slots.len() == 7 && entry.active.slots[6] == arg(0)
+        &&& s.len() >= 6 && entry.active.slots.take(6) == s.subrange(s.len()-6,s.len() as int)
+        &&& entry.callers == a.callers.push(a.active) && entry.heaps == a.heaps
+        &&& finish.active.id == reader && finish.active.vm.frame.pc == 40
+        &&& finish.active.kind(fs) == Kind::Finish && finish.callers == entry.callers
+        &&& finish.resume(fs,v[back])
+        &&& v[back].active.id == clock && v[back].active.vm.frame.pc == 112
+        &&& v[back].callers == a.callers && v[back].active.slots == a.active.slots
+        &&& forall |j: int| call+1 <= j < back-1 && (#[trigger] v[j]).callers == entry.callers
+            ==> !matches!(v.index(j).active.kind(fs), Kind::Return | Kind::Finish)
+    }),
+{
+    ordinary_clock_reader_code(fs,reader);
+    reveal(digit_code);
+    let v = path.v;
+    let back = RowTrace::ordinary_walk_call_return(fs,bytes,v,call,limit);
+    let last = back-1;
+    let entry = v[call+1];
+    let s = v[call].active.vm.stack;
+    assert(v[last].active.linked(fs,v[last].callers,v[0].active)) by {
+        vm_project(fs,bytes,v,last as nat);
+        vm_trace(fs,v,last as nat).nested_progress(fs,bytes,last as nat);
+    }
+    assert(v[last].callers.last() == v[call].active && v[last].active.id == reader);
+    assert(v[last].active.vm.frame.pc < 41);
+    if v[last].active.vm.frame.pc < 40 {
+        let pc = v[last].active.vm.frame.pc as int;
+        let kind = fs[reader as int].code@[pc].kind;
+        assert(!matches!(kind, Kind::Return | Kind::Finish));
+        assert(false);
+    }
+    assert(v[last].active.vm.frame.pc == 40 && v[last].active.kind(fs) == Kind::Finish);
+    assert(entry.active.slots.take(6) =~= s.subrange(s.len()-6,s.len() as int));
+    assert forall |j: int| call+1 <= j < last && (#[trigger] v[j]).callers == entry.callers
+        implies !matches!(v.index(j).active.kind(fs), Kind::Return | Kind::Finish) by {
+        assert(entry.callers.len() == v[call].callers.len()+1);
+    }
+    back
+}
+
+/// Recover the real PC4 test and optional PC5 Break.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_clock_reader_head(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, reader: usize) -> (out: (int, DivHead, bool))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        digit_code(fs,reader), 0 <= first <= limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        path.v[first].active.id == reader && path.v[first].active.vm.frame.pc == 0,
+    ensures ({
+        let (next,head,stop) = out;
+        let v = path.v;
+        &&& first < next < limit && next == first + if stop {6int} else {5int}
+        &&& head.at == Seq::new(6, |p: int| v[first+p].active.vm)
+        &&& head.steps(fs,reader,v[first],v[next])
+        &&& stop == (v[first+4].active.vm.stack.last().value != 0)
+        &&& v[next].active.id == reader && v[next].active.vm.frame.pc == if stop {39int} else {7int}
+        &&& v[next].active.slots == v[first].active.slots
+        &&& v[next].callers == v[first].callers && v[next].heaps == v[first].heaps
+    }),
+{
+    ordinary_clock_reader_code(fs,reader);
+    let v = path.v;
+    ordinary_short_single_loop_control(fs,bytes,v,first,limit,reader,0);
+    assert(v[first+1].active.vm.frame.pc == 1);
+    ordinary_proper_scalar_run(fs,bytes,path,first+1,limit,reader,1,4);
+    let test = first+4;
+    ordinary_short_single_loop_control(fs,bytes,v,test,limit,reader,4);
+    let stop = v[test].active.vm.stack.last().value != 0;
+    let arm = test+1;
+    let next = if stop {
+        assert(v[arm].active.vm.frame.pc == 5);
+        ordinary_short_single_loop_control(fs,bytes,v,arm,limit,reader,5);
+        arm+1
+    } else {
+        arm
+    };
+    assert(v[next].active.vm.frame.pc == if stop {39int} else {7int});
+    assert(v[next].active.kind(fs) is Local && next < limit);
+    assert(ordinary_proper_scalar_edge(fs,v,first+1,reader,1,1));
+    assert(ordinary_proper_scalar_edge(fs,v,first+1,reader,1,2));
+    assert(ordinary_proper_scalar_edge(fs,v,first+1,reader,1,3));
+    let head = DivHead {at:Seq::new(6, |p: int| v[first+p].active.vm)};
+    assert(head.steps(fs,reader,v[first],v[next])) by { reveal(DivHead::steps); }
+    (next,head,stop)
+}
+
+/// Recover actual pre-dispatch get/cat states at PC32 and PC33.
+#[verifier::spinoff_prover]
+proof fn ordinary_clock_reader_body(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, reader: usize) -> (out: SumPart)
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        digit_code(fs,reader), 0 <= first <= limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        path.v[first].active.id == reader && path.v[first].active.vm.frame.pc == 7,
+    ensures ({
+        let v = path.v;
+        let q34 = first+27;
+        &&& q34 < limit && v[q34].active.id == reader && v[q34].active.vm.frame.pc == 34
+        &&& v[q34].callers == v[first].callers
+        &&& out.ordinary_piece_at(fs,v,first,7,34) && out.steps(fs,reader,7,34)
+        &&& out.ready[32] == v[first+25].dispatch_input(fs,v[first+26])
+        &&& out.ready[33] == v[first+26].dispatch_input(fs,v[q34])
+    }),
+{
+    ordinary_clock_reader_code(fs,reader);
+    let v = path.v;
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,reader,7,32);
+    let q32 = first+25;
+    let q33 = q32+1;
+    assert(v[q32].active.kind(fs) == Kind::Op(14) && q32 < limit);
+    assert(RowTrace::ordinary_operations(fs,bytes,v)) by {
+        reveal(RowTrace::ordinary_operations);
+        assert(exists |seg: Seq<ReplaySegment>| #[trigger] RowTrace::ordinary_edges(fs,bytes,v,seg)) by {
+            assert(RowTrace::ordinary_edges(fs,bytes,v,path.seg));
+        }
+    }
+    let at = Seq::new(35, |p: int| if 7 <= p <= 34 {v[first+p-7]} else {v[first]});
+    let ready = Seq::new(35, |p: int| {
+        if 7 <= p < 34 {v[first+p-7].dispatch_input(fs,v[first+p-6])}
+        else {v[first].active.vm}
+    });
+    let part = SumPart {at,ready};
+    ordinary_short_shifted_line(fs,v,part,first,reader,7,32);
+    part.ordinary_piece(fs,bytes,v,q32,reader,32,33);
+    assert(v[q33].active.kind(fs) == Kind::Op(17) && q33 < limit);
+    part.ordinary_piece(fs,bytes,v,q33,reader,33,34);
+    assert(v[q33+1].active.kind(fs) is Local && q33+1 < limit);
+    assert(part.steps(fs,reader,7,34)) by {
+        reveal(SumPart::steps);
+        assert(part.edge(fs,reader,32) && part.edge(fs,reader,33));
+        assert forall |p: int| 7 <= p < 34 implies #[trigger] part.edge(fs,reader,p) by {
+            if p >= 32 { assert(p == 32 || p == 33); }
+        }
+    }
+    assert(part.ordinary_piece_at(fs,v,first,7,34));
+    part
+}
+
+/// Project the four counter instructions and the actual PC38 back edge.
+#[verifier::spinoff_prover]
+proof fn ordinary_clock_reader_tail(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, reader: usize) -> (tail: DivTail)
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        digit_code(fs,reader), 0 <= first <= limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        path.v[first].active.id == reader && path.v[first].active.vm.frame.pc == 34,
+    ensures ({
+        let v = path.v;
+        let next = first+5;
+        &&& next < limit && tail.at == Seq::new(5, |p: int| v[first+p].active.vm)
+        &&& tail.steps(fs,reader,v[first],v[next])
+        &&& v[next].active.id == reader && v[next].active.vm.frame.pc == 0
+        &&& v[next].callers == v[first].callers && v[next].heaps == v[first].heaps
+    }),
+{
+    ordinary_clock_reader_code(fs,reader);
+    let v = path.v;
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,reader,34,38);
+    let close = first+4;
+    ordinary_short_single_loop_control(fs,bytes,v,close,limit,reader,38);
+    assert(v[close+1].active.vm.frame.pc == 0 && v[close+1].active.kind(fs) == Kind::Loop);
+    assert(close+1 < limit);
+    assert(ordinary_proper_scalar_edge(fs,v,first,reader,34,34));
+    assert(ordinary_proper_scalar_edge(fs,v,first,reader,34,35));
+    assert(ordinary_proper_scalar_edge(fs,v,first,reader,34,36));
+    assert(ordinary_proper_scalar_edge(fs,v,first,reader,34,37));
+    let tail = DivTail {at:Seq::new(5, |p: int| v[first+p].active.vm)};
+    assert(tail.steps(fs,reader,v[first],v[close+1])) by { reveal(DivTail::steps); }
+    tail
+}
+
+/// One indexed nonterminal visit, including the same observed dispatch results.
+spec fn ordinary_clock_reader_visit_steps(fs: Seq<Function>, v: Seq<RowPoint>, reader: usize,
+    first: int, next: int, visit: SumVisit) -> bool
+{
+    &&& 0 <= first < next < v.len() && next == first+37
+    &&& visit.start == v[first]
+    &&& visit.head.steps(fs,reader,visit.start,visit.part.at[7])
+    &&& visit.part.at[7].active.vm.frame.pc == 7
+    &&& visit.part.ordinary_piece_at(fs,v,first+5,7,34) && visit.part.steps(fs,reader,7,34)
+    &&& visit.tail.steps(fs,reader,visit.part.at[34],v[next])
+}
+
+/// Return the original stop head or one complete SumVisit from this actual reader head.
+#[verifier::spinoff_prover]
+proof fn ordinary_clock_reader_visit(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, reader: usize) -> (out: (int, DivHead, Option<SumVisit>))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        digit_code(fs,reader), 0 <= first <= limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        path.v[first].active.id == reader && path.v[first].active.vm.frame.pc == 0,
+    ensures ({
+        let (next,head,record) = out;
+        let v = path.v;
+        &&& first < next < limit && v[next].active.id == reader && v[next].callers == v[first].callers
+        &&& match record {
+            None => next == first+6 && v[next].active.vm.frame.pc == 39
+                && head.steps(fs,reader,v[first],v[next]),
+            Some(visit) => visit.head == head && v[next].active.vm.frame.pc == 0
+                && ordinary_clock_reader_visit_steps(fs,v,reader,first,next,visit),
+        }
+    }),
+{
+    let v = path.v;
+    let (arm,head,stop) = ordinary_clock_reader_head(fs,bytes,path,first,limit,reader);
+    if stop { return (arm,head,None); }
+    let part = ordinary_clock_reader_body(fs,bytes,path,arm,limit,reader);
+    let q34 = arm+27;
+    let tail = ordinary_clock_reader_tail(fs,bytes,path,q34,limit,reader);
+    let next = q34+5;
+    let visit = SumVisit {start:v[first],head,part,tail};
+    assert(ordinary_clock_reader_visit_steps(fs,v,reader,first,next,visit));
+    (next,head,Some(visit))
+}
+
+// Insert after clock-columns-reader-visit.part.rs in the same verus! block.
+
+spec fn ordinary_clock_reader_indexed(fs: Seq<Function>, v: Seq<RowPoint>, reader: usize,
+    first: int, finish: int, scan: SumLoop, indices: Seq<int>, j: int) -> bool
+{
+    let start = indices[j];
+    let next = indices[j+1];
+    &&& first <= start < next < finish
+    &&& ordinary_clock_reader_visit_steps(fs,v,reader,start,next,scan.visits[j])
+}
+
+pub(super) closed spec fn ordinary_clock_reader_loop_on_path(fs: Seq<Function>, v: Seq<RowPoint>,
+    reader: usize, first: int, exit: int, finish: int, scan: SumLoop, indices: Seq<int>) -> bool
+{
+    let n = scan.visits.len() as int;
+    &&& 0 <= first < exit < finish < v.len()
+    &&& indices.len() == n+1 && indices[0] == first
+    &&& first <= indices[n] < exit && exit == indices[n]+6
+    &&& scan.at(0) == v[first] && scan.stop == v[indices[n]] && scan.exit == v[exit]
+    &&& scan.last.steps(fs,reader,scan.stop,scan.exit)
+    &&& scan.exit.active.vm.frame.pc == 39
+    &&& forall |j: int| 0 <= j < n ==>
+        #[trigger] ordinary_clock_reader_indexed(fs,v,reader,first,finish,scan,indices,j)
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_clock_reader_loop_path(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, finish: int, reader: usize) -> (out: (int, SumLoop, Seq<int>))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        digit_code(fs,reader), 0 <= first <= finish < path.v.len(),
+        matches!(path.v.index(finish).active.kind(fs), Kind::Return | Kind::Finish),
+        path.v[first].active.id == reader && path.v[first].active.vm.frame.pc == 0,
+    ensures ({
+        let (exit,scan,indices) = out;
+        let v = path.v;
+        &&& first < exit < finish
+        &&& ordinary_clock_reader_loop_on_path(fs,v,reader,first,exit,finish,scan,indices)
+        &&& scan.at(0) == v[first] && scan.exit == v[exit]
+        &&& v[exit].active.id == reader && v[exit].active.vm.frame.pc == 39
+        &&& v[exit].callers == v[first].callers
+    }),
+    decreases finish-first,
+{
+    let v = path.v;
+    let (after,head,record) = ordinary_clock_reader_visit(fs,bytes,path,first,finish,reader);
+    reveal(ordinary_clock_reader_loop_on_path);
+    match record {
+        None => {
+            let scan = SumLoop {visits:Seq::<SumVisit>::empty(),stop:v[first],last:head,exit:v[after]};
+            let indices = seq![first];
+            assert(ordinary_clock_reader_loop_on_path(fs,v,reader,first,after,finish,scan,indices));
+            (after,scan,indices)
+        },
+        Some(visit) => {
+            let (exit,rest,rest_indices) = ordinary_clock_reader_loop_path(fs,bytes,path,after,finish,reader);
+            let visits = seq![visit]+rest.visits;
+            let indices = seq![first]+rest_indices;
+            let scan = SumLoop {visits,..rest};
+            let n = rest.visits.len() as int;
+            assert(rest_indices.len() == n+1 && rest_indices[0] == after);
+            assert(visits.len() == n+1 && indices.len() == n+2);
+            assert(indices[0] == first && indices[1] == after);
+            assert(indices[n+1] == rest_indices[n] && exit == indices[n+1]+6);
+            assert(scan.at(0) == visit.start && visit.start == v[first]);
+            assert forall |j: int| 0 <= j < visits.len() implies
+                #[trigger] ordinary_clock_reader_indexed(fs,v,reader,first,finish,scan,indices,j) by {
+                if j == 0 {
+                    assert(visits[0] == visit && indices[0] == first && indices[1] == after);
+                } else {
+                    let k = j-1;
+                    assert(0 <= k < n);
+                    assert(ordinary_clock_reader_indexed(fs,v,reader,after,finish,rest,rest_indices,k));
+                    assert(visits[j] == rest.visits[k]);
+                    assert(indices[j] == rest_indices[k] && indices[j+1] == rest_indices[k+1]);
+                }
+            }
+            assert(ordinary_clock_reader_loop_on_path(fs,v,reader,first,exit,finish,scan,indices));
+            (exit,scan,indices)
+        },
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_clock_reader_bind_loop(fs: Seq<Function>, v: Seq<RowPoint>, reader: usize,
+    first: int, exit: int, finish: int, scan: SumLoop, indices: Seq<int>)
+    requires ordinary_clock_reader_loop_on_path(fs,v,reader,first,exit,finish,scan,indices),
+    ensures scan.digit_steps(fs,reader),
+{
+    reveal(ordinary_clock_reader_loop_on_path);
+    reveal(SumLoop::digit_steps);
+    let n = scan.visits.len() as int;
+    assert forall |j: int| 0 <= j < n implies {
+        let visit = #[trigger] scan.visits[j];
+        &&& visit.head.steps(fs,reader,visit.start,visit.part.at[7])
+        &&& visit.part.at[7].active.vm.frame.pc == 7
+        &&& visit.part.steps(fs,reader,7,34)
+        &&& visit.tail.steps(fs,reader,visit.part.at[34],scan.at(j+1))
+    } by {
+        assert(ordinary_clock_reader_indexed(fs,v,reader,first,finish,scan,indices,j));
+        if j+1 < n {
+            assert(ordinary_clock_reader_indexed(fs,v,reader,first,finish,scan,indices,j+1));
+            assert(scan.visits[j+1].start == v[indices[j+1]]);
+        } else {
+            assert(j+1 == n && scan.stop == v[indices[j+1]]);
+        }
+        assert(scan.at(j+1) == v[indices[j+1]]);
+    }
+    assert(scan.digit_steps(fs,reader));
+}
+
+/// Recover SumDigitCall from the actual PC111 and its first shallow PC112 resume.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_clock_reader_call(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    call: int, limit: int, clock: usize, reader: usize) -> (out: (int, SumDigitCall, Seq<int>))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        digit_code(fs,reader), 0 <= call < limit < path.v.len(), clock < fs.len(),
+        ({
+            let a = path.v[call];
+            &&& a.active.id == clock && a.active.vm.frame.pc == 111
+            &&& a.active.vm.frame.pc < fs[clock as int].code@.len()
+            &&& a.active.kind(fs) == Kind::Call(reader)
+            &&& path.v[limit].callers.len() <= a.callers.len()
+        }),
+    ensures ({
+        let (back,receipt,indices) = out;
+        let v = path.v;
+        let entry = v[call+1];
+        let s = v[call].active.vm.stack;
+        &&& call+1 < back <= limit
+        &&& RowTrace::ordinary_shallower(v,call+1).index_of_first(true) == Some(back-call-1)
+        &&& receipt.steps(fs,reader) && receipt.caller == v[call] && receipt.body.at(0) == entry
+        &&& receipt.body.exit == v[back-2] && receipt.body.exit.active.vm.frame.pc == 39
+        &&& receipt.finish == v[back-1] && receipt.finish.active.vm.frame.pc == 40
+        &&& receipt.finish.active.kind(fs) == Kind::Finish && receipt.finish.callers == entry.callers
+        &&& receipt.finish.resume(fs,v[back]) && receipt.resumed == v[back]
+        &&& receipt.resumed.active.id == clock && receipt.resumed.active.vm.frame.pc == 112
+        &&& s.len() >= 6 && entry.active.slots.len() == 7
+        &&& entry.active.slots.take(6) == s.subrange(s.len()-6,s.len() as int)
+        &&& ordinary_clock_reader_loop_on_path(fs,v,reader,call+1,back-2,back-1,receipt.body,indices)
+    }),
+{
+    let v = path.v;
+    let back = ordinary_clock_reader_call_window(fs,bytes,path,call,limit,clock,reader);
+    let first = call+1;
+    let finish = back-1;
+    let (exit,body,indices) = ordinary_clock_reader_loop_path(fs,bytes,path,first,finish,reader);
+    ordinary_clock_reader_bind_loop(fs,v,reader,first,exit,finish,body,indices);
+    ordinary_clock_reader_code(fs,reader);
+    ordinary_proper_scalar_run(fs,bytes,path,exit,finish,reader,39,40);
+    assert(v[exit+1].active.kind(fs) == Kind::Finish && v[exit+1].callers == v[first].callers);
+    if exit+1 < finish {
+        let prior = exit+1;
+        assert(!matches!(v.index(prior).active.kind(fs), Kind::Return | Kind::Finish));
+        assert(false);
+    }
+    assert(exit == back-2);
+    assert(ordinary_proper_scalar_edge(fs,v,exit,reader,39,39));
+    assert(string_local(fs,reader,v[exit],v[finish]));
+    let receipt = SumDigitCall {caller:v[call],body,finish:v[finish],resumed:v[back]};
+    assert(receipt.steps(fs,reader)) by { reveal(SumDigitCall::steps); }
+    (back,receipt,indices)
+}
+
 /// Read every short scan round and the final output from the same path.
 /// Each continuing round starts the recursion at its actual PC132 edge.
 #[verifier::spinoff_prover]
