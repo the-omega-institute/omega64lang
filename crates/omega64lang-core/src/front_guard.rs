@@ -8937,6 +8937,47 @@ pub struct FieldEntry {
 }
 
 impl FieldEntry {
+    pub(crate) open spec fn ordinary_call_site(v: Seq<RowPoint>, j: int, parse: usize, scan: LineScan) -> bool {
+        let a = v[j];
+        let p = a.active;
+        &&& 7 <= j && j+4 < v.len() && p.id == parse && p.vm.frame.pc == 25
+        &&& a.heaps.len() > 0 && a.heaps.last().valid()
+        &&& scan.end == v[j-7].active && scan.end.slots.len() == 2
+        &&& p.slots.len() == 8 && p.vm.stack.len() == p.vm.frame.base+4
+        &&& p.vm.stack.skip(p.vm.frame.base as int)
+            == seq![p.slots[0], p.slots[3], scan.end.slots[1], expansion::lit(1)]
+    }
+
+    pub(crate) open spec fn ordinary_observation(
+        fs: Seq<Function>, v: Seq<RowPoint>, j: int, fields: usize, scan: LineScan,
+        entry: FieldEntry, before: ReplayHeap, first: RowPoint,
+    ) -> bool {
+        let caller = v[j];
+        let child = v[j+1];
+        let z = v[j+2].heaps.last();
+        let t = before.words().len() as u64;
+        let p = caller.active;
+        let arguments = seq![p.slots[0], p.slots[3], scan.end.slots[1], expansion::lit(1)];
+        &&& caller.call(fs, child) && child.active.id == fields
+        &&& entry.start == child.active && entry.store == v[j+2].active.vm
+        &&& entry.head == v[j+3].active && entry.first == v[j+4].active.vm
+        &&& entry.start.vm.frame.pc == 0 && entry.store.frame.pc == 1 && entry.head.vm.frame.pc == 2
+        &&& entry.store.stack == entry.start.vm.stack.push(expansion::lit(t))
+        &&& entry.start.slots == arguments + seq![expansion::lit(0), expansion::lit(0), expansion::lit(0)]
+        &&& before == caller.heaps.last() && before.valid() && z.valid()
+        &&& entry.steps(fs, fields, &before, &z, t)
+        &&& buffer_effect(Kind::Op(12), seq![], &before, &z, seq![], returned(t))
+        &&& before.added(&z, seq![]) && child.heaps == caller.heaps
+        &&& v[j+2].heaps == caller.heaps.push(z) && v[j+3].heaps == v[j+2].heaps
+        &&& v[j+4].heaps == v[j+2].heaps
+        &&& first == (RowPoint { heaps: seq![z], ..v[j+4] })
+        &&& first.active == (RowFrame { vm: entry.first, ..entry.head })
+        &&& first.active.slots == arguments + seq![expansion::lit(t), expansion::lit(0), expansion::lit(0)]
+        &&& first.active.slots.len() == 7 && first.active.slots[2] == scan.end.slots[1]
+        &&& first.active.vm.frame.pc == 3 && first.active.vm.fuel+8 == p.vm.fuel
+        &&& first.callers == caller.callers.push(p) && first.files == caller.files
+    }
+
     #[verifier::opaque]
     pub open spec fn steps(self, fs: Seq<Function>, id: usize,
         before: &ReplayHeap, next: &ReplayHeap, t: u64) -> bool {
@@ -46809,8 +46850,67 @@ impl RowTrace {
         assert(v[m].active.vm.fuel == v[m-1].active.vm.fuel);
     }
 
+    // Decode the allocation, Set and Loop from the same callee prefix.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_recover_field_entry(
+        fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, j: int, last: int, fields: usize,
+    ) -> (entry: FieldEntry)
+        requires vm_prefix(fs, bytes, v), 0 <= j <= last < v.len(),
+            j+3 <= last || matches!(v.index(last).active.kind(fs), Kind::Return | Kind::Finish),
+            fields < fs.len(), scan_steps(fs, fields), table_sites(fs[fields as int].code@),
+            ({
+                let a = v[j];
+                &&& a.active.id == fields && a.active.vm.frame.pc == 0
+                &&& a.active.slots.len() == 7 && a.active.vm.frame.base == a.active.vm.stack.len()
+                &&& a.heaps.len() > 0 && a.heaps.last().valid()
+            }),
+        ensures ({
+            let a = v[j];
+            let h = a.heaps.last();
+            let z = v[j+1].heaps.last();
+            let t = v[j+1].active.vm.stack.last().value;
+            &&& j+3 <= last && h.valid() && z.valid()
+            &&& entry == (FieldEntry { start: a.active, store: v[j+1].active.vm,
+                head: v[j+2].active, first: v[j+3].active.vm })
+            &&& entry.store.frame.pc == 1 && entry.head.vm.frame.pc == 2
+            &&& entry.store.stack == entry.start.vm.stack.push(arg(t))
+            &&& entry.steps(fs, fields, &h, &z, t)
+            &&& buffer_effect(Kind::Op(12), seq![], &h, &z, seq![], returned(t))
+            &&& t == h.words().len() && h.added(&z, seq![])
+            &&& v[j+1].heaps == a.heaps.push(z) && v[j+2].heaps == v[j+1].heaps
+            &&& v[j+3].heaps == v[j+1].heaps && v[j+3].callers == a.callers && v[j+3].files == a.files
+            &&& v[j+3].active == (RowFrame { vm: entry.first, ..entry.head })
+            &&& v[j+3].active.vm.frame.pc == 3 && v[j+3].active.slots == a.active.slots.update(4, arg(t))
+            &&& v[j+3].active.vm.fuel+4 == v[j].active.vm.fuel
+        }),
+    {
+        reveal(scan_steps);
+        reveal(table_sites);
+        let a = v[j];
+        let h = a.heaps.last();
+        assert(a.active.kind(fs) == Kind::Op(12));
+        assert(j < last);
+        Self::launch_vm_step(fs,bytes,v,j);
+        a.launch_vm_data(fs,bytes,v[j+1]);
+        let ready = a.dispatch_input(fs,v[j+1]);
+        assert(a.moved(fs,bytes,v[j+1],ready));
+        a.allocate_word(fs,bytes,v[j+1],ready);
+        a.launch_vm_buffer(fs,bytes,v[j+1],ready);
+        Self::ordinary_recover_local_edge(fs,bytes,v,j+1,last);
+        Self::ordinary_recover_control_edge(fs,bytes,v,j+2,last);
+        Self::launch_vm_step(fs,bytes,v,j+1);
+        Self::launch_vm_step(fs,bytes,v,j+2);
+        let entry = FieldEntry { start: a.active, store: v[j+1].active.vm,
+            head: v[j+2].active, first: v[j+3].active.vm };
+        reveal(FieldEntry::steps);
+        let z = v[j+1].heaps.last();
+        let t = v[j+1].active.vm.stack.last().value;
+        assert(entry.steps(fs,fields,&h,&z,t));
+        entry.replay(fs,fields,&h,&z,t);
+        entry
+    }
+
     /// Bind the field certificate's first heap to the actual allocation.
-    /// This follows the selected call and uses its already completed edges.
     #[verifier::spinoff_prover]
     pub proof fn ordinary_walk_field_entry(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
         cut:ParseLineCalls,line:usize,fields:usize,row:usize,end:int)
@@ -46833,29 +46933,45 @@ impl RowTrace {
         }),
     {
         field_progress::parse_calls(fs,v[cut.line].active.id,line,fields,row);
+        reveal(field_sites);
         reveal(scan_steps);
-        reveal(table_sites);
         let j = cut.fields+1;
-        let limit = cut.fields_back-1;
-        let a = v[j];
-        let h = a.heaps.last();
-        assert(matches!(v.index(limit).active.kind(fs),Kind::Return | Kind::Finish));
-        assert(a.active.kind(fs) == Kind::Op(12));
-        assert(j < limit);
-        Self::launch_vm_step(fs,bytes,v,j);
-        a.launch_vm_data(fs,bytes,v[j+1]);
-        let ready = a.dispatch_input(fs,v[j+1]);
-        assert(a.moved(fs,bytes,v[j+1],ready));
-        a.allocate_word(fs,bytes,v[j+1],ready);
-        a.launch_vm_buffer(fs,bytes,v[j+1],ready);
-        Self::parse_recover_line_local(fs,bytes,v,j+1,limit);
-        Self::parse_recover_line_control(fs,bytes,v,j+2,limit);
-        let entry = cut.field_entry(v);
-        reveal(FieldEntry::steps);
-        let z = v[j+1].heaps.last();
-        let t = v[j+1].active.vm.stack.last().value;
-        assert(entry.steps(fs,fields,&h,&z,t));
-        entry.replay(fs,fields,&h,&z,t);
+        let last = cut.fields_back-1;
+        assert(matches!(v.index(last).active.kind(fs),Kind::Return | Kind::Finish));
+        let entry = Self::ordinary_recover_field_entry(fs, bytes, v, j, last, fields);
+        assert(entry == cut.field_entry(v));
+    }
+
+    /// Bind the actual PC25 call before requiring any field visit or return.
+    #[verifier::spinoff_prover]
+    pub(crate) proof fn ordinary_field_entry_at(
+        fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+        parse: usize, line: usize, fields: usize, row: usize, j: int, scan: LineScan,
+    ) -> (out: (FieldEntry, ReplayHeap, RowPoint))
+        requires vm_prefix(fs, bytes, path.v), field_sites(fs, parse, line, fields, row),
+            FieldEntry::ordinary_call_site(path.v, j, parse, scan),
+        ensures FieldEntry::ordinary_observation(fs, path.v, j, fields, scan, out.0, out.1, out.2),
+    {
+        let v = path.v;
+        let caller = v[j];
+        let a = caller.active;
+        let child = v[j+1];
+        field_progress::parse_calls(fs, parse, line, fields, row);
+        reveal(field_sites);
+        reveal(scan_steps);
+        assert(a.kind(fs) == Kind::Call(fields));
+        Self::launch_vm_step(fs, bytes, v, j);
+        assert(caller.call(fs, child));
+        assert(child.active.vm.frame.base == a.vm.frame.base);
+        let args = a.vm.stack.skip(a.vm.frame.base as int);
+        let slots = args + seq![arg(0), arg(0), arg(0)];
+        assert(child.active.slots =~= slots);
+        let entry = Self::ordinary_recover_field_entry(fs, bytes, v, j+1, j+4, fields);
+        let before = caller.heaps.last();
+        let t = before.words().len() as u64;
+        let first = RowPoint { heaps: seq![v[j+2].heaps.last()], ..v[j+4] };
+        assert(first.active.slots =~= args + seq![arg(t), arg(0), arg(0)]);
+        (entry, before, first)
     }
 
     /// Reuse the completed internal scanner certificates at their original
@@ -85868,6 +85984,321 @@ impl FieldScan {
 }
 
 impl FieldScan {
+    /// The committed prefix of one ordinary field scan.
+    #[verifier::opaque]
+    pub(crate) closed spec fn ordinary_prefix(self, fs: Seq<Function>, id: usize,
+        start: RowPoint, current: RowPoint, run: FieldTrace, s: Seq<u8>, p: int, src: u64, t: u64,
+    ) -> bool {
+        let n = self.words.len();
+        &&& self.rounds(fs, id, start, run) && Self::initial(start, run, id, s, p, src, t)
+        &&& self.tail is None && run.tail is None && n <= 5
+        &&& current == self.at(start, n as int) && current.heaps == run.heap
+        &&& current.active.vm.frame.pc == if n == 5 { 83usize } else { 3usize }
+    }
+
+    /// Find the next ordinary word from the actual committed field prefix.
+    #[verifier::spinoff_prover]
+    pub(crate) proof fn ordinary_next_range(
+        self, fs: Seq<Function>, parse: usize, line: usize, fields: usize, row: usize,
+        start: RowPoint, current: RowPoint, run: FieldTrace, s: Seq<u8>, p: int, src: u64, t: u64,
+    ) -> (range: (int, int))
+        requires
+            field_sites(fs, parse, line, fields, row),
+            self.ordinary_prefix(fs, fields, start, current, run, s, p, src, t),
+            current.active.vm.frame.pc == 3,
+        ensures ({
+            let n = self.words.len();
+            let c = current.active.slots[1].value as int;
+            let lf = run.stop as int;
+            let (q, r) = range;
+            &&& n == run.log.len() && n < 5
+            &&& FieldLead::ready_mode(current, fields, s, c, lf) && current.active.slots[3].value == 1
+            &&& current.active.slots[0].value == src && current.active.slots[4].value == t
+            &&& run.stop == line_limit(s,p) && lf == line_limit(s,c)
+            &&& p <= c <= q <= r <= lf <= s.len()
+            &&& q == leading_end(s,c) && (q,r) == field_at(s,p,stop(s,p,lf,Scan::Content),n)
+            &&& s.subrange(q,r) == source_field(s,p,n) && s.subrange(q,r) == source_field(s,c,0)
+            &&& forall |i:int| c <= i < q ==> crate::business_input::continues(#[trigger] s[i],Scan::Blank)
+            &&& q < lf ==> !crate::business_input::continues(s[q],Scan::Blank) && s[q] != 10
+            &&& (q == r) == (q == lf || (q < lf && s[q] == 35))
+            &&& forall |i:int| q <= i < r ==> (#[trigger] s[i]) != 35 && s[i] != 10
+                && !crate::business_input::continues(s[i],Scan::Blank)
+            &&& r < lf ==> s[r] == 35 || crate::business_input::continues(s[r],Scan::Blank)
+            &&& q < r ==> first_scan_cost(s,c) == 3 + 86*(r-q) + (if r == lf { 7int } else { 78 })
+            &&& current.active.vm.fuel + run.field_ticks(p) == start.active.vm.fuel
+        }),
+    {
+        reveal(field_sites);
+        reveal(FieldScan::ordinary_prefix);
+        reveal(FieldScan::rounds);
+        reveal(FieldTrace::field_ticks);
+        reveal(line_limit);
+        reveal(leading_end);
+        reveal(source_field);
+        reveal(first_scan_cost);
+        let n = self.words.len();
+        self.prefix(fs, fields, start, run, s, p, src, t, n);
+        let c = current.active.slots[1].value as int;
+        let lf = run.stop as int;
+        let end = content_limit(s,p);
+        assert(n == run.log.len() && n < 5);
+        assert(FieldLead::ready_mode(current, fields, s, c, lf) && current.active.slots[3].value == 1);
+        extent(s, p, s.len() as int, Scan::Line);
+        suffix_stop(s, p, c, s.len() as int, Scan::Line);
+        suffix_stop(s, p, c, lf, Scan::Content);
+        let (q, r) = field(s,c,end);
+        scan_field(s, p, c, lf, end);
+        extent(s, c, lf, Scan::Blank);
+        let leading = leading_end(s,c);
+        if leading < q {
+            assert(s[leading] != 10 && separator(s,leading));
+        }
+        if q < leading {
+            assert(crate::business_input::continues(s[q],Scan::Blank));
+            if q < end {
+                assert(!separator(s,q));
+            } else {
+                assert(q == end && s[q] == 35);
+            }
+        }
+        assert(q == leading);
+        assert((q,r) == field_at(s,p,end,n));
+        assert((q,r) == field_at(s,c,content_limit(s,c),0));
+        assert(q < lf ==> !crate::business_input::continues(s[q],Scan::Blank) && s[q] != 10);
+        assert((q == r) == (q == lf || (q < lf && s[q] == 35)));
+        assert forall |i:int| q <= i < r implies (#[trigger] s[i]) != 35 && s[i] != 10
+            && !crate::business_input::continues(s[i],Scan::Blank) by {
+            assert(i < lf && !separator(s,i));
+        }
+        if r < lf {
+            if q < r {
+                assert(s[r] != 10 && (s[r] == 35 || separator(s,r)));
+            } else {
+                assert(q == end && s[q] == 35);
+            }
+        }
+        assert(s.subrange(q,r).len() == r-q);
+        assert(q < r ==> first_scan_cost(s,c) == 3 + 86*(r-q) + (if r == lf { 7int } else { 78 }));
+        assert(current.active.vm.fuel + run.field_ticks(p) == start.active.vm.fuel);
+        (q,r)
+    }
+
+    /// Start with the actual line scan and the allocated field table.
+    #[verifier::spinoff_prover]
+    pub(crate) proof fn ordinary_begin(
+        fs: Seq<Function>, parse: usize, line: usize, fields: usize, row: usize,
+        start: RowPoint, observed: LineScan, entry: FieldEntry,
+        before: &ReplayHeap, s: Seq<u8>, p: int, src: u64, t: u64,
+    ) -> (out: (FieldTrace, FieldScan))
+        requires
+            field_sites(fs, parse, line, fields, row), before.valid() && token_bytes(before, src, s),
+            0 <= p <= s.len(),
+            observed.end.slots.len() == 2,
+            observed.steps(fs, line, before, src, p, observed.passes.len(), observed.end.slots[1].value),
+            start.active == (RowFrame { vm: entry.first, ..entry.head }),
+            start.heaps.len() == 1 && start.heaps[0].valid(),
+            entry.steps(fs, fields, before, &start.heaps[0], t),
+            ({
+                let slots = start.active.slots;
+                &&& slots.len() == 7 && slots[0].value == src && slots[1].value == p
+                &&& slots[2] == observed.end.slots[1] && slots[3].value == 1 && slots[4].value == t
+                &&& slots[5].value == 0 && slots[6].value == 0
+            }),
+        ensures ({
+            let (run, scan) = out;
+            &&& scan.ordinary_prefix(fs, fields, start, start, run, s, p, src, t)
+            &&& scan.words.len() == 0 && run.log.len() == 0 && run.heap == start.heaps
+            &&& run.line == observed && run.entry == entry
+            &&& run.line_visits == observed.passes.len() && run.stop == line_limit(s, p)
+            &&& start.active.vm.frame.pc == 3
+            &&& run.line.steps(fs, line, before, src, p, run.line_visits, run.stop)
+            &&& run.entry.steps(fs, fields, before, &run.heap[0], t)
+        }),
+    {
+        reveal(field_sites);
+        let h = &start.heaps[0];
+        let stop = observed.end.slots[1].value;
+        observed.finish(fs, line, before, s, src, p, observed.passes.len(), stop);
+        entry.replay(fs, fields, before, h, t);
+        let r = choose |r| #[trigger] crate::procedure::issued(r) == returned(t)
+            && before.allocate_effect(h, seq![], r);
+        assert(r is Ok);
+        assert(h.words()[src as int] == before.words()[src as int]);
+        assert(token_bytes(h, src, s));
+        extent(s, p, s.len() as int, Scan::Line);
+        extent(s, p, stop as int, Scan::Content);
+        assert(content_limit(s,p) == crate::business_input::stop(s,p,stop as int,Scan::Content));
+        assert(h.words()[t as int]@.len() == 0);
+        let run = FieldTrace {
+            line: observed, entry, line_visits: observed.passes.len(), stop, heap: start.heaps,
+            log: seq![], ids: seq![], starts: seq![], outer: seq![], inner: seq![], tail: None,
+        };
+        let scan = FieldScan { words: seq![], tail: None };
+        assert(field_table(h, src, t, s, p, content_limit(s,p), 0));
+        assert(start.heaps =~= seq![run.heap[0]]);
+        assert(crate::control::values(start.active.slots) =~= entry_locals(src, p, stop as int, t));
+        assert(FieldLead::ready(start, fields, s, p, stop as int));
+        assert(Self::initial(start, run, fields, s, p, src, t));
+        reveal(FieldScan::rounds);
+        reveal(FieldScan::ordinary_prefix);
+        assert(scan.rounds(fs, fields, start, run));
+        assert(scan.ordinary_prefix(fs, fields, start, start, run, s, p, src, t));
+        (run, scan)
+    }
+
+    // The existing round predicate only consults the record at that round's index.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_carry_rounds(
+        self, fs: Seq<Function>, id: usize, start: RowPoint, run: FieldTrace,
+        next: FieldScan, extended: FieldTrace,
+    )
+        requires self.rounds(fs, id, start, run),
+            ({
+                let n = self.words.len() as int;
+                &&& n <= next.words.len() && next.words.take(n) == self.words
+                &&& n <= extended.log.len() && extended.log.take(n) == run.log
+                &&& n <= extended.starts.len() && extended.starts.take(n) == run.starts
+                &&& n <= extended.ids.len() && extended.ids.take(n) == run.ids
+                &&& n <= extended.outer.len() && extended.outer.take(n) == run.outer
+                &&& n <= extended.inner.len() && extended.inner.take(n) == run.inner
+                &&& 2*n+1 <= extended.heap.len() && extended.heap.take(2*n+1) == run.heap
+            }),
+        ensures forall |j:int| #![trigger next.words[j].steps(fs,id,next.at(start,j),extended,j)]
+            #![trigger next.at(start,j)]
+            0 <= j < self.words.len() ==>
+                next.words[j].steps(fs,id,next.at(start,j),extended,j)
+                && next.at(start,j).active.vm.frame.pc == 3,
+    {
+        reveal(FieldScan::rounds);
+        assert forall |j:int| #![trigger next.words[j].steps(fs,id,next.at(start,j),extended,j)]
+            #![trigger next.at(start,j)]
+            0 <= j < self.words.len() implies
+                next.words[j].steps(fs,id,next.at(start,j),extended,j)
+                && next.at(start,j).active.vm.frame.pc == 3 by {
+            assert(next.words[j] == self.words[j] && next.at(start,j) == self.at(start,j));
+            assert(self.words[j].steps(fs,id,self.at(start,j),run,j));
+            reveal(FieldRound::steps);
+        }
+    }
+
+    /// Append the next certified round without changing its words, states or writes.
+    #[verifier::spinoff_prover]
+    pub(crate) proof fn ordinary_append(
+        self, fs: Seq<Function>, parse: usize, line: usize, fields: usize, row: usize,
+        start: RowPoint, current: RowPoint, run: FieldTrace, s: Seq<u8>, p: int, src: u64, t: u64,
+        lead: FieldLead, body: FieldBody, append: FieldAppend, count: FieldCount,
+    ) -> (out: (FieldTrace, FieldScan))
+        requires
+            field_sites(fs, parse, line, fields, row),
+            self.ordinary_prefix(fs, fields, start, current, run, s, p, src, t),
+            current.active.vm.frame.pc == 3,
+            lead.steps(fs, fields, current) && lead.heads.last().active.vm.frame.pc == 33,
+            body.steps(fs, fields, lead.heads.last()) && body.heads.last() == append.start,
+            append.steps(fs, fields) && count.steps(fs, fields) && count.start == append.next,
+            append.states.len() == 9 && append.states[7].stack.len() > 0 && append.next.heaps.len() > 0,
+        ensures ({
+            let (extended, next) = out;
+            let j = self.words.len();
+            &&& next.ordinary_prefix(fs, fields, start, count.next, extended, s, p, src, t)
+            &&& next.words == self.words.push(FieldRound { lead, body, append, count })
+            &&& extended.line == run.line && extended.entry == run.entry
+            &&& extended.line_visits == run.line_visits && extended.stop == run.stop
+            &&& extended.heap == run.heap.push(append.copy).push(append.next.heaps.last())
+            &&& extended.heap[0] == run.heap[0] && count.next.heaps == extended.heap
+            &&& extended.log.len() == j+1 && extended.log[j as int] == crate::control::values(append.start.active.slots)
+            &&& count.next.active.vm.frame.pc == if j == 4 { 83usize } else { 3usize }
+        }),
+    {
+        reveal(FieldScan::ordinary_prefix);
+        reveal(FieldScan::rounds);
+        reveal(FieldRound::steps);
+        reveal(field_sites);
+        let j = self.words.len() as int;
+        let extended = FieldTrace {
+            heap: run.heap.push(append.copy).push(append.next.heaps.last()),
+            starts: run.starts.push(crate::control::values(lead.heads.last().active.slots)),
+            log: run.log.push(crate::control::values(append.start.active.slots)),
+            ids: run.ids.push(append.states[7].stack.last().value),
+            outer: run.outer.push(lead.visits.len()), inner: run.inner.push(body.visits.len()), ..run
+        };
+        let round = FieldRound { lead, body, append, count };
+        let next = FieldScan { words: self.words.push(round), ..self };
+        assert(next.words.take(j) =~= self.words);
+        assert(extended.log.take(j) =~= run.log);
+        assert(extended.starts.take(j) =~= run.starts);
+        assert(extended.ids.take(j) =~= run.ids);
+        assert(extended.outer.take(j) =~= run.outer);
+        assert(extended.inner.take(j) =~= run.inner);
+        assert(extended.heap.take(2*j+1) =~= run.heap);
+        self.ordinary_carry_rounds(fs, fields, start, run, next, extended);
+        assert(next.at(start,j) == current && round.steps(fs,fields,current,extended,j));
+        assert forall |i:int| #![trigger next.words[i].steps(fs,fields,next.at(start,i),extended,i)]
+            #![trigger next.at(start,i)]
+            0 <= i < next.words.len() implies next.words[i].steps(fs,fields,next.at(start,i),extended,i)
+                && next.at(start,i).active.vm.frame.pc == 3 by {
+            if i == j { assert(next.words[i] == round); }
+        }
+        assert(next.rounds(fs, fields, start, extended));
+        assert(Self::initial(start, extended, fields, s, p, src, t));
+        next.prefix(fs, fields, start, extended, s, p, src, t, next.words.len());
+        assert(next.at(start,j+1) == count.next && extended.heap.take(2*j+3) =~= extended.heap);
+        (extended, next)
+    }
+
+    /// Finish on the fifth commit or the actual outer tail at PC 83.
+    #[verifier::spinoff_prover]
+    pub(crate) proof fn ordinary_end(
+        self, fs: Seq<Function>, parse: usize, line: usize, fields: usize, row: usize,
+        start: RowPoint, current: RowPoint, run: FieldTrace,
+        before: &ReplayHeap, s: Seq<u8>, p: int, src: u64, t: u64, tail: Option<FieldLead>,
+    ) -> (out: (FieldTrace, FieldScan, RowPoint))
+        requires
+            field_sites(fs, parse, line, fields, row), token_bytes(before, src, s),
+            self.ordinary_prefix(fs, fields, start, current, run, s, p, src, t),
+            run.line.steps(fs, line, before, src, p, run.line_visits, run.stop),
+            run.entry.steps(fs, fields, before, &run.heap[0], t),
+            if tail is Some {
+                &&& current.active.vm.frame.pc == 3 && tail.unwrap().steps(fs, fields, current)
+                &&& tail.unwrap().heads.last().active.vm.frame.pc == 83
+            } else { current.active.vm.frame.pc == 83 },
+        ensures ({
+            let (completed, scan, end) = out;
+            &&& completed == (FieldTrace { tail: completed.tail, ..run })
+            &&& scan == (FieldScan { tail, ..self })
+            &&& end == if tail is Some { tail.unwrap().heads.last() } else { current }
+            &&& scan.steps(fs, fields, start, end, completed)
+            &&& front_execution(fs, line, fields, s, p, src, t, before, completed)
+            &&& end.active.vm.frame.pc == 83 && end.heaps == completed.heap
+        }),
+    {
+        reveal(FieldScan::ordinary_prefix);
+        reveal(FieldScan::rounds);
+        reveal(FieldScan::steps);
+        reveal(field_sites);
+        let end = if let Some(lead) = tail { lead.heads.last() } else { current };
+        let suffix = if let Some(lead) = tail {
+            Some((lead.visits.len(), crate::control::values(end.active.slots)))
+        } else { None };
+        let completed = FieldTrace { tail: suffix, ..run };
+        let scan = FieldScan { tail, ..self };
+        let n = self.words.len() as int;
+        assert(scan.words.take(n) =~= self.words);
+        assert(completed.log.take(n) =~= run.log);
+        assert(completed.starts.take(n) =~= run.starts);
+        assert(completed.ids.take(n) =~= run.ids);
+        assert(completed.outer.take(n) =~= run.outer);
+        assert(completed.inner.take(n) =~= run.inner);
+        assert(completed.heap.take(2*n+1) =~= run.heap);
+        self.ordinary_carry_rounds(fs, fields, start, run, scan, completed);
+        assert(scan.rounds(fs, fields, start, completed));
+        assert(scan.steps(fs, fields, start, end, completed));
+        scan.finish(fs, fields, start, end, completed, s, p, src, t, before);
+        reveal(front_execution);
+        (completed, scan, end)
+    }
+}
+
+impl FieldScan {
     proof fn finish(self, fs: Seq<Function>, id: usize, a: RowPoint, b: RowPoint, run: FieldTrace,
         s: Seq<u8>, p: int, src: u64, t: u64, before: &ReplayHeap)
         requires scan_steps(fs,id), table_sites(fs[id as int].code@), self.steps(fs,id,a,b,run),
@@ -87755,7 +88186,7 @@ pub(crate) use mode_launch::{
     ordinary_launch_tail_code, ordinary_launch_tail_render, ordinary_launch_tail_parse_code,
     ordinary_launch_tail_parse,
     ordinary_loaded_launch_path,
-    mode_zero_parse_prefix, ordinary_parse_init_code, ordinary_parse_init_set,
+    mode_zero_parse_prefix, ordinary_field_entry_at, ordinary_parse_init_code, ordinary_parse_init_set,
     ordinary_parse_init, ordinary_parse_init_edges, ordinary_parse_init_path,
     ordinary_parse_index_call, ordinary_parse_guard_code, ordinary_parse_guard_head,
     OrdinaryRecordedWrite, ordinary_parse_guard_test, ordinary_parse_guard_path,

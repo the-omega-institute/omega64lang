@@ -8071,6 +8071,19 @@ pub(crate) proof fn ordinary_parse_path_heap(
     assert(path.v.last() == path.v[i] && path.seg.last() == path.seg[i]);
 }
 
+/// Recover the field-call preface from the ordinary path before the scan runs.
+pub(crate) proof fn ordinary_field_entry_at(
+    fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, path: DrivePath,
+    parse: usize, line: usize, fields: usize, row: usize, j: int, scan: LineScan,
+) -> (out: (FieldEntry, ReplayHeap, RowPoint))
+    requires mode_zero_parse_prefix(fs, bytes, w, path), field_sites(fs, parse, line, fields, row),
+        FieldEntry::ordinary_call_site(path.v, j, parse, scan),
+    ensures FieldEntry::ordinary_observation(fs, path.v, j, fields, scan, out.0, out.1, out.2),
+{
+    reveal(mode_zero_parse_prefix);
+    RowTrace::ordinary_field_entry_at(fs, bytes, path, parse, line, fields, row, j, scan)
+}
+
 pub(crate) proof fn ordinary_parse_row_frame(
     fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, path: DrivePath, i: int,
 )
