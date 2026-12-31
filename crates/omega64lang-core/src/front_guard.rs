@@ -45829,9 +45829,7 @@ impl RowTrace {
         }
     }
 
-    // Entering parse consumed the two argument transfers. Even if a
-    // different call reaches the same PC it cannot push the old frame:
-    // the saved frame carries its original (strictly larger) fuel.
+    // Every VM edge spends a nonnegative amount of fuel.
     #[verifier::spinoff_prover]
     proof fn ordinary_parse_fuel(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,start:int,k:int)
         requires vm_prefix(fs,bytes,v), 0 <= start <= k < v.len(),
@@ -45843,6 +45841,75 @@ impl RowTrace {
             vm_project(fs,bytes,v,(k-1) as nat);
             vm_project(fs,bytes,v,k as nat);
             assert(vm_spent(fs,v,k as nat) == vm_spent(fs,v,(k-1) as nat)+v[k-1].active.vm_ticks(fs));
+        }
+    }
+
+    // After the first charged edge, a new call cannot push the old
+    // frame because that frame still carries its original fuel.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_call_wait_at(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
+        call:int,first:int,k:int,end:int)
+        requires vm_prefix(fs,bytes,v), 0 <= call < first <= k <= end < v.len(),
+            v[first].active.vm.fuel < v[call].active.vm.fuel,
+            v[end].callers == v[call].callers.push(v[call].active),
+        ensures ({
+            let d = v[call].callers.len() as int;
+            let a = v[k];
+            &&& d < v[k].callers.len() && v[k].callers[d] == v[call].active
+            &&& k < end && v[k].callers.len() == d+1 ==>
+                !matches!(a.active.kind(fs),Kind::Return | Kind::Finish)
+        }),
+        decreases end-k,
+    {
+        let d = v[call].callers.len() as int;
+        if k < end {
+            Self::ordinary_call_wait_at(fs,bytes,v,call,first,k+1,end);
+            Self::launch_vm_step(fs,bytes,v,k);
+            let a = v[k];
+            let b = v[k+1];
+            if a.call(fs,b) && a.callers.len() == d {
+                Self::ordinary_parse_fuel(fs,bytes,v,first,k);
+                assert(b.callers[d] == a.active);
+                assert(false);
+            }
+            assert(d < a.callers.len());
+            assert(a.callers[d] == b.callers[d]);
+        }
+    }
+
+    // An argument transfer charges the call edge itself. For an empty
+    // argument list, prove the waiting prefix separately up to the first
+    // charged edge and use the same backwards argument from that point.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_call_wait(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
+        call:int,first:int,end:int)
+        requires vm_prefix(fs,bytes,v), 0 <= call < first <= end < v.len(),
+            v[call].call(fs,v[call+1]), v[first-1].active.vm_ticks(fs) > 0,
+            v[end].callers == v[call].callers.push(v[call].active),
+            forall |j:int| call+1 <= j < first ==> ({
+                let d = v[call].callers.len() as int;
+                let pending = (#[trigger] v[j]).callers;
+                d < pending.len() && pending[d] == v[call].active
+            }),
+        ensures forall |j:int| call+1 <= j <= end ==> ({
+            let d = v[call].callers.len() as int;
+            let pending = (#[trigger] v[j]).callers;
+            d < pending.len() && pending[d] == v[call].active
+        }),
+    {
+        Self::ordinary_parse_fuel(fs,bytes,v,call,first-1);
+        vm_project(fs,bytes,v,(first-1) as nat);
+        vm_project(fs,bytes,v,first as nat);
+        assert(vm_spent(fs,v,first as nat) == vm_spent(fs,v,(first-1) as nat)+v[first-1].active.vm_ticks(fs));
+        assert(v[first].active.vm.fuel < v[call].active.vm.fuel);
+        assert forall |j:int| call+1 <= j <= end implies ({
+            let d = v[call].callers.len() as int;
+            let pending = (#[trigger] v[j]).callers;
+            d < pending.len() && pending[d] == v[call].active
+        }) by {
+            if first <= j {
+                Self::ordinary_call_wait_at(fs,bytes,v,call,first,j,end);
+            }
         }
     }
 
@@ -45858,22 +45925,8 @@ impl RowTrace {
             &&& k < end && v[k].callers.len() == d+1 ==>
                 !matches!(a.active.kind(fs),Kind::Return | Kind::Finish)
         }),
-        decreases end-k,
     {
-        let d = v[118].callers.len() as int;
-        if k < end {
-            Self::ordinary_parse_wait(fs,bytes,v,k+1,end);
-            Self::launch_vm_step(fs,bytes,v,k);
-            let a = v[k];
-            let b = v[k+1];
-            if a.call(fs,b) && a.callers.len() == d {
-                Self::ordinary_parse_fuel(fs,bytes,v,120,k);
-                assert(b.callers[d] == a.active);
-                assert(false);
-            }
-            assert(d < a.callers.len());
-            assert(a.callers[d] == b.callers[d]);
-        }
+        Self::ordinary_call_wait_at(fs,bytes,v,118,120,k,end);
     }
 }
 
@@ -88285,7 +88338,7 @@ pub(crate) use mode_launch::{
     ordinary_fields_return_site, ordinary_observed_fields_path,
     ordinary_zero_fields_machine, ordinary_zero_fields_observation, ordinary_zero_fields_path,
     ordinary_nonempty_fields_machine, ordinary_nonempty_fields_steps, ordinary_fields_head_record, ordinary_nonempty_fields_path,
-    ordinary_fields_resume_start, ordinary_fields_resume_path,
+    ordinary_fields_resume_start, ordinary_fields_resume_wait, ordinary_fields_resume_path,
     ordinary_zero_fields_scan, ordinary_zero_fields_scan_at, ordinary_empty_skip_code, ordinary_parse_fields_gate_path,
     ordinary_row_call_setup_code, ordinary_row_call_setup_path, ordinary_row_call_setup_words,
     ordinary_parse_advance_code, ordinary_parse_advance_path,
