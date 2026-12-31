@@ -9952,7 +9952,7 @@ spec fn ordinary_nonempty_line_scan_result(
     &&& b.vm.stack.len() == 0 && b.vm.fuel == after.fuel
     &&& b.heap.words() == after.heap@ && b.heap.free() == after.memory && b.segment == *segment
     &&& after.heap@.take(table.value as int) == before.heap@
-    &&& table == expansion::lit(before.heap@.len() as u64)
+    &&& table == expansion::lit(before.heap@.len() as u64) && table.value < after.heap@.len()
     &&& after.fault == 0 && after.mode == 0 && after.table == 0
     &&& after.stack@.len() == 0
     &&& after.fuel + ordinary_line_fields_cost(input, cursor) + 15
@@ -9979,6 +9979,7 @@ spec fn ordinary_nonempty_line_scan_result(
         &&& call.id == sites.parse && call.slots == slots
         &&& call.vm.frame == (crate::control::ReplayFrame { pc: 35, ..a.vm.frame })
         &&& child.id == sites.row && child.vm.frame == (crate::control::ReplayFrame { pc: 0, base: 0, depth: 4 })
+        &&& child.slots.len() == 24
         &&& b == (ModeMachine { vm: b.vm, slots: child.slots.update(5, expansion::lit(rows_length)), ..child })
         &&& b.vm.frame == (crate::control::ReplayFrame { pc: 3, ..child.vm.frame })
         &&& b.callers == a.callers.push(crate::front_guard::Waiting { id: sites.parse, vm: call.vm, slots })
@@ -10118,7 +10119,7 @@ fn ordinary_first_row_count_model(
             &&& ordinary_line_fields_input(final(h), final(segment), fs, compiler@, sites.parse, next, 1, cursor, input)
             &&& counted.value == *final(count) == 1 && expansion::sourced(final(segment), counted)
             &&& a.slots == trace.0.last().slots.update(4, counted) && a.heap == trace.0.last().heap
-            &&& old(h).heap@ == final(h).heap@ && parse_at.at[19].live
+            &&& old(h).heap@ == final(h).heap@ && final(h).fuel == 499999768 && parse_at.at[19].live
             &&& final(h).fuel >= ordinary_line_fields_cost(input, cursor)+15
             &&& final(h).fuel >= need+(if handles > 0 { 15int } else { 0 })
             &&& 8*cells <= final(h).memory && a.heap.active()+cells <= 32_000_000
@@ -10193,8 +10194,8 @@ fn ordinary_first_counted_row_model(
         out.is_ok() ==> ({
             let (counted, scan, receipt) = out.unwrap();
             let (ready, before) = receipt@;
-            &&& ordinary_line_extends(trace, ready)
-            &&& before.heap@ == old(h).heap@
+            &&& ordinary_line_extends(trace, ready) && ready.0.len() >= 121
+            &&& before.heap@ == old(h).heap@ && before.fuel == 499999768
             &&& ready.0.last().slots == trace.0.last().slots.update(4, counted)
             &&& *final(count) == 1
             &&& counted.value == *final(count) && expansion::sourced(final(segment), counted)
@@ -10214,6 +10215,7 @@ fn ordinary_first_counted_row_model(
     proof {
         let a = ready.0.last();
         crate::buffer_rules::replay_limits();
+        assert(ready.0.len() >= 121) by { reveal(ordinary_line_fields_input); }
         assert(a.slots[0] == source && a.heap.handle(rows as int));
         assert(a.heap.balanced() && a.heap.size() <= crate::buffer_rules::HANDLE_LIMIT);
         assert(ordinary_line_fields_input(h, segment, fs, compiler@, sites.parse, ready, source.value, zero, input));
@@ -10234,6 +10236,104 @@ fn ordinary_first_counted_row_model(
         Ghost(space_at), Ghost(row_at), Ghost(sites), Ghost(ready))?;
     proof { assert(expansion::sourced(segment, counted)); }
     Ok((counted, scan, Ghost((ready, before))))
+}
+
+// The first row measures the originally empty table before the capacity branch.
+#[verifier::spinoff_prover]
+proof fn ordinary_first_row_capacity_start(
+    fs: Seq<procedure::Function>, bytes: Seq<u8>, parse_at: render::Positions, row_at: render::Positions,
+    sites: OrdinaryParseSites, input: Seq<u8>, trace: OrdinaryLineTrace, rows: u64, row_locals: Seq<u64>,
+    before: &H, h: &H, segment: &crate::scalar_closure::ReplaySegment, scan: OrdinaryRowScan,
+)
+    requires 0 < crate::front_guard::line_limit(input, 0) <= input.len() <= 524288,
+        before.fuel == 499999768,
+        121 <= trace.0.len() && trace.0.last().slots.len() == 8,
+        0 < rows < before.heap@.len() && before.heap@[rows as int]@.len() == 0,
+        row_locals == values(seq![trace.0.last().slots[2], trace.0.last().slots[1],
+            trace.0.last().slots[7], trace.0.last().slots[4]]),
+        rows == trace.0.last().slots[2].value,
+        scan.1 > 0,
+        ordinary_nonempty_line_scan_result(fs, bytes, parse_at, row_at, sites, input, trace,
+            expansion::lit(1), expansion::lit(0), row_locals, before, h, segment, scan),
+    ensures ({
+        let next = scan.3@.0.0;
+        let a = next.0.last();
+        &&& crate::front_guard::ordinary_after_second_mode(fs, bytes, next.0, next.1, 5, next.1.len() as int)
+        &&& crate::front_guard::mode_zero_parse_prefix(fs, bytes, next.0, next.2)
+        &&& 121 <= next.0.len() && next.0.len() == next.1.len()+1 && next.2.v.len() == next.0.len()
+        &&& crate::front_guard::ordinary_row_limit_start(a, sites.row, 0)
+        &&& scan.2 is Some && scan.2.unwrap().1 == 0
+        &&& a.slots[1].value == rows && a.heap.words() == h.heap@ && a.heap.free() == h.memory
+        &&& a.vm.fuel == h.fuel && a.segment == *segment && row_at.at[3].live
+        &&& h.mode == 0 && h.table == 0 && h.fault == 0 && h.stack@.len() == 0 && h.fuel >= 7
+    }),
+{
+    reveal(ordinary_nonempty_line_scan_result);
+    let (table, _, actual, receipt) = scan;
+    let (next, _, run, _) = receipt@.0;
+    let j = next.0.len() as int-10;
+    let child = next.0[j+6];
+    let a = next.0.last();
+    let slots = trace.0.last().slots.update(5, run.line.end.slots[1]).update(6, table);
+    let args = crate::front_guard::ordinary_row_call_setup_words(slots);
+    assert(args[1] == trace.0.last().slots[2]);
+    assert(row_locals[0] == rows && child.slots[1] == args[1]);
+    assert(a.slots[1] == child.slots[1]);
+    assert(actual.unwrap().1 == 0 && a.slots[5] == expansion::lit(0));
+    assert(rows < table.value <= h.heap@.len());
+    assert(h.heap@.take(table.value as int)[rows as int] == before.heap@[rows as int]);
+    assert(a.heap.handle(rows as int) && a.heap.words()[rows as int]@.len() == 0);
+    assert(crate::front_guard::ordinary_row_limit_start(a, sites.row, 0));
+    assert(121 <= next.0.len() && next.0.len() == next.1.len()+1 && next.2.v.len() == next.0.len());
+    crate::front_guard::ordinary_parse_path_heap(fs, bytes, next.0, next.2);
+    let lf = crate::front_guard::line_limit(input, 0);
+    crate::front_guard::FieldTrace::ordinary_remaining_nonnegative(input, 0, lf, 0);
+    assert(h.fuel >= 7);
+}
+
+// Continue the positive field-table branch through the original capacity decision.
+#[verifier::spinoff_prover]
+fn ordinary_first_row_capacity_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, scan: OrdinaryRowScan,
+    compiler: &[u8], Ghost(input): Ghost<Seq<u8>>, Ghost(fs): Ghost<Seq<procedure::Function>>,
+    Ghost(files): Ghost<render::Output>, Ghost(parse_at): Ghost<render::Positions>, Ghost(row_at): Ghost<render::Positions>,
+    Ghost(sites): Ghost<OrdinaryParseSites>, Ghost(trace): Ghost<OrdinaryLineTrace>, Ghost(before): Ghost<H>,
+    Ghost(rows): Ghost<u64>, Ghost(locals): Ghost<Seq<u64>>,
+) -> (out: Result<Ghost<OrdinaryLineTrace>, crate::scalar_closure::SealFault>)
+    requires crate::front_guard::parse_write_code(fs, sites.row), procedure::valid_program(fs, procedure::PRIMITIVES@),
+        fs[sites.row as int].code@.len() <= usize::MAX && row_at.located(fs, compiler@, sites.row, files),
+        0 < crate::front_guard::line_limit(input, 0) <= input.len() <= 524288,
+        before.fuel == 499999768 && old(segment).shaped(),
+        121 <= trace.0.len() && trace.0.last().slots.len() == 8,
+        0 < rows < before.heap@.len() && before.heap@[rows as int]@.len() == 0,
+        locals == values(seq![trace.0.last().slots[2], trace.0.last().slots[1],
+            trace.0.last().slots[7], trace.0.last().slots[4]]), rows == trace.0.last().slots[2].value,
+        scan.1 > 0,
+        ordinary_nonempty_line_scan_result(fs, compiler@, parse_at, row_at, sites, input, trace,
+            expansion::lit(1), expansion::lit(0), locals, &before, old(h), old(segment), scan),
+    ensures final(segment).shaped() && old(h).env(final(h)) && final(h).heap@ == old(h).heap@,
+        final(h).fault == 0 && final(h).stack@.len() == 0 && final(h).fuel+7 == old(h).fuel,
+        out.is_ok() ==> ({
+            let start = scan.3@.0.0;
+            let next = out.unwrap()@;
+            let a = next.0.last();
+            &&& ordinary_line_extends(start, next)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, next.0, next.2)
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, next.0, next.1, 5, next.1.len() as int)
+            &&& a.id == sites.row && a.vm.frame.pc == 12 && row_at.at[12].live
+            &&& a.slots == start.0.last().slots && a.callers == start.0.last().callers
+            &&& next.2.v.last().heaps == start.2.v.last().heaps && a.segment == *final(segment)
+        }),
+{
+    proof {
+        ordinary_first_row_capacity_start(fs, compiler@, parse_at, row_at, sites, input, trace,
+            rows, locals, &before, h, segment, scan);
+    }
+    let (_, length) = scan.2.unwrap();
+    let ghost start = scan.3@.0.0;
+    let (_, Ghost(next)) = ordinary_row_limit_model(h, segment, length, compiler,
+        Ghost(fs), Ghost(files), Ghost(row_at), Ghost(sites.row), Ghost(0nat), Ghost(start))?;
+    Ok(Ghost(next))
 }
 
 // Feed the actual f4 result and saved byte to the original blank decision.
@@ -10824,6 +10924,7 @@ fn ordinary_row_call_length_model(
         &&& c.vm.frame == (crate::control::ReplayFrame { pc: 35, ..a.vm.frame })
         &&& child.id == sites.row && child.vm.frame == (crate::control::ReplayFrame {
             pc: 0, base: 0, depth: (a.vm.frame.depth+1) as usize })
+        &&& child.slots.len() == 24
         &&& child.callers == a.callers.push(crate::front_guard::Waiting { id: sites.parse, vm: c.vm, slots: a.slots })
         &&& child.slots.take(5) == args && actual@ == words@
         &&& b == (ModeMachine { vm: b.vm, slots: child.slots.update(5, expansion::lit(length)), ..child })
@@ -10926,6 +11027,79 @@ fn ordinary_row_length_model(
         binary::ordinary_row_length_read(h,rows,Ghost((fs,compiler@,files,row,p)));
     let ghost out = crate::front_guard::ordinary_row_length_path(fs,compiler@,row,w,o,path,measured);
     (length, Ghost(out))
+}
+
+// The row count is supplied by the already committed table prefix. The
+// result and the recorded condition both come from this receiver's Len.
+#[verifier::spinoff_prover]
+fn ordinary_row_limit_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, length: u64, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(row): Ghost<usize>, Ghost(completed): Ghost<nat>,
+    Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<(bool, Ghost<OrdinaryLineTrace>), crate::scalar_closure::SealFault>)
+    requires crate::front_guard::parse_write_code(fs,row), procedure::valid_program(fs,procedure::PRIMITIVES@),
+        fs[row as int].code@.len() <= usize::MAX, p.located(fs,compiler@,row,files) && p.at[3].live,
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0
+            && old(h).stack@.len() == 0 && old(h).fuel >= 7,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs,compiler@,w,o,5,o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs,compiler@,w,path)
+            &&& crate::front_guard::ordinary_row_limit_start(a,row,completed)
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& length == old(h).heap@[a.slots[1].value as int]@.len()
+            &&& a.vm.fuel == old(h).fuel && a.segment == *old(segment) && a.segment.shaped()
+        }),
+    ensures old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0,
+        final(h).stack@.len() == 0 && final(h).fuel+7 == old(h).fuel && final(segment).shaped(),
+        out.is_ok() ==> ({
+            let (full, view) = out.unwrap();
+            let (turns, answers, path) = view@;
+            let a = trace.0.last();
+            let b = turns.last();
+            let j = trace.0.len()-1;
+            &&& full == (length == 45056) && full == (completed == 4096)
+            &&& ordinary_line_extends(trace,view@)
+            &&& turns.len() == trace.0.len()+4 && path.v.len() == turns.len() && path.seg.len() == turns.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs,compiler@,turns,answers,5,answers.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs,compiler@,turns,path)
+            &&& b == (ModeMachine { vm: b.vm, segment: *final(segment), ..a })
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: if full { 7 } else { 12 }, ..a.vm.frame })
+            &&& b.vm.stack.len() == 0 && b.vm.fuel == final(h).fuel
+            &&& path.v[j+3].active.vm.stack.last().value == full as u64
+            &&& path.v.last().heaps == trace.2.v.last().heaps && path.seg.last() == *final(segment)
+            &&& p.at[if full { 7int } else { 12 }].live
+        }),
+{
+    let ghost (w, o, path) = trace;
+    let ghost a = w.last();
+    proof {
+        crate::front_guard::ordinary_row_limit_code(fs,row);
+        crate::front_guard::ordinary_parse_path_heap(fs,compiler@,w,path);
+        assert(path.seg.len() == w.len());
+        assert(a.slots[5] == expansion::lit(length));
+    }
+    let (full, Ghost(measured)) = binary::ordinary_row_limit_read(h,length,Ghost((fs,compiler@,files,row,p)));
+    let (Ghost(compared), equal, condition) = ordinary_record_line_compare(
+        segment, crate::control::literal(length), crate::control::literal(45056));
+    let (eq_seal, eq) = equal?;
+    let (branch_seal, branch) = condition.unwrap()?;
+    let ghost next = crate::front_guard::ordinary_row_limit_path(
+        fs,compiler@,row,completed,w,o,path,measured,h.fuel,
+        (eq_seal,eq.unwrap(),compared),(branch_seal,branch.unwrap(),*segment),
+    );
+    proof {
+        let j = w.len()-1;
+        assert(ordinary_line_extends(trace,next));
+        assert(length == 11*completed);
+        assert(full == (completed == 4096));
+        assert(next.2.v[j+3].active.vm.stack == seq![eq.unwrap().0]);
+        assert(next.2.v[j+3].active.vm.stack.last().value == full as u64);
+    }
+    Ok((full,Ghost(next)))
 }
 
 // An empty field table follows the original Len/If branch and Add/End backedge.
