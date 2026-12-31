@@ -2168,6 +2168,8 @@ proof fn ordinary_launch_tail_call(
         &&& b.vm.fuel == fuel && b.vm.stack == Seq::<ReplayWord>::empty()
         &&& b.slots.len() == fs[callee as int].slots && values(b.slots) == observed
         &&& b.slots.take(a.vm.stack.len() as int) == a.vm.stack
+        &&& b.slots == Seq::new(fs[callee as int].slots as nat,
+            |j: int| if j < fs[callee as int].args { a.vm.stack[j] } else { arg(0) })
         &&& b.callers == a.callers.push(Waiting { id: a.id, vm: a.vm, slots: a.slots })
         &&& b.heap == a.heap && b.files == a.files && b.segment == a.segment
         &&& mode_turn(fs, bytes, a, b, moved())
@@ -2426,6 +2428,7 @@ pub(crate) proof fn ordinary_launch_tail_parse(
         &&& e == (ModeMachine { vm: e.vm, heap, ..d })
         &&& e.vm.frame == (crate::control::ReplayFrame { pc: 1, ..d.vm.frame })
         &&& e.vm.stack == seq![ReplayWord { value: 42, origin: None }]
+        &&& e.slots[3] == expansion::lit(0) && e.slots[4] == expansion::lit(0)
         &&& values(e.vm.stack) == opened.0 && e.vm.fuel == opened.1 && e.vm.fuel + 202 == 500_000_000
         &&& point == e.launch_point(point.heaps)
         &&& point.active == (RowFrame { id: parse, vm: e.vm, slots: d.slots })
@@ -2448,6 +2451,7 @@ pub(crate) proof fn ordinary_launch_tail_parse(
     assert(values(b.vm.stack) =~= one.0 && values(c.vm.stack) =~= two.0);
     assert(slots =~= crate::procedure_render::entry_slots(fs[parse as int], values(c.vm.stack), 2));
     let (d, entry) = ordinary_launch_tail_call(fs, bytes, c, heaps, parse, entered.1 as usize, slots);
+    assert(d.slots[3] == arg(0) && d.slots[4] == arg(0));
     let (e, point) = ordinary_launch_tail_open(fs, bytes, d, heaps, heap, opened.1 as usize);
     assert(values(d.vm.stack) =~= entered.0 && values(e.vm.stack) =~= opened.0);
     assert(e.vm.stack =~= seq![arg(42)]);
@@ -3393,14 +3397,17 @@ pub(crate) proof fn ordinary_parse_guard_head(
         let a = w[125];
         &&& turns.len() == 130 && answers.len() == 129 && turns.take(126) == w && answers.take(125) == o
         &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, 129)
-        &&& forall |i: int| 0 <= i < 4 ==> ({
-            let b = #[trigger] turns[126+i];
+        &&& forall |i: int| 126 <= i <= 129 ==> ({
+            let b = #[trigger] turns[i];
             &&& b == (ModeMachine { vm: b.vm, ..a })
-            &&& b.vm.frame == (crate::control::ReplayFrame { pc: (5+i) as usize, ..a.vm.frame })
-            &&& values(b.vm.stack) == steps[i].0 && b.vm.fuel == steps[i].1
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: (i-121) as usize, ..a.vm.frame })
+            &&& values(b.vm.stack) == steps[i-126].0 && b.vm.fuel == steps[i-126].1
         })
         &&& turns[129].vm.stack == seq![expansion::lit(0), expansion::lit(a.heap.words()[1]@.len() as u64)]
         &&& turns[129].vm.fuel == 499999789
+        &&& turns[129] == (ModeMachine { vm: turns[129].vm, ..a })
+        &&& turns[129].vm.frame == (crate::control::ReplayFrame { pc: 8, ..a.vm.frame })
+        &&& turns[129].vm.fuel == steps[3].1
     }),
 {
     ordinary_parse_guard_code(fs, parse, line, fields, row);
@@ -3418,11 +3425,11 @@ pub(crate) proof fn ordinary_parse_guard_head(
     assert(e.vm.stack =~= seq![a.slots[3], arg(a.heap.words()[1]@.len() as u64)]);
     assert(values(b.vm.stack) =~= steps[0].0 && values(c.vm.stack) =~= steps[1].0);
     assert(values(d.vm.stack) =~= steps[2].0 && values(e.vm.stack) =~= steps[3].0);
-    assert forall |i: int| 0 <= i < 4 implies ({
-        let x = #[trigger] turns[126+i];
+    assert forall |i: int| 126 <= i <= 129 implies ({
+        let x = #[trigger] turns[i];
         &&& x == (ModeMachine { vm: x.vm, ..a })
-        &&& x.vm.frame == (crate::control::ReplayFrame { pc: (5+i) as usize, ..a.vm.frame })
-        &&& values(x.vm.stack) == steps[i].0 && x.vm.fuel == steps[i].1
+        &&& x.vm.frame == (crate::control::ReplayFrame { pc: (i-121) as usize, ..a.vm.frame })
+        &&& values(x.vm.stack) == steps[i-126].0 && x.vm.fuel == steps[i-126].1
     }) by {
         assert(turns[126] == b && turns[127] == c && turns[128] == d && turns[129] == e);
     }
