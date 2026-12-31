@@ -15148,6 +15148,325 @@ pub(super) proof fn ordinary_proper_long_scan(fs: Seq<Function>, bytes: Seq<u8>,
 }
 
 
+// Insert in the existing leaf_clock_hard verus! block, beside the ordinary
+// scalar and child-call projection helpers. The caller supplies actual trial PC0.
+// Only executed PCs are used by the path contracts; unused indices are fillers.
+
+spec fn ordinary_trial_start_part(at: Seq<RowPoint>) -> SumPart {
+    SumPart { at, ready: Seq::new(at.len(), |pc: int| at[pc].active.vm) }
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_trial_start_table(fs: Seq<Function>, id: usize, neg: usize)
+    requires trial_start_code(fs,id,neg),
+    ensures ({
+        let c = fs[id as int].code@;
+        &&& id < fs.len() && c.len() > 46 && neg_code(fs,neg)
+        &&& c[5].kind == Kind::Call(neg) && c[6].kind == Kind::If(42)
+        &&& c[7].kind == Kind::Local(Local::Push(20224)) && c[9].kind == Kind::Local(Local::Push(18))
+        &&& c[12].kind == Kind::If(16) && c[15].kind == Kind::End(None)
+        &&& c[19].kind == Kind::If(23) && c[22].kind == Kind::End(None)
+        &&& c[16].kind == Kind::Local(Local::Push(21)) && c[23].kind == Kind::Local(Local::Get(2))
+        &&& c[26].kind == Kind::If(41) && c[36].kind == Kind::If(40)
+        &&& c[39].kind == Kind::End(None) && c[40].kind == Kind::End(None) && c[41].kind == Kind::End(None)
+        &&& c[42].kind == Kind::Local(Local::Get(0)) && c[46].kind == Kind::Loop
+        &&& forall |pc: int| 0 <= pc < 5 || 7 <= pc < 12 || 13 <= pc < 15
+            || 16 <= pc < 19 || 20 <= pc < 22 || 23 <= pc < 26 || 27 <= pc < 36
+            || 37 <= pc < 39 || 42 <= pc < 46 ==> {
+            let op = (#[trigger] c[pc]).kind;
+            matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+        }
+    }),
+{
+    use Kind::{Local as L, Op, Call, If, End};
+    use Local::{Get, Push, Set};
+    reveal(trial_start_code);
+    let c = fs[id as int].code@;
+    let head = seq![L(Get(2)), L(Push(4)), Op(11), L(Set(10)), L(Get(10)), Call(0), If(42)];
+    let preset = seq![
+        L(Push(20224)), L(Set(8)), L(Push(18)), L(Get(2)), Op(11), If(16),
+        L(Push(24320)), L(Set(8)), End(None), L(Push(21)), L(Get(2)), Op(11), If(23),
+        L(Push(57088)), L(Set(8)), End(None),
+    ];
+    let tail = seq![
+        L(Get(2)), L(Push(4)), Op(10), If(41),
+        L(Get(1)), L(Push(9223372036854775809)), Op(10),
+        L(Get(0)), L(Get(1)), Op(1), L(Push(4611686018427387905)), Op(10), Op(7), If(40),
+        L(Push(18176)), L(Set(8)), End(None), End(None), End(None),
+        L(Get(0)), L(Set(3)), L(Get(1)), L(Set(4)),
+    ];
+    assert(TRIAL_START@.subrange(0,7) == head) by (compute);
+    assert(TRIAL_START@.subrange(7,23) == preset) by (compute);
+    assert(TRIAL_START@.subrange(23,46) == tail) by (compute);
+    assert forall |pc: int| 0 <= pc < 5 || 7 <= pc < 12 || 13 <= pc < 15
+        || 16 <= pc < 19 || 20 <= pc < 22 || 23 <= pc < 26 || 27 <= pc < 36
+        || 37 <= pc < 39 || 42 <= pc < 46 implies {
+        let op = (#[trigger] c[pc]).kind;
+        matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+    } by {
+        assert(c[pc].kind == if pc < 7 {head[pc]} else if pc < 23 {preset[pc-7]} else {tail[pc-23]});
+    }
+}
+
+proof fn ordinary_trial_start_copy_edges(fs: Seq<Function>, id: usize, source: SumPart,
+    target: SumPart, lo: int, hi: int)
+    requires forall |pc: int| lo <= pc <= hi ==> (#[trigger] target.at[pc]) == source.at[pc],
+        forall |pc: int| lo <= pc < hi ==> (#[trigger] target.ready[pc]) == source.ready[pc],
+    ensures forall |pc: int| lo <= pc < hi && source.edge(fs,id,pc) ==> #[trigger] target.edge(fs,id,pc),
+{
+    reveal(SumPart::edge);
+    assert forall |pc: int| lo <= pc < hi && source.edge(fs,id,pc)
+        implies #[trigger] target.edge(fs,id,pc) by {
+        assert(target.at[pc] == source.at[pc] && target.at[pc+1] == source.at[pc+1]);
+        assert(target.ready[pc] == source.ready[pc]);
+    }
+}
+
+/// One actual threshold at PC12 or PC19. A taken arm includes its End.
+#[verifier::spinoff_prover]
+proof fn ordinary_trial_start_threshold_path(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize, pc: int) -> (out: (int, SumPart))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        trial_start_code(fs,id,neg), 0 <= first < limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        pc == 9 || pc == 16,
+        path.v[first].active.id == id && path.v[first].active.vm.frame.pc == pc,
+    ensures ({
+        let (next,part) = out;
+        &&& first < next < limit && part.at.len() == 47
+        &&& part == ordinary_trial_start_part(part.at)
+        &&& part.at[pc] == path.v[first] && part.at[pc+7] == path.v[next]
+        &&& path.v[next].active.id == id && path.v[next].active.vm.frame.pc == pc+7
+        &&& part.trial_start_threshold(fs,id,pc)
+    }),
+{
+    ordinary_trial_start_table(fs,id,neg);
+    let v = path.v;
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,id,pc,pc+3);
+    let test = first+3;
+    let take = v[test].active.vm.stack.last().value != 0;
+    RowTrace::parse_recover_line_control(fs,bytes,v,test,limit);
+    let arm = test+1;
+    let next = if take {
+        ordinary_proper_scalar_run(fs,bytes,path,arm,limit,id,pc+4,pc+6);
+        RowTrace::parse_recover_line_control(fs,bytes,v,arm+2,limit);
+        arm+3
+    } else { arm };
+    assert(v[next].active.vm.frame.pc == pc+7);
+    assert(v[next].active.kind(fs) is Local && next < limit);
+    let at = Seq::new(47, |p: int| {
+        if pc <= p <= pc+3 {v[first+p-pc]}
+        else if take && pc+4 <= p <= pc+6 {v[arm+p-(pc+4)]}
+        else if p == pc+7 {v[next]}
+        else {v[first]}
+    });
+    let part = ordinary_trial_start_part(at);
+    ordinary_short_shifted_line(fs,v,part,first,id,pc,pc+3);
+    assert(part.trial_start_if(fs,id,pc+3,pc+7));
+    if take {
+        ordinary_short_shifted_line(fs,v,part,arm,id,pc+4,pc+6);
+        assert(string_dispatch(fs,id,at[pc+6],at[pc+7]));
+        assert(part.trial_start_write(fs,id,pc+4));
+    }
+    assert(part.trial_start_threshold(fs,id,pc));
+    (next,part)
+}
+
+spec fn ordinary_trial_start_exception_steps(fs: Seq<Function>, id: usize, part: SumPart) -> bool {
+    &&& part.steps(fs,id,23,26) && part.trial_start_if(fs,id,26,41)
+    &&& part.trial_start_taken(26) ==> part.trial_start_four(fs,id)
+    &&& string_dispatch(fs,id,part.at[41],part.at[42])
+}
+
+/// The actual PC26 and PC36 choices. All paths traverse the End at PC41.
+#[verifier::spinoff_prover]
+proof fn ordinary_trial_start_exception_path(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize) -> (out: (int, SumPart))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        trial_start_code(fs,id,neg), 0 <= first < limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        path.v[first].active.id == id && path.v[first].active.vm.frame.pc == 23,
+    ensures ({
+        let (next,part) = out;
+        &&& first < next < limit && part.at.len() == 47
+        &&& part == ordinary_trial_start_part(part.at)
+        &&& part.at[23] == path.v[first] && part.at[42] == path.v[next]
+        &&& path.v[next].active.id == id && path.v[next].active.vm.frame.pc == 42
+        &&& ordinary_trial_start_exception_steps(fs,id,part)
+    }),
+{
+    ordinary_trial_start_table(fs,id,neg);
+    let v = path.v;
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,id,23,26);
+    let q26 = first+3;
+    let four = v[q26].active.vm.stack.last().value != 0;
+    RowTrace::parse_recover_line_control(fs,bytes,v,q26,limit);
+    let q27 = q26+1;
+    let q36 = q27+9;
+    let q37 = q36+1;
+    let (q41,hit,q40) = if four {
+        ordinary_proper_scalar_run(fs,bytes,path,q27,limit,id,27,36);
+        let hit = v[q36].active.vm.stack.last().value != 0;
+        RowTrace::parse_recover_line_control(fs,bytes,v,q36,limit);
+        let q40 = if hit {
+            ordinary_proper_scalar_run(fs,bytes,path,q37,limit,id,37,39);
+            RowTrace::parse_recover_line_control(fs,bytes,v,q37+2,limit);
+            q37+3
+        } else { q37 };
+        assert(v[q40].active.vm.frame.pc == 40);
+        RowTrace::parse_recover_line_control(fs,bytes,v,q40,limit);
+        (q40+1,hit,q40)
+    } else { (q27,false,q27) };
+    assert(v[q41].active.vm.frame.pc == 41);
+    RowTrace::parse_recover_line_control(fs,bytes,v,q41,limit);
+    let next = q41+1;
+    assert(v[next].active.vm.frame.pc == 42 && v[next].active.kind(fs) is Local);
+    assert(next < limit);
+
+    let at = Seq::new(47, |pc: int| {
+        if 23 <= pc <= 26 {v[first+pc-23]}
+        else if four && 27 <= pc <= 36 {v[q27+pc-27]}
+        else if four && hit && 37 <= pc <= 39 {v[q37+pc-37]}
+        else if four && pc == 40 {v[q40]}
+        else if pc == 41 {v[q41]}
+        else if pc == 42 {v[next]}
+        else {v[first]}
+    });
+    let part = ordinary_trial_start_part(at);
+    ordinary_short_shifted_line(fs,v,part,first,id,23,26);
+    assert(part.trial_start_if(fs,id,26,41));
+    if four {
+        ordinary_short_shifted_line(fs,v,part,q27,id,27,36);
+        assert(part.trial_start_if(fs,id,36,40));
+        if hit {
+            ordinary_short_shifted_line(fs,v,part,q37,id,37,39);
+            assert(string_dispatch(fs,id,at[39],at[40]));
+            assert(part.trial_start_write(fs,id,37));
+        }
+        assert(string_dispatch(fs,id,at[40],at[41]));
+        assert(part.trial_start_four(fs,id));
+    }
+    assert(ordinary_trial_start_exception_steps(fs,id,part));
+    (next,part)
+}
+
+spec fn ordinary_trial_start_preset_steps(fs: Seq<Function>, id: usize, part: SumPart) -> bool {
+    &&& part.steps(fs,id,7,9)
+    &&& part.trial_start_threshold(fs,id,9) && part.trial_start_threshold(fs,id,16)
+    &&& ordinary_trial_start_exception_steps(fs,id,part)
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_trial_start_preset_path(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize) -> (out: (int, SumPart))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        trial_start_code(fs,id,neg), 0 <= first < limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        path.v[first].active.id == id && path.v[first].active.vm.frame.pc == 7,
+    ensures ({
+        let (next,part) = out;
+        &&& first < next < limit && part.at.len() == 47
+        &&& part == ordinary_trial_start_part(part.at)
+        &&& part.at[7] == path.v[first] && part.at[42] == path.v[next]
+        &&& path.v[next].active.id == id && path.v[next].active.vm.frame.pc == 42
+        &&& ordinary_trial_start_preset_steps(fs,id,part)
+    }),
+{
+    ordinary_trial_start_table(fs,id,neg);
+    let v = path.v;
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,id,7,9);
+    let q9 = first+2;
+    assert(v[q9].active.kind(fs) == Kind::Local(Local::Push(18)) && q9 < limit);
+    let (q16,a) = ordinary_trial_start_threshold_path(fs,bytes,path,q9,limit,id,neg,9);
+    let (q23,b) = ordinary_trial_start_threshold_path(fs,bytes,path,q16,limit,id,neg,16);
+    let (next,c) = ordinary_trial_start_exception_path(fs,bytes,path,q23,limit,id,neg);
+    let at = Seq::new(47, |pc: int| {
+        if 7 <= pc < 9 {v[first+pc-7]}
+        else if 9 <= pc < 16 {a.at[pc]}
+        else if 16 <= pc < 23 {b.at[pc]}
+        else if 23 <= pc <= 42 {c.at[pc]}
+        else {v[first]}
+    });
+    let part = ordinary_trial_start_part(at);
+    assert(at[16] == a.at[16] && at[23] == b.at[23]);
+    assert forall |pc: int| 9 <= pc <= 16 implies (#[trigger] part.at[pc]) == a.at[pc] by {}
+    assert forall |pc: int| 16 <= pc <= 23 implies (#[trigger] part.at[pc]) == b.at[pc] by {}
+    assert forall |pc: int| 23 <= pc <= 42 implies (#[trigger] part.at[pc]) == c.at[pc] by {}
+    ordinary_short_shifted_line(fs,v,part,first,id,7,9);
+    ordinary_trial_start_copy_edges(fs,id,a,part,9,16);
+    ordinary_trial_start_copy_edges(fs,id,b,part,16,23);
+    ordinary_trial_start_copy_edges(fs,id,c,part,23,42);
+    reveal(SumPart::steps);
+    assert(part.trial_start_threshold(fs,id,9));
+    assert(part.trial_start_threshold(fs,id,16));
+    assert(ordinary_trial_start_exception_steps(fs,id,part));
+    (next,part)
+}
+
+/// Project the original TrialStart from the actual entry through the first loop.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_trial_start_path(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize) -> (out: (int, TrialStart))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        trial_start_code(fs,id,neg), 0 <= first < limit < path.v.len(),
+        path.v[first].active.id == id && path.v[first].active.vm.frame.pc == 0,
+        path.v[limit].callers.len() <= path.v[first].callers.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+    ensures ({
+        let (next,start) = out;
+        &&& first < next < limit && start.steps(fs,id,neg)
+        &&& start.start() == path.v[first] && start.end() == path.v[next]
+        &&& path.v[next].active.id == id && path.v[next].active.vm.frame.pc == 46
+    }),
+{
+    ordinary_trial_start_table(fs,id,neg);
+    let v = path.v;
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,id,0,5);
+    let q5 = first+5;
+    assert(v[q5].active.kind(fs) == Kind::Call(neg) && q5 < limit);
+    let negation = ordinary_short_child_not(fs,bytes,path,q5,limit,neg);
+    let q6 = q5+5;
+    negation.advance(fs,neg);
+    assert(v[q6].active.vm.frame.pc == 6 && v[q6].active.id == id);
+    RowTrace::parse_recover_line_control(fs,bytes,v,q6,limit);
+    let arm = q6+1;
+    let take = v[q6].active.vm.stack.last().value != 0;
+    let (q42,preset) = if take {
+        assert(v[arm].active.vm.frame.pc == 7);
+        assert(v[arm].active.kind(fs) == Kind::Local(Local::Push(20224)) && arm < limit);
+        ordinary_trial_start_preset_path(fs,bytes,path,arm,limit,id,neg)
+    } else {
+        assert(v[arm].active.vm.frame.pc == 42);
+        assert(v[arm].active.kind(fs) is Local && arm < limit);
+        (arm,ordinary_trial_start_part(Seq::new(47, |pc: int| v[arm])))
+    };
+    ordinary_proper_scalar_run(fs,bytes,path,q42,limit,id,42,46);
+    let next = q42+4;
+    assert(v[next].active.kind(fs) == Kind::Loop && next < limit);
+    let at = Seq::new(47, |pc: int| {
+        if 0 <= pc <= 5 {v[first+pc]}
+        else if pc == 6 {v[q6]}
+        else if take && 7 <= pc < 42 {preset.at[pc]}
+        else if 42 <= pc <= 46 {v[q42+pc-42]}
+        else {v[first]}
+    });
+    let code = ordinary_trial_start_part(at);
+    ordinary_short_shifted_line(fs,v,code,first,id,0,5);
+    ordinary_short_shifted_line(fs,v,code,q42,id,42,46);
+    assert(code.trial_start_if(fs,id,6,42));
+    if take {
+        assert(at[42] == preset.at[42]);
+        assert forall |pc: int| 7 <= pc <= 42 implies (#[trigger] code.at[pc]) == preset.at[pc] by {}
+        ordinary_trial_start_copy_edges(fs,id,preset,code,7,42);
+        reveal(SumPart::steps);
+        assert(ordinary_trial_start_preset_steps(fs,id,code));
+    }
+    let start = TrialStart {code,negation};
+    reveal(TrialStart::steps);
+    assert(start.steps(fs,id,neg));
+    (next,start)
+}
+
 /// Read every short scan round and the final output from the same path.
 /// Each continuing round starts the recursion at its actual PC132 edge.
 #[verifier::spinoff_prover]
