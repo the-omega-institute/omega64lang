@@ -2292,7 +2292,7 @@ spec fn space_value(fs: Seq<Function>, id: usize, b: u64) -> bool {
     frame_result(fs, id, 0, seq![b], seq![], whitespace(b) as u64, PATH_LIMIT as nat)
 }
 
-spec fn space_code(fs: Seq<Function>, id: usize) -> bool {
+pub(crate) open spec fn space_code(fs: Seq<Function>, id: usize) -> bool {
     let c = fs[id as int].code@;
     &&& id < fs.len() && fs[id as int].args == 1 && fs[id as int].slots == 1
     &&& c.len() == 16 && c[15].kind == Kind::Finish
@@ -87112,6 +87112,11 @@ pub(crate) use mode_launch::{
     ordinary_repeat_guard_path,
     ordinary_field_read_code, ordinary_field_read_start, ordinary_field_read_states, ordinary_field_read_path,
     ordinary_field_comment_code, ordinary_field_comment_path, ordinary_field_slice_edge,
+    ordinary_field_space_code, ordinary_field_space_id, OrdinarySpaceReceipt, ordinary_space_numeric, ordinary_space_round_start,
+    ordinary_space_piece, ordinary_space_enter_path,
+    ordinary_space_measured, ordinary_space_round_path, ordinary_space_visit_start,
+    ordinary_space_prefix_state,
+    ordinary_field_space_path,
 };
 #[cfg(verus_keep_ghost)]
 pub(crate) use replay_link::{ModeAnswer, ModeMachine};

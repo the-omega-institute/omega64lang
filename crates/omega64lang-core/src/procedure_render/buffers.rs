@@ -4461,6 +4461,257 @@ fn ordinary_field_read_visit_model(
     Ok((byte, taken, eq, Ghost(result)))
 }
 
+// Retain the actual seal and output word at each numeric instruction.
+#[verifier::spinoff_prover]
+fn ordinary_field_space_record(
+    segment: &mut crate::scalar_closure::ReplaySegment, op: usize, x: ReplayWord, y: ReplayWord,
+) -> (out: Result<(Option<crate::scalar_closure::Seal>, expansion::Written), crate::scalar_closure::SealFault>)
+    requires old(segment).shaped(), op == 8 || op == 10,
+    ensures final(segment).shaped(),
+        forall |w: ReplayWord| #[trigger] expansion::sourced(old(segment), w) ==> expansion::sourced(final(segment), w),
+        out.is_ok() ==> ({
+            let (seal, written) = out.unwrap();
+            &&& crate::front_guard::ordinary_space_numeric(*old(segment), op, x, y, (seal, written, *final(segment)))
+            &&& written.0.value == if op == 8 { x.value | y.value } else { (x.value == y.value) as u64 }
+        }),
+{
+    let (seal, written) = segment.expand(expansion::Expansion::Numeric(op, x, y))?;
+    Ok((seal, written.unwrap()))
+}
+
+#[verifier::spinoff_prover]
+fn ordinary_field_space_round_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, byte: ReplayWord, literal: u64,
+    previous: Option<ReplayWord>, Ghost(fs): Ghost<Seq<procedure::Function>>, compiler: &[u8],
+    Ghost(a): Ghost<ModeMachine>, Ghost(heaps): Ghost<Seq<ReplayHeap>>,
+) -> (out: Result<(ReplayWord, Ghost<Seq<ModeMachine>>), crate::scalar_closure::SealFault>)
+    requires ({
+        let fold = previous.is_some();
+        let i = a.vm.frame.pc as int;
+        let code = fs[a.id as int].code@;
+        &&& crate::front_guard::space_code(fs, a.id)
+        &&& crate::front_guard::ordinary_space_round_start(a.vm.frame.pc, literal, fold)
+        &&& code[i].depth == if fold { 1int } else { 0int }
+        &&& code[i+1].depth == code[i].depth+1 && code[i+2].depth == code[i].depth+2
+        &&& fold ==> code[i+3].depth == 2
+        &&& a.vm.frame.base == 0 && a.slots == seq![byte]
+        &&& a.vm.stack == if fold { seq![previous.unwrap()] } else { Seq::<ReplayWord>::empty() }
+        &&& a.heap.kind() == 0 && a.segment == *old(segment) && old(segment).shaped()
+        &&& heaps.len() > 0 && heaps.last().valid() && heaps.last().words() == a.heap.words()
+        &&& a.vm.fuel == old(h).fuel && values(a.vm.stack) == old(h).stack@
+        &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+        &&& old(h).fault == 0 && old(h).fuel >= if fold { 10int } else { 6int }
+    }),
+    ensures final(segment).shaped(),
+        old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0,
+        final(h).fuel + (if previous.is_some() { 10int } else { 6int }) == old(h).fuel,
+        forall |w: ReplayWord| #[trigger] expansion::sourced(old(segment), w) ==> expansion::sourced(final(segment), w),
+        out.is_ok() ==> ({
+            let (word, path) = out.unwrap();
+            let b = path@.last();
+            let fold = previous.is_some();
+            let n = if fold { 4int } else { 3int };
+            let eq = (byte.value == literal) as u64;
+            &&& crate::front_guard::ordinary_space_piece(fs, compiler@, path@, a, n)
+            &&& path@.len() == n+1
+            &&& word.value == if fold { previous.unwrap().value | eq } else { eq }
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: (a.vm.frame.pc+n) as usize, ..a.vm.frame })
+            &&& b.vm.stack == seq![word] && final(h).stack@ == seq![word.value] && b.vm.fuel == final(h).fuel
+            &&& b.heap == a.heap && b.slots == a.slots && b.callers == a.callers && b.files == a.files && b.id == a.id
+            &&& b.segment == *final(segment) && expansion::sourced(final(segment), word)
+        }),
+{
+    let fold = previous.is_some();
+    let Ghost(states) = binary::ordinary_field_space_digit(h, byte.value, literal, fold);
+    let (seal, equal) = ordinary_field_space_record(segment, 10, byte, crate::control::literal(literal))?;
+    let ghost compared = *segment;
+    let ghost eq = (seal, equal, compared);
+    let (result, Ghost(or)): (ReplayWord, Ghost<Option<crate::front_guard::OrdinarySpaceReceipt>>) =
+        if let Some(prior) = previous {
+        let combined = ordinary_field_space_record(segment, 8, prior, equal.0);
+        proof {
+            assert forall |w: ReplayWord| #[trigger] expansion::sourced(old(segment), w)
+                implies expansion::sourced(segment, w) by {
+                assert(expansion::sourced(&compared, w));
+            }
+        }
+        let (seal, word) = combined?;
+        let ghost receipt = Some((seal, word, *segment));
+        (word.0, Ghost(receipt))
+    } else {
+        (equal.0, Ghost(None))
+    };
+    proof {
+        assert(crate::front_guard::ordinary_space_measured(values(a.vm.stack), a.vm.fuel as int,
+            byte.value, literal, fold, states));
+    }
+    let ghost path = crate::front_guard::ordinary_space_round_path(fs, compiler@, a, heaps, literal, states, eq, or);
+    proof {
+        let b = path.last();
+        assert(b.vm.stack == seq![result]);
+        assert(b.segment == *segment);
+        assert(expansion::sourced(segment, result));
+        assert(h.stack@ =~= seq![result.value]);
+    }
+    Ok((result, Ghost(path)))
+}
+
+#[verifier::spinoff_prover]
+fn ordinary_field_space_digits_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, byte: ReplayWord, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(sites): Ghost<OrdinaryParseSites>,
+    Ghost(child): Ghost<ModeMachine>, Ghost(heaps): Ghost<Seq<ReplayHeap>>,
+) -> (out: Result<(ReplayWord, Ghost<(Seq<ModeMachine>, Seq<ModeMachine>, Seq<ModeMachine>, Seq<ModeMachine>)>),
+    crate::scalar_closure::SealFault>)
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        child.id == crate::front_guard::ordinary_field_space_id(fs, sites.fields),
+        child.vm.frame.pc == 0 && child.vm.frame.base == 0 && child.slots == seq![byte],
+        child.vm.stack.len() == 0 && old(h).stack@.len() == 0 && child.vm.fuel == old(h).fuel,
+        old(h).fault == 0 && old(h).fuel >= 36 && child.heap.kind() == 0,
+        child.heap.words() == old(h).heap@ && child.heap.free() == old(h).memory,
+        child.segment == *old(segment) && old(segment).shaped(),
+        heaps.len() > 0 && heaps.last().valid() && heaps.last().words() == child.heap.words(),
+    ensures old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0,
+        final(segment).shaped(),
+        forall |w: ReplayWord| #[trigger] expansion::sourced(old(segment), w) ==> expansion::sourced(final(segment), w),
+        out.is_ok() ==> ({
+            let (word, view) = out.unwrap();
+            let (a, b, c, d) = view@;
+            let end = d.last();
+            &&& crate::front_guard::ordinary_space_piece(fs, compiler@, a, child, 3)
+            &&& crate::front_guard::ordinary_space_piece(fs, compiler@, b, a.last(), 4)
+            &&& crate::front_guard::ordinary_space_piece(fs, compiler@, c, b.last(), 4)
+            &&& crate::front_guard::ordinary_space_piece(fs, compiler@, d, c.last(), 4)
+            &&& word.value == ((byte.value == 32 || byte.value == 9 || byte.value == 10 || byte.value == 13) as u64)
+            &&& end.vm.stack == seq![word] && final(h).stack@ == seq![word.value] && end.vm.fuel == final(h).fuel
+            &&& final(h).fuel + 36 == old(h).fuel && end.segment == *final(segment)
+            &&& expansion::sourced(final(segment), word)
+        }),
+{
+    proof { crate::front_guard::ordinary_field_space_code(fs, sites.parse, sites.line, sites.fields, sites.row); }
+    proof {
+        let code = fs[child.id as int].code@;
+        assert(child.vm.stack =~= Seq::<ReplayWord>::empty());
+        assert(values(child.vm.stack) =~= h.stack@);
+        assert(code[0].depth == 0 && code[1].depth == 1 && code[2].depth == 2);
+    }
+    let r0 = ordinary_field_space_round_model(h, segment, byte, 32, None, Ghost(fs), compiler, Ghost(child), Ghost(heaps));
+    let (space, Ghost(a)) = r0?;
+    let ghost s0 = *segment;
+    proof { assert(values(a.last().vm.stack) =~= h.stack@); }
+    let r1 = ordinary_field_space_round_model(h, segment, byte, 9, Some(space), Ghost(fs), compiler, Ghost(a.last()), Ghost(heaps));
+    proof { ordinary_field_space_source_chain(*old(segment), s0, *segment); }
+    let (tab, Ghost(b)) = r1?;
+    let ghost s1 = *segment;
+    proof { assert(values(b.last().vm.stack) =~= h.stack@); }
+    let r2 = ordinary_field_space_round_model(h, segment, byte, 10, Some(tab), Ghost(fs), compiler, Ghost(b.last()), Ghost(heaps));
+    proof { ordinary_field_space_source_chain(*old(segment), s1, *segment); }
+    let (lf, Ghost(c)) = r2?;
+    let ghost s2 = *segment;
+    proof { assert(values(c.last().vm.stack) =~= h.stack@); }
+    let r3 = ordinary_field_space_round_model(h, segment, byte, 13, Some(lf), Ghost(fs), compiler, Ghost(c.last()), Ghost(heaps));
+    proof { ordinary_field_space_source_chain(*old(segment), s2, *segment); }
+    let (word, Ghost(d)) = r3?;
+    proof {
+        let x = byte.value;
+        let s = (x == 32) as u64;
+        let t = (x == 9) as u64;
+        let l = (x == 10) as u64;
+        let c = (x == 13) as u64;
+        assert((s | t | l | c) == (s != 0 || t != 0 || l != 0 || c != 0) as u64)
+            by (bit_vector) requires s <= 1, t <= 1, l <= 1, c <= 1;
+    }
+    Ok((word, Ghost((a, b, c, d))))
+}
+
+proof fn ordinary_field_space_source_chain(
+    a: crate::scalar_closure::ReplaySegment, b: crate::scalar_closure::ReplaySegment,
+    c: crate::scalar_closure::ReplaySegment,
+)
+    requires forall |w: ReplayWord| #[trigger] expansion::sourced(&a, w) ==> expansion::sourced(&b, w),
+        forall |w: ReplayWord| #[trigger] expansion::sourced(&b, w) ==> expansion::sourced(&c, w),
+    ensures forall |w: ReplayWord| #[trigger] expansion::sourced(&a, w) ==> expansion::sourced(&c, w),
+{
+    assert forall |w: ReplayWord| #[trigger] expansion::sourced(&a, w) implies expansion::sourced(&c, w) by {
+        assert(expansion::sourced(&b, w));
+    }
+}
+
+// One real f4 visit, on the H already stopped at fields PC21.
+#[verifier::spinoff_prover]
+fn ordinary_field_space_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, byte: ReplayWord, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(q): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>,
+    Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<(ReplayWord, Ghost<OrdinaryLineTrace>), crate::scalar_closure::SealFault>)
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        p.located(fs, compiler@, sites.fields, files) && p.at[21].live
+            && q.located(fs, compiler@, crate::front_guard::ordinary_field_space_id(fs, sites.fields), files),
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == sites.fields && a.vm.frame == (crate::control::ReplayFrame { pc: 21, base: 0, depth: 4 })
+            &&& a.vm.stack.len() == 0 && a.slots.len() == 7 && a.slots[5] == byte
+            &&& a.vm.fuel == old(h).fuel && a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.segment == *old(segment) && expansion::sourced(old(segment), byte)
+        }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0 && old(h).stack@.len() == 0 && old(h).fuel >= 38,
+    ensures old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0,
+        final(segment).shaped(),
+        forall |w: ReplayWord| #[trigger] expansion::sourced(old(segment), w) ==> expansion::sourced(final(segment), w),
+        out.is_ok() ==> ({
+            let (word, view) = out.unwrap();
+            let (w, o, path) = trace;
+            let (turns, answers, ext) = view@;
+            let j = w.len()-1;
+            let v = ext.v;
+            let a = w.last();
+            let b = turns.last();
+            &&& ordinary_line_extends(trace, view@)
+            &&& turns.len() == w.len()+18 && answers.len() == o.len()+18 && v.len() == turns.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, ext)
+            &&& turns[j+1].vm.frame.pc == 22 && turns[j+1].vm.stack == seq![byte]
+            &&& turns[j+2].slots == seq![byte]
+            &&& v[j+1].call(fs, v[j+2]) && v[j+17].resume(fs, v[j+18])
+            &&& v[j+17].callers == v[j+1].callers.push(v[j+1].active)
+            &&& RowTrace::ordinary_shallower(v, j+2).index_of_first(true) == Some(16)
+            &&& v.last().callers == path.v.last().callers && v.last().heaps == path.v.last().heaps
+            &&& b == (ModeMachine { vm: b.vm, segment: *final(segment), ..a })
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: 23, ..a.vm.frame })
+            &&& b.vm.stack == seq![word] && final(h).stack@ == seq![word.value] && b.vm.fuel == final(h).fuel
+            &&& word.value == ((byte.value == 32 || byte.value == 9 || byte.value == 10 || byte.value == 13) as u64)
+            &&& ext.seg.last() == *final(segment) && expansion::sourced(final(segment), word)
+            &&& p.at[23].live && final(h).fuel+38 == old(h).fuel
+        }),
+{
+    let ghost (w, o, path) = trace;
+    let ghost a = w.last();
+    let ghost space = crate::front_guard::ordinary_field_space_id(fs, sites.fields);
+    let ghost heaps = path.v.last().heaps;
+    proof {
+        crate::front_guard::ordinary_field_space_code(fs, sites.parse, sites.line, sites.fields, sites.row);
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+        crate::front_guard::ordinary_space_prefix_state(fs, compiler@, w, path);
+    }
+    let (actual, Ghost(loaded)) = binary::ordinary_field_space_enter(h, byte.value,
+        Ghost((fs, compiler@, files, sites.fields, space, p, q)));
+    proof { binary::ordinary_field_space_body(fs, compiler@, files, space, q); }
+    let ghost (call, child) = crate::front_guard::ordinary_space_enter_path(fs, compiler@,
+        sites.parse, sites.line, sites.fields, sites.row, a, heaps, byte, actual, loaded, h.fuel);
+    let (word, Ghost(digits)) = ordinary_field_space_digits_model(
+        h, segment, byte, compiler, Ghost(fs), Ghost(sites), Ghost(child), Ghost(heaps))?;
+    let ghost result = crate::front_guard::ordinary_field_space_path(fs, compiler@,
+        sites.parse, sites.line, sites.fields, sites.row, w, o, path, call, child, digits);
+    Ok((word, Ghost(result)))
+}
+
 // Carry the one physical Slice into the projected path at the same PC.
 #[verifier::spinoff_prover]
 fn ordinary_field_slice_model(

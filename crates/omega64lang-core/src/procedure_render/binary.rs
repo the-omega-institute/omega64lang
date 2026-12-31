@@ -2209,6 +2209,125 @@ pub(super) fn ordinary_field_comment_read(
     (taken, Ghost(test))
 }
 
+// The generated Get(5) and f4 entry each spend one tick.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_field_space_enter(
+    h: &mut H, byte: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions)>,
+) -> (out: (u64, Ghost<u64>))
+    requires ({
+        let (fs, bytes, files, fields, space, p, q) = site;
+        &&& space < fields < fs.len() && procedure::valid_program(fs, PRIMITIVES@)
+        &&& crate::front_guard::space_code(fs, space)
+        &&& 23 < fs[fields as int].code@.len()
+        &&& fs[fields as int].code@[21].kind == Kind::Local(crate::control::Local::Get(5))
+        &&& fs[fields as int].code@[22].kind == Kind::Call(space)
+        &&& p.located(fs, bytes, fields, files) && p.at[21].live
+        &&& q.located(fs, bytes, space, files)
+    }),
+    old(h).fault == 0 && old(h).stack@.len() == 0 && old(h).fuel >= 2,
+    ensures ({
+        let (fs, bytes, files, fields, space, p, q) = site;
+        &&& out.0 == byte && out.1@ + 1 == old(h).fuel && final(h).fuel + 2 == old(h).fuel
+        &&& final(h).fault == 0 && final(h).stack@.len() == 0
+        &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@
+        &&& p.at[23].live && q.at[0].live
+    }),
+{
+    proof {
+        let (fs, bytes, files, fields, space, p, q) = site;
+        render::flow::follow(p, fs, bytes, files, fields, 21, 22);
+        render::flow::follow(p, fs, bytes, files, fields, 22, 23);
+        render::flow::emitted(p, fs, bytes, files, fields, 21);
+        render::flow::emitted(p, fs, bytes, files, fields, 22);
+        ordinary_guard_statement(p, fs, bytes, files, fields, 21);
+        ordinary_guard_statement(p, fs, bytes, files, fields, 22);
+    }
+    let _ = h.p(byte);
+    let ghost fuel = h.fuel;
+    proof {
+        let (fs, bytes, files, fields, space, p, q) = site;
+        render::entry_step(q, fs, bytes, files, space, h.stack@, 1, 0);
+    }
+    let entered = h.take();
+    (entered, Ghost(fuel))
+}
+
+// Match the emitted f4 body, including its final zero-tick Finish.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_field_space_body(
+    fs: Seq<Function>, bytes: Seq<u8>, files: Output, id: usize, p: Positions,
+)
+    requires crate::front_guard::space_code(fs, id),
+        procedure::valid_function(fs, PRIMITIVES@, id as int),
+        p.located(fs, bytes, id, files), p.at[0].live,
+    ensures p.at[15].live && forall |i: int| 0 <= i < 16 ==> #[trigger] p.emit[i],
+{
+    ordinary_field_space_emissions(fs, bytes, files, id, p, 15);
+}
+
+proof fn ordinary_field_space_emissions(
+    fs: Seq<Function>, bytes: Seq<u8>, files: Output, id: usize, p: Positions, pc: int,
+)
+    requires crate::front_guard::space_code(fs, id),
+        procedure::valid_function(fs, PRIMITIVES@, id as int),
+        p.located(fs, bytes, id, files), p.at[0].live, 0 <= pc <= 15,
+    ensures p.at[pc].live && forall |i: int| 0 <= i <= pc ==> #[trigger] p.emit[i],
+    decreases pc,
+{
+    if pc > 0 {
+        ordinary_field_space_emissions(fs, bytes, files, id, p, pc-1);
+        render::flow::follow(p, fs, bytes, files, id, pc-1, pc);
+    }
+    render::flow::emitted(p, fs, bytes, files, id, pc);
+    ordinary_guard_statement(p, fs, bytes, files, id, pc);
+    assert forall |i: int| 0 <= i <= pc implies #[trigger] p.emit[i] by {
+        if i < pc { assert(i <= pc-1); }
+    }
+}
+
+// A group of the generated whitespace function consumes two loads and Eq.
+// The three groups after the first also consume the preceding result with Or.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_field_space_digit(
+    h: &mut H, byte: u64, literal: u64, fold: bool,
+) -> (out: Ghost<Seq<(Seq<u64>, u64)>>)
+    requires old(h).fault == 0 && old(h).stack@.len() == if fold { 1int } else { 0int },
+        old(h).fuel >= if fold { 10int } else { 6int },
+    ensures ({
+        let s = out@;
+        let before = old(h).stack@;
+        let fuel = old(h).fuel;
+        let eq = (byte == literal) as u64;
+        &&& s.len() == if fold { 4int } else { 3int }
+        &&& s[0].0 == before.push(byte) && s[0].1 + 1 == fuel
+        &&& s[1].0 == s[0].0.push(literal) && s[1].1 + 2 == fuel
+        &&& s[2].0 == before.push(eq) && s[2].1 + 6 == fuel
+        &&& fold ==> s[3].0 == seq![before.last() | eq] && s[3].1 + 10 == fuel
+        &&& s.last() == (final(h).stack@, final(h).fuel)
+        &&& final(h).fault == 0 && old(h).env(final(h)) && final(h).heap@ == old(h).heap@
+    }),
+{
+    let _ = h.p(byte);
+    let ghost loaded = (h.stack@, h.fuel);
+    let _ = h.p(literal);
+    let ghost ready = (h.stack@, h.fuel);
+    let _ = h.op(10);
+    let ghost equal = (h.stack@, h.fuel);
+    proof {
+        assert(ready.0[ready.0.len()-2] == byte && ready.0.last() == literal);
+        assert(ready.0.take(ready.0.len()-2) =~= old(h).stack@);
+    }
+    let ghost prefix = seq![loaded, ready, equal];
+    if fold {
+        let _ = h.op(8);
+        proof { assert(equal.0.take(0) =~= Seq::<u64>::empty()); }
+        Ghost(prefix.push((h.stack@, h.fuel)))
+    } else {
+        Ghost(prefix)
+    }
+}
+
 pub(super) open spec fn ordinary_fields_head_site(
     site: (Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions),
 ) -> bool {
