@@ -4939,6 +4939,76 @@ fn ordinary_field_inner_guard_model(
     Ok((equal, Ghost((turns, answers, extended)), Ghost(guard)))
 }
 
+// Take the byte returned by this H and carry the five adjacent states to FieldInnerVisit.
+#[verifier::spinoff_prover]
+fn ordinary_field_inner_byte_model(
+    h: &mut H, segment: &crate::scalar_closure::ReplaySegment, source: ReplayWord, cursor: ReplayWord, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>, Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: (u64, Ghost<OrdinaryLineTrace>, Ghost<Seq<procedure::ReplayState>>))
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        p.located(fs, compiler@, sites.fields, files) && p.at[42].live,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& crate::front_guard::ordinary_field_inner_byte_start(a, sites.fields)
+            &&& a.slots[0] == source && a.slots[1] == cursor
+            &&& a.vm.fuel == old(h).fuel && a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.segment == *segment
+        }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0 && old(h).stack@.len() == 0 && old(h).fuel >= 7,
+    ensures ({
+        let (byte, view, sampled) = out;
+        let (w, o, path) = trace;
+        let (turns, answers, extended) = view@;
+        let j = w.len()-1;
+        let a = w.last();
+        let b = turns.last();
+        let read = sampled@;
+        let v = extended.v;
+        &&& byte == old(h).view_cells(source.value)[cursor.value as int]
+        &&& ordinary_line_extends(trace, view@)
+        &&& turns.len() == w.len()+4 && answers.len() == o.len()+4
+        &&& v.len() == turns.len() && extended.seg.len() == turns.len()
+        &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
+        &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, extended)
+        &&& read == Seq::new(5, |i: int| v[j+i].active.vm)
+        &&& crate::front_guard::byte_steps(fs, sites.fields, path.v.last(), read, v.last().active.slots)
+        &&& read[2].stack == seq![source, cursor] && read[3].stack == seq![expansion::lit(byte)] && read[4] == b.vm
+        &&& b == (ModeMachine { vm: b.vm, slots: a.slots.update(5, expansion::lit(byte)), ..a })
+        &&& b.slots[0] == source && b.slots[1] == cursor && b.slots[5] == expansion::lit(byte)
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 46, ..a.vm.frame })
+        &&& b.vm.stack.len() == 0 && b.vm.fuel == final(h).fuel && b.heap.words() == final(h).heap@
+        &&& v[j+2].heaps == path.v.last().heaps
+        &&& v[j+3].heaps == v[j+2].heaps.push(v[j+2].heaps.last())
+        &&& v.last().heaps == v[j+3].heaps && v.last().callers == path.v.last().callers
+        &&& forall |i: int| j <= i < j+5 ==> (#[trigger] extended.seg[i]) == *segment
+        &&& p.at[46].live && final(h).stack@.len() == 0 && final(h).fuel + 7 == old(h).fuel
+        &&& final(h).fault == 0 && old(h).env(final(h)) && final(h).heap@ == old(h).heap@
+    }),
+{
+    let ghost (w, o, path) = trace;
+    let ghost a = w.last();
+    proof {
+        crate::front_guard::ordinary_field_inner_byte_code(fs, sites.parse, sites.line, sites.fields, sites.row);
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+        crate::buffer_rules::byte_units();
+        assert(h.view_cells(source.value) == a.heap.words()[source.value as int]@);
+        assert(h.valid(source.value));
+    }
+    let (byte, Ghost(states)) = binary::ordinary_field_byte_read(h, source.value, cursor.value,
+        Ghost((fs, compiler@, files, sites.fields, p, 42int)));
+    let ghost s = Seq::new(states.len(), |i: int| (states[i].stack@, states[i].fuel));
+    proof { assert(crate::front_guard::ordinary_field_byte_measured(a, byte, s)); }
+    let ghost (turns, answers, extended, read) = crate::front_guard::ordinary_field_inner_byte_path(
+        fs, compiler@, sites.parse, sites.line, sites.fields, sites.row, w, o, path, byte, s);
+    (byte, Ghost((turns, answers, extended)), Ghost(read))
+}
+
 // Carry the one physical Slice into the projected path at the same PC.
 #[verifier::spinoff_prover]
 fn ordinary_field_slice_model(
