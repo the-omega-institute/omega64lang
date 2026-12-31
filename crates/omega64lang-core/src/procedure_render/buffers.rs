@@ -11485,6 +11485,82 @@ fn ordinary_row_first_field_model(
     (field, Ghost(next))
 }
 
+// Record the measured Lt and the condition on its exact returned word.
+#[verifier::spinoff_prover]
+fn ordinary_lookup_first_branch_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, word: u64, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(row): Ghost<usize>, Ghost(lookup): Ghost<usize>,
+    Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<((u64, bool), Ghost<OrdinaryLineTrace>), crate::scalar_closure::SealFault>)
+    requires lookup < row < fs.len(), crate::front_guard::lookup_body(fs, row),
+        17 < fs[row as int].code@.len() && fs[row as int].code@[17].kind == Kind::Call(lookup),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        p.located(fs, compiler@, lookup, files) && p.at[0].live, ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& crate::front_guard::ordinary_lookup_first_branch_start(a, lookup)
+            &&& a.slots[2].value == word
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.vm.fuel == old(h).fuel && a.segment == *old(segment) && a.segment.shaped()
+        }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@.len() == 0 && old(h).fuel >= 12,
+    ensures old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0,
+        final(h).stack@.len() == 0 && final(h).fuel+12 == old(h).fuel && final(segment).shaped(),
+        out.is_ok() ==> ({
+            let ((length, short), receipt) = out.unwrap();
+            let (turns, answers, path) = receipt@;
+            let a = trace.0.last();
+            let b = turns.last();
+            &&& length == old(h).heap@[word as int]@.len() && short == (length < 2)
+            &&& ordinary_line_extends(trace, receipt@)
+            &&& turns.len() == trace.0.len()+7 && answers.len() == trace.1.len()+7
+            &&& path.v.len() == turns.len() && path.seg.len() == turns.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, path)
+            &&& b == (ModeMachine { vm: b.vm, slots: a.slots.update(3, expansion::lit(length)),
+                segment: *final(segment), ..a })
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: if short { 7 } else { 10 }, ..a.vm.frame })
+            &&& b.vm.stack.len() == 0 && b.vm.fuel == final(h).fuel
+            &&& path.v.last().heaps == trace.2.v.last().heaps.push(trace.2.v.last().heaps.last())
+            &&& path.seg.last() == *final(segment) && p.at[if short { 7int } else { 10 }].live
+        }),
+{
+    let ghost (w, o, path) = trace;
+    let ghost a = w.last();
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+        crate::buffer_rules::replay_limits();
+        assert(0 < word < a.heap.size() <= crate::buffer_rules::HANDLE_LIMIT+1 <= usize::MAX);
+        crate::buffer_rules::buffer_bound(a.heap.words(), word as int, a.heap.size());
+        assert(h.view_cells(word) == h.heap@[word as int]@);
+        assert(h.view_cells(word).len() <= a.heap.active());
+        assert(h.valid(word));
+    }
+    let ((length, short), Ghost(measured)) = binary::ordinary_lookup_first_branch_read(
+        h, word, Ghost((fs, compiler@, files, row, lookup, p)));
+    let (lt_seal, lt_word) = segment.expand(expansion::Expansion::Numeric(
+        11, crate::control::literal(length), crate::control::literal(2)))?;
+    let lt_word = lt_word.unwrap();
+    let ghost compared = *segment;
+    let (branch_seal, branch_word) = segment.expand(expansion::Expansion::Condition(lt_word.0))?;
+    let branch_word = branch_word.unwrap();
+    proof {
+        assert(crate::front_guard::ordinary_lookup_first_branch_measured(a, measured));
+        assert(crate::front_guard::ordinary_lookup_first_branch_record(
+            a, compared, *segment, (lt_seal, lt_word), (branch_seal, branch_word)));
+    }
+    let ghost next = crate::front_guard::ordinary_lookup_first_branch_path(
+        fs, compiler@, row, lookup, w, o, path, measured,
+        compared, *segment, (lt_seal, lt_word), (branch_seal, branch_word));
+    proof { assert(ordinary_line_extends(trace, next)); }
+    Ok(((length, short), Ghost(next)))
+}
+
 // An empty field table follows the original Len/If branch and Add/End backedge.
 #[verifier::spinoff_prover]
 fn ordinary_empty_backedge_model(
