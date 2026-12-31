@@ -85642,6 +85642,15 @@ pub struct FieldRound {
 }
 
 impl FieldTrace {
+    spec fn word_debit(c: int, q: int, r: int, lf: int, n: nat) -> int {
+        83*(q-c) + 75 + 3 + 86*(r-q) + (if r == lf { 7int } else { 78 })
+            + 17 + (if n == 4 { 10int } else { 11 })
+    }
+
+    spec fn tail_debit(c: int, q: int, lf: int) -> int {
+        83*(q-c) + (if q == lf { 7int } else { 26 })
+    }
+
     spec fn word_ticks(self, p: int, n: nat) -> int
         decreases n,
     {
@@ -85649,8 +85658,7 @@ impl FieldTrace {
             let cursor = cursor_at(p, self.log, (n-1) as nat);
             let lo = self.log[n-1][6] as int;
             let hi = self.log[n-1][1] as int;
-            self.word_ticks(p, (n-1) as nat) + 83*(lo-cursor) + 75 + 3 + 86*(hi-lo)
-                + (if hi == self.stop { 7int } else { 78 }) + 17 + (if n == 5 { 10int } else { 11 })
+            self.word_ticks(p, (n-1) as nat) + Self::word_debit(cursor,lo,hi,self.stop as int,(n-1) as nat)
         }
     }
 
@@ -85658,8 +85666,88 @@ impl FieldTrace {
     pub closed spec fn field_ticks(self, p: int) -> int {
         let n = self.log.len();
         self.word_ticks(p,n) + if self.tail is Some {
-            83*(self.finish()-cursor_at(p,self.log,n)) + (if self.finish() == self.stop { 7int } else { 26 })
+            Self::tail_debit(cursor_at(p,self.log,n),self.finish(),self.stop as int)
         } else { 0int }
+    }
+
+    /// Ticks, cells and handles still needed after n committed ordinary fields.
+    pub(crate) closed spec fn ordinary_remaining(s: Seq<u8>, c: int, lf: int, n: nat) -> (int, int, int)
+        decreases 5-n,
+    {
+        if n >= 5 {
+            (0,0,0)
+        } else {
+            let (q,r) = field_at(s,c,stop(s,c,lf,Scan::Content),0);
+            if q == r {
+                (Self::tail_debit(c,q,lf),0,0)
+            } else {
+                let (ticks,cells,handles) = Self::ordinary_remaining(s,r,lf,n+1);
+                (Self::word_debit(c,q,r,lf,n)+ticks, r-q+1+cells, 1+handles)
+            }
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    pub(crate) proof fn ordinary_remaining_nonnegative(s: Seq<u8>, c: int, lf: int, n: nat)
+        requires 0 <= c <= lf <= s.len(), lf == line_limit(s,c), n <= 5,
+        ensures ({
+            let (ticks,cells,handles) = Self::ordinary_remaining(s,c,lf,n);
+            &&& 0 <= ticks && 0 <= handles <= 5-n && 0 <= cells <= lf-c+handles
+            &&& n == 5 ==> (ticks,cells,handles) == (0int,0int,0int)
+        }),
+        decreases 5-n,
+    {
+        reveal(FieldTrace::ordinary_remaining);
+        reveal(line_limit);
+        if n < 5 {
+            extent(s,c,lf,Scan::Content);
+            let end = stop(s,c,lf,Scan::Content);
+            let (q,r) = field_at(s,c,end,0);
+            scan_field(s,c,c,lf,end);
+            assert(c <= q <= r <= lf);
+            if q < r {
+                suffix_stop(s,c,r,s.len() as int,Scan::Line);
+                Self::ordinary_remaining_nonnegative(s,r,lf,n+1);
+            }
+        }
+    }
+
+    /// Debit the current round and pass the same balance to the next PC 3.
+    #[verifier::spinoff_prover]
+    pub(crate) proof fn ordinary_remaining_step(s: Seq<u8>, c: int, lf: int, n: nat, q: int, r: int)
+        requires
+            0 <= c <= lf <= s.len(), lf == line_limit(s,c), n < 5,
+            (q,r) == field_at(s,c,stop(s,c,lf,Scan::Content),0),
+        ensures ({
+            let balance = Self::ordinary_remaining(s,c,lf,n);
+            &&& c <= q <= r <= lf
+            &&& balance.0 >= 0 && balance.1 >= 0 && balance.2 >= 0
+            &&& if q == r {
+                &&& q == lf || (q < lf && s[q] == 35)
+                &&& balance == (83*(q-c) + (if q == lf { 7int } else { 26 }),0int,0int)
+            } else {
+                let suffix = Self::ordinary_remaining(s,r,lf,n+1);
+                &&& lf == line_limit(s,r) && stop(s,r,lf,Scan::Content) == stop(s,c,lf,Scan::Content)
+                &&& suffix.0 >= 0 && suffix.1 >= 0 && suffix.2 >= 0
+                &&& n == 4 ==> suffix == (0int,0int,0int)
+                &&& balance.0 == 83*(q-c)+75+3+86*(r-q)+(if r == lf { 7int } else { 78 })
+                    +17+(if n == 4 { 10int } else { 11 }) + suffix.0
+                &&& balance.1 == r-q+1+suffix.1 && balance.2 == 1+suffix.2
+            }
+        }),
+    {
+        reveal(FieldTrace::ordinary_remaining);
+        reveal(line_limit);
+        extent(s,c,lf,Scan::Content);
+        let end = stop(s,c,lf,Scan::Content);
+        scan_field(s,c,c,lf,end);
+        if q == r {
+            if q < lf { assert(s[q] == 35); }
+        } else {
+            suffix_stop(s,c,r,s.len() as int,Scan::Line);
+            suffix_stop(s,c,r,lf,Scan::Content);
+            Self::ordinary_remaining_nonnegative(s,r,lf,n+1);
+        }
     }
 }
 
@@ -86017,6 +86105,7 @@ impl FieldScan {
             &&& run.stop == line_limit(s,p) && lf == line_limit(s,c)
             &&& p <= c <= q <= r <= lf <= s.len()
             &&& q == leading_end(s,c) && (q,r) == field_at(s,p,stop(s,p,lf,Scan::Content),n)
+            &&& (q,r) == field_at(s,c,stop(s,c,lf,Scan::Content),0)
             &&& s.subrange(q,r) == source_field(s,p,n) && s.subrange(q,r) == source_field(s,c,0)
             &&& forall |i:int| c <= i < q ==> crate::business_input::continues(#[trigger] s[i],Scan::Blank)
             &&& q < lf ==> !crate::business_input::continues(s[q],Scan::Blank) && s[q] != 10
