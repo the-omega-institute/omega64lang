@@ -2039,6 +2039,70 @@ pub(super) fn ordinary_parse_advance_read(
     Ghost(states)
 }
 
+// Execute the original fields_of Slice once and carry its observed result.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_field_slice(
+    h: &mut H,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+    Ghost(heap): Ghost<crate::mode_heap::ModeHeap>,
+) -> (out: Ghost<crate::mode_heap::ModeHeap>)
+    requires ({
+        let (fs, bytes, files, id, p) = site;
+        &&& id < fs.len() && 73 < fs[id as int].code@.len()
+        &&& procedure::valid_function(fs, PRIMITIVES@, id as int)
+        &&& p.located(fs, bytes, id, files) && p.at[72].live
+        &&& fs[id as int].code@[72].kind == Kind::Op(19)
+    }), ({
+        let s = old(h).stack@;
+        let src = s[s.len()-3];
+        let start = s[s.len()-2];
+        let count = s.last();
+        &&& old(h).ordinary_slice_input() && old(h).fuel >= 5
+        &&& old(h).heap@.len() <= 2_000_000
+        &&& start + count <= old(h).heap@[src as int]@.len()
+        &&& 8 * count <= old(h).memory
+        &&& heap.valid() && heap.balanced() && heap.kind() == 0
+        &&& heap.words() == old(h).heap@ && heap.free() == old(h).memory
+        &&& heap.active() + count <= 32_000_000
+    }),
+    ensures ({
+        let next = out@;
+        let s = old(h).stack@;
+        let src = s[s.len()-3];
+        let start = s[s.len()-2];
+        let count = s.last();
+        &&& final(h).fault == 0 && final(h).fuel + 5 == old(h).fuel
+        &&& final(h).stack@ == s.take(s.len()-3).push(heap.size() as u64)
+        &&& next.valid() && next.balanced() && next.kind() == 0
+        &&& next.words() == final(h).heap@ && next.free() == final(h).memory
+        &&& heap.slice_effect(&next, src as int, start, count, Ok(heap.size() as usize))
+    }),
+{
+    proof {
+        let (fs, bytes, files, id, p) = site;
+        render::flow::emitted(p, fs, bytes, files, id, 72);
+        ordinary_guard_statement(p, fs, bytes, files, id, 72);
+    }
+    let _ = h.op(19);
+    let ghost result = {
+        let s = old(h).stack@;
+        let src = s[s.len()-3];
+        let start = s[s.len()-2];
+        let count = s.last();
+        crate::buffer_rules::byte_units();
+        assert(old(h).copied(h, src, start, count));
+        let copied = h.heap@[heap.size() as int]@.len();
+        assert(copied == count) by {
+            if copied < count {
+                assert(h.memory < 8);
+                assert(h.memory + 8 * copied == old(h).memory);
+            }
+        }
+        heap.ordinary_slice_heap(h.heap, h.memory as usize, src as usize, start, count)
+    };
+    Ghost(result)
+}
+
 // The local has already been selected by the decoded Get(0). The
 // native operations use that same handle and the exact literal bytes.
 #[verifier::spinoff_prover]
@@ -3197,6 +3261,14 @@ impl H {
 verus! {
 // Slice allocates before copying. A fault retains the new handle and its
 // paid prefix even if the last step cannot push the handle onto the stack.
+pub(super) open spec fn ordinary_slice_input(&self) -> bool {
+    let s = self.stack@;
+    let src = s[s.len()-3];
+    &&& self.admissible() && self.mode == 0 && self.table == 0
+    &&& 6 <= self.heap@.len() && 3 <= s.len()
+    &&& self.valid(src) && !crate::buffer_rules::is_stream_spec(self.mode, src)
+    &&& self.heap@[src as int]@.len() <= 32_000_000
+}
 spec fn copied(&self,after:&H,x:u64,y:u64,z:u64)->bool {
     let d=self.heap@.len() as int;
     let k=after.heap@[d]@.len() as int;
@@ -4281,7 +4353,7 @@ let a=s0;self.table=a;
 }
 let s0=r0;
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<=27,25<=r0<=26 ==> 4<=old(self).stack@.len(),r0==24 ==> old(self).save_ready(),r0==23 ==> old(self).ready() && 0<old(self).stack@.len(),r0==19 ==> old(self).bounded() && 3<=old(self).stack@.len(),16<=r0<=21 ==> 2<=old(self).stack@.len() && (old(self).bounded() || (r0==16 && old(self).ordinary_word_append_input())),13<=r0<=15 ==> arity(r0)<=old(self).stack@.len() && (old(self).ready() || (r0==13 && old(self).ordinary_len_input() && 3<=old(self).fuel) || (r0==14 && old(self).ordinary_at_input())),old(self).fault==0,old(self).stack@.len()<=16384,r0==12 ==> old(self).admissible(),ensures r0==27 ==> old(self).read_mode(final(self)),25<=r0<=26 ==> old(self).changed(final(self),r0),r0==24 ==> old(self).stored(final(self)),r0==23 ==> old(self).halted(final(self)),r0==22 ==> old(self).dropped(final(self)),r0==21 ==> old(self).printed(final(self)),r0==20 ==> old(self).equal_result(final(self)),r0==19 ==> old(self).sliced(final(self)),16<=r0<=18 ==> old(self).edit_result(final(self),r0),r0<=15 ==> old(self).env(final(self)),13<=r0<=15 && old(self).ready() ==> old(self).ran(final(self),r0),r0==13 && old(self).ordinary_len_input() ==> old(self).ordinary_len_read(final(self)),r0==14 && old(self).ordinary_at_input() ==> old(self).ran(final(self),14),r0<12 ==> effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 && old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 ==> final(self).heap@==old(self).heap@ && final(self).memory==old(self).memory,r0==12 ==> old(self).op12(final(self)),out==0,))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<=27,25<=r0<=26 ==> 4<=old(self).stack@.len(),r0==24 ==> old(self).save_ready(),r0==23 ==> old(self).ready() && 0<old(self).stack@.len(),r0==19 ==> (old(self).bounded() || old(self).ordinary_slice_input()) && 3<=old(self).stack@.len(),16<=r0<=21 ==> 2<=old(self).stack@.len() && (old(self).bounded() || (r0==16 && old(self).ordinary_word_append_input()) || (r0==19 && old(self).ordinary_slice_input())),13<=r0<=15 ==> arity(r0)<=old(self).stack@.len() && (old(self).ready() || (r0==13 && old(self).ordinary_len_input() && 3<=old(self).fuel) || (r0==14 && old(self).ordinary_at_input())),old(self).fault==0,old(self).stack@.len()<=16384,r0==12 ==> old(self).admissible(),ensures r0==27 ==> old(self).read_mode(final(self)),25<=r0<=26 ==> old(self).changed(final(self),r0),r0==24 ==> old(self).stored(final(self)),r0==23 ==> old(self).halted(final(self)),r0==22 ==> old(self).dropped(final(self)),r0==21 ==> old(self).printed(final(self)),r0==20 ==> old(self).equal_result(final(self)),r0==19 ==> old(self).sliced(final(self)),16<=r0<=18 ==> old(self).edit_result(final(self),r0),r0<=15 ==> old(self).env(final(self)),13<=r0<=15 && old(self).ready() ==> old(self).ran(final(self),r0),r0==13 && old(self).ordinary_len_input() ==> old(self).ordinary_len_read(final(self)),r0==14 && old(self).ordinary_at_input() ==> old(self).ran(final(self),14),r0<12 ==> effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 && old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 ==> final(self).heap@==old(self).heap@ && final(self).memory==old(self).memory,r0==12 ==> old(self).op12(final(self)),out==0,))]
 fn op(&mut self,mut r0:u64,)->u64{
 proof! { parts(self.stack@); }
 let mut r1=0u64;
