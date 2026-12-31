@@ -1968,6 +1968,68 @@ pub(super) fn ordinary_empty_skip_read(
     (condition, Ghost(states))
 }
 
+// The four emitted statements update the cursor on the current receiver.
+// The closing brace has no H operation, including no tick.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_parse_advance_read(
+    h: &mut H, stop: u64, cursor: &mut u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+) -> (out: Ghost<Seq<H>>)
+    requires ({
+        let (fs, bytes, files, id, p) = site;
+        &&& id < fs.len() && 42 < fs[id as int].code@.len()
+        &&& procedure::valid_function(fs, PRIMITIVES@, id as int)
+        &&& p.located(fs, bytes, id, files) && p.at[38].live
+        &&& fs[id as int].code@[38].kind == Kind::Local(crate::control::Local::Get(5))
+        &&& fs[id as int].code@[39].kind == Kind::Local(crate::control::Local::Push(1))
+        &&& fs[id as int].code@[40].kind == Kind::Op(0)
+        &&& fs[id as int].code@[41].kind == Kind::Local(crate::control::Local::Set(3))
+        &&& fs[id as int].code@[42].kind == Kind::End(Some(4))
+    }),
+    stop < u64::MAX,
+    old(h).fault == 0 && old(h).stack@.len() == 0 && old(h).fuel >= 7,
+    ensures ({
+        let states = out@;
+        &&& states.len() == 4 && states[3] == *final(h)
+        &&& states[0].stack@ == seq![stop] && states[0].fuel + 1 == old(h).fuel
+        &&& states[1].stack@ == seq![stop, 1u64] && states[1].fuel + 2 == old(h).fuel
+        &&& states[2].stack@ == seq![*final(cursor)] && states[2].fuel + 6 == old(h).fuel
+        &&& physical_binary(0, states[1].stack@, states[1].fuel,
+            states[2].stack@, states[2].fuel, states[2].fault)
+        &&& *final(cursor) as int == stop as int + 1
+        &&& final(h).stack@.len() == 0 && final(h).fuel + 7 == old(h).fuel
+        &&& final(h).fault == 0 && old(h).env(final(h)) && old(h).heap@ == final(h).heap@
+    }),
+{
+    proof {
+        let (fs, bytes, files, id, p) = site;
+        render::flow::follow(p, fs, bytes, files, id, 38, 39);
+        render::flow::follow(p, fs, bytes, files, id, 39, 40);
+        render::flow::follow(p, fs, bytes, files, id, 40, 41);
+        render::flow::follow(p, fs, bytes, files, id, 41, 42);
+        render::flow::follow(p, fs, bytes, files, id, 42, 4);
+        assert forall |pc: int| 38 <= pc <= 42 implies #[trigger] p.emit[pc] by {
+            assert(p.at[pc].live);
+            render::flow::emitted(p, fs, bytes, files, id, pc);
+            ordinary_guard_statement(p, fs, bytes, files, id, pc);
+        }
+    }
+    let _ = h.p(stop);
+    let ghost read = *h;
+    let _ = h.p(1);
+    let ghost one = *h;
+    let _ = h.op(0);
+    let ghost added = *h;
+    proof {
+        assert(one.stack@ =~= seq![stop, 1u64]);
+        assert(word_result(0, stop, 1, added.stack@.last()));
+        assert((stop as int + 1) % 0x10000000000000000 == stop as int + 1);
+    }
+    *cursor = h.take();
+    let ghost states = seq![read, one, added, *h];
+    Ghost(states)
+}
+
 // The local has already been selected by the decoded Get(0). The
 // native operations use that same handle and the exact literal bytes.
 #[verifier::spinoff_prover]

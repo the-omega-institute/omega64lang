@@ -4179,6 +4179,80 @@ fn ordinary_empty_skip_model(
     Ghost((turns, answers, extended))
 }
 
+
+// Continue after the empty-table branch with its receiver, segment and locals.
+#[verifier::spinoff_prover]
+fn ordinary_parse_advance_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, stop: ReplayWord,
+    cursor: &mut u64, compiler: &[u8], Ghost(fs): Ghost<Seq<procedure::Function>>,
+    Ghost(files): Ghost<render::Output>, Ghost(p): Ghost<render::Positions>,
+    Ghost(sites): Ghost<OrdinaryParseSites>, Ghost(w): Ghost<Seq<ModeMachine>>,
+    Ghost(o): Ghost<Seq<crate::front_guard::ModeAnswer>>, Ghost(path): Ghost<crate::front_guard::DrivePath>,
+) -> (out: (ReplayWord, Ghost<(Seq<ModeMachine>, Seq<crate::front_guard::ModeAnswer>,
+    crate::front_guard::DrivePath)>))
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        fs[sites.parse as int].code@.len() <= usize::MAX,
+        p.located(fs, compiler@, sites.parse, files) && p.at[38].live,
+        w.len() == 179 && o.len() == 178 && path.v.len() == 179,
+        crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, 178),
+        crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path),
+        ({
+            let a = w[178];
+            &&& a.id == sites.parse && a.vm.frame.pc == 38 && a.vm.frame.base == 0
+            &&& a.vm.stack.len() == 0 && a.slots.len() == 8
+            &&& a.slots[5] == stop && a.slots[3].value == *old(cursor) && stop.value < u64::MAX
+            &&& a.vm.fuel == old(h).fuel && a.heap.words() == old(h).heap@
+            &&& *old(segment) == a.segment && expansion::sourced(old(segment), stop)
+        }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@.len() == 0 && old(h).fuel >= 7,
+        old(segment).shaped() && old(segment).nodes().len() + 1 <= crate::audit_rules::K5_ROWS,
+    ensures ({
+        let (current, view) = out;
+        let (turns, answers, extended) = view@;
+        let a = w[178];
+        let b = turns[182];
+        let c = turns[183];
+        &&& turns.len() == 184 && answers.len() == 183 && turns.take(179) == w && answers.take(178) == o
+        &&& extended.v.len() == 184 && extended.seg.len() == 184
+        &&& extended.v.take(179) == path.v && extended.seg.take(179) == path.seg
+        &&& extended.start == path.start && extended.budget == path.budget
+        &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, 183)
+        &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, extended)
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 42, ..a.vm.frame })
+        &&& c.vm.frame == (crate::control::ReplayFrame { pc: 4, ..a.vm.frame })
+        &&& b.slots == a.slots.update(3, current) && c.slots == b.slots
+        &&& b.vm.stack.len() == 0 && c.vm.stack == b.vm.stack
+        &&& b.heap == a.heap && c.heap == b.heap && c.files == a.files && c.callers == a.callers
+        &&& c.id == a.id && c.vm.fuel == b.vm.fuel && c.vm.fuel == final(h).fuel
+        &&& extended.v[182].heaps == path.v.last().heaps && extended.v[183].heaps == path.v.last().heaps
+        &&& extended.seg[182] == *final(segment) && extended.seg[183] == *final(segment)
+        &&& c.segment == *final(segment) && final(segment).shaped()
+        &&& final(segment).nodes().len() == old(segment).nodes().len() + 1
+        &&& current == c.slots[3] && expansion::sourced(final(segment), current)
+        &&& current == expansion::tagged(final(segment).number(), final(segment).nodes().len() - 1, *final(cursor))
+        &&& current.value == *final(cursor) && current.value as int == stop.value as int + 1
+        &&& final(h).fuel + 7 == old(h).fuel && final(h).stack@.len() == 0 && final(h).fault == 0
+        &&& old(h).env(final(h)) && old(h).heap@ == final(h).heap@
+    }),
+{
+    proof {
+        crate::front_guard::ordinary_parse_advance_code(fs, sites.parse, sites.line, sites.fields, sites.row);
+    }
+    let Ghost(states) = binary::ordinary_parse_advance_read(h, stop.value, cursor,
+        Ghost((fs, compiler@, files, sites.parse, p)));
+    let ghost initial = *segment;
+    let add = expansion::Expansion::Numeric(0, stop, ReplayWord { value: 1, origin: None });
+    let receipt = segment.expand(add);
+    proof { ordinary_guard_unsealed_rows(&initial, segment, add, receipt); }
+    let word = receipt.unwrap().1.unwrap();
+    let ghost steps = Seq::new(states.len(), |i: int| (states[i].stack@, states[i].fuel));
+    let ghost (turns, answers, extended) = crate::front_guard::ordinary_parse_advance_path(
+        fs, compiler@, sites.parse, sites.line, sites.fields, sites.row, w, o, path, steps, *segment, word);
+    proof { assert(expansion::sourced(segment, word.0)); }
+    (word.0, Ghost((turns, answers, extended)))
+}
 }
 
 // The host supplies the decoded second argument after a successful read.

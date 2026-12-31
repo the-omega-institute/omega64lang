@@ -80773,6 +80773,7 @@ pub(crate) use mode_launch::{
     ordinary_parse_line_enter,
     ordinary_line_lf_code, ordinary_line_lf_finish, ordinary_zero_fields_code, ordinary_zero_fields_finish,
     ordinary_zero_fields_scan, ordinary_empty_skip_code, ordinary_empty_skip_path,
+    ordinary_parse_advance_code, ordinary_parse_advance_path,
 };
 #[cfg(verus_keep_ghost)]
 pub(crate) use replay_link::{ModeAnswer, ModeMachine};
