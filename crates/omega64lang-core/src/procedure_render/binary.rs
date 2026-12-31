@@ -3436,6 +3436,80 @@ pub(super) fn ordinary_operation_call_enter(
     out
 }
 
+// Measure the original lookup's first branch on the active child receiver.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_lookup_first_branch_read(
+    h: &mut H, word: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions)>,
+) -> (out: ((u64, bool), Ghost<Seq<(Seq<u64>, u64)>>))
+    requires ({
+        let (fs, bytes, files, row, lookup, p) = site;
+        &&& lookup < row < fs.len() && 17 < fs[row as int].code@.len()
+        &&& fs[row as int].code@[17].kind == Kind::Call(lookup)
+        &&& crate::front_guard::lookup_body(fs, row) && procedure::valid_program(fs, PRIMITIVES@)
+        &&& p.located(fs, bytes, lookup, files) && p.at[0].live
+    }),
+    old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+    old(h).stack@.len() == 0 && old(h).fuel >= 12,
+    old(h).valid(word) && !crate::buffer_rules::is_stream_spec(0, word),
+    ensures ({
+        let ((length, short), observed) = out;
+        let steps = observed@;
+        let fuel = old(h).fuel;
+        &&& length == old(h).heap@[word as int]@.len() && short == (length < 2)
+        &&& steps.len() == 7
+        &&& steps[0].0 == seq![word] && steps[0].1+1 == fuel
+        &&& steps[1].0 == seq![length] && steps[1].1+4 == fuel
+        &&& steps[2].0.len() == 0 && steps[2].1+5 == fuel
+        &&& steps[3].0 == seq![length] && steps[3].1+6 == fuel
+        &&& steps[4].0 == seq![length, 2u64] && steps[4].1+7 == fuel
+        &&& steps[5].0 == seq![short as u64] && steps[5].1+11 == fuel
+        &&& steps[6] == (final(h).stack@, final(h).fuel)
+        &&& final(h).stack@.len() == 0 && final(h).fuel+12 == fuel
+        &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0
+        &&& site.5.at[if short { 7int } else { 10 }].live
+    }),
+{
+    proof {
+        let (fs, bytes, files, row, lookup, p) = site;
+        crate::front_guard::ordinary_lookup_first_branch_code(fs, row, lookup);
+        render::flow::follow(p, fs, bytes, files, lookup, 0, 1);
+        render::flow::follow(p, fs, bytes, files, lookup, 1, 2);
+        render::flow::follow(p, fs, bytes, files, lookup, 2, 3);
+        render::flow::follow(p, fs, bytes, files, lookup, 3, 4);
+        render::flow::follow(p, fs, bytes, files, lookup, 4, 5);
+        render::flow::follow(p, fs, bytes, files, lookup, 5, 6);
+        render::flow::follow(p, fs, bytes, files, lookup, 6, 7);
+        render::flow::follow(p, fs, bytes, files, lookup, 6, 10);
+        assert forall |pc: int| 0 <= pc <= 6 implies #[trigger] p.emit[pc] by {
+            assert(pc == 0 || pc == 1 || pc == 2 || pc == 3 || pc == 4 || pc == 5 || pc == 6);
+            render::flow::emitted(p, fs, bytes, files, lookup, pc);
+            ordinary_guard_statement(p, fs, bytes, files, lookup, pc);
+        }
+        crate::audit_rules::numeric_row(11);
+        crate::buffer_rules::byte_units();
+    }
+    let _ = h.p(word);
+    let ghost loaded = (h.stack@, h.fuel);
+    proof {
+        assert(h.ordinary_len_input());
+        assert(h.view_cells(word) == old(h).heap@[word as int]@);
+    }
+    let _ = h.op(13);
+    let ghost measured = (h.stack@, h.fuel);
+    let length = h.take();
+    let ghost stored = (h.stack@, h.fuel);
+    let _ = h.p(length);
+    let ghost size = (h.stack@, h.fuel);
+    let _ = h.p(2);
+    let ghost args = (h.stack@, h.fuel);
+    let _ = h.op(11);
+    let ghost test = (h.stack@, h.fuel);
+    let short = h.take() != 0;
+    let ghost steps = seq![loaded, measured, stored, size, args, test, (h.stack@, h.fuel)];
+    ((length, short), Ghost(steps))
+}
+
 // The four emitted statements update the cursor on the current receiver.
 // The closing brace has no H operation, including no tick.
 #[verifier::spinoff_prover]
