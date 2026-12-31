@@ -1490,6 +1490,28 @@ proof fn ordinary_buffer_finish(
     (heaps.push(next), moved())
 }
 
+// The existing field source check fixes the nonempty outer comment test.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_field_comment_code(
+    fs: Seq<Function>, parse: usize, line: usize, fields: usize, row: usize,
+)
+    requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
+    ensures ({
+        let c = fs[fields as int].code@;
+        &&& fields < fs.len() && c.len() == 85 && crate::procedure::valid_function(fs, PRIMITIVES@, fields as int)
+        &&& c[17].kind == Kind::Op(7) && c[17].depth == 2
+        &&& c[18].kind == Kind::If(21) && c[18].depth == 1
+        &&& c[19].kind == Kind::Break(83) && c[19].depth == 0
+    }),
+{
+    reveal(field_sites);
+    reveal(scan_steps);
+    let id = fields as int;
+    crate::audit_rules::numeric_row(7);
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 17, false, 2, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 18, true, 1, 0);
+}
+
 // The completed ordinary slice supplies the actual receiver's stack,
 // remaining fuel, and copied heap.
 #[verifier::spinoff_prover]
@@ -3575,7 +3597,7 @@ proof fn ordinary_parse_recorded_numeric(
     fs: Seq<Function>, bytes: Seq<u8>, a: ModeMachine, heaps: Seq<ReplayHeap>, n: usize,
     steps: (Seq<u64>, u64), next: ReplaySegment, recorded: (Option<crate::scalar_closure::Seal>, expansion::Written),
 ) -> (b: ModeMachine)
-    requires n == 0 || n == 10 || n == 11,
+    requires n == 0 || n == 7 || n == 10 || n == 11,
         a.id < fs.len(), a.vm.frame.pc + 1 < fs[a.id as int].code@.len() <= usize::MAX,
         fs[a.id as int].code@[a.vm.frame.pc as int].kind == Kind::Op(n),
         fs[a.id as int].code@[a.vm.frame.pc as int].depth == 2,
@@ -4996,7 +5018,7 @@ proof fn ordinary_line_break(
         a.vm.frame.pc < target < fs[a.id as int].code@.len() <= usize::MAX,
         fs[a.id as int].code@[a.vm.frame.pc as int].kind == Kind::Break(target),
         fs[a.id as int].code@[a.vm.frame.pc as int].depth == 0,
-        a.vm.frame.base == 0 && a.vm.stack.len() == 0 && a.vm.fuel > 0,
+        a.vm.frame.base == 0 && a.vm.stack.len() == 0,
         a.heap.kind() == 0 && a.segment.shaped(),
         heaps.len() > 0 && heaps.last().valid() && heaps.last().words() == a.heap.words(),
     ensures b == (ModeMachine { vm: b.vm, ..a }),
@@ -5301,6 +5323,144 @@ proof fn ordinary_line_project_record_at(
     reveal(mode_zero_parse_prefix);
     reveal(projected_launch);
     assert(path.v[i] == w[i].launch_point(path.v[i].heaps));
+}
+
+// Append Op7, the paid If and, on the comment arm, its zero-cost Break.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_field_comment_path(
+    fs: Seq<Function>, bytes: Seq<u8>, parse: usize, line: usize, fields: usize, row: usize,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath,
+    measured: (Seq<u64>, u64), left: u64, middle: ReplaySegment, after: ReplaySegment,
+    meet: (Option<crate::scalar_closure::Seal>, expansion::Written),
+    test: (Option<crate::scalar_closure::Seal>, expansion::Written),
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
+        mode_zero_parse_prefix(fs, bytes, w, path),
+        ({
+            let a = w.last();
+            &&& a.id == fields && a.vm.frame.pc == 17 && a.vm.frame.base == 0
+            &&& a.vm.stack.len() == 2 && a.heap.kind() == 0 && a.segment.shaped()
+            &&& measured.1 + 4 == a.vm.fuel && left + 1 == measured.1
+            &&& measured.0 == seq![a.vm.stack[0].value & a.vm.stack[1].value]
+            &&& after.shaped()
+            &&& expansion::transition(&a.segment, &middle, crate::procedure::operands(7, a.vm.stack),
+                Ok((meet.0, Some(meet.1))))
+            &&& expansion::transition(&middle, &after, expansion::Expansion::Condition(meet.1.0),
+                Ok((test.0, Some(test.1))))
+        }),
+    ensures ({
+        let (turns, answers, extended) = out;
+        let a = w.last();
+        let b = turns.last();
+        let j = w.len()-1;
+        let v = extended.v;
+        let taken = meet.1.0.value != 0;
+        let n = if taken { 3int } else { 2int };
+        &&& taken == (measured.0[0] != 0)
+        &&& turns.len() == w.len()+n && answers.len() == o.len()+n
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
+        &&& extended.start == path.start && extended.budget == path.budget
+        &&& v.len() == turns.len() && extended.seg.len() == turns.len()
+        &&& v.take(w.len() as int) == path.v && extended.seg.take(w.len() as int) == path.seg
+        &&& b == (ModeMachine { vm: b.vm, segment: after, ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: if taken { 83 } else { 21 }, ..a.vm.frame })
+        &&& b.vm.stack.len() == 0 && b.vm.fuel == left
+        &&& turns[j+1].vm.frame.pc == 18 && turns[j+1].vm.stack == seq![meet.1.0]
+        &&& turns[j+1].vm.fuel == measured.1
+        &&& turns[j+2].vm.frame.pc == if taken { 19usize } else { 21usize }
+        &&& v.last().callers == path.v.last().callers && v.last().heaps == path.v.last().heaps
+        &&& extended.seg[j+1] == middle && extended.seg[j+2] == after && extended.seg.last() == after
+        &&& RowTrace::ordinary_operation(fs, bytes, v[j], v[j+1], extended.seg[j], middle)
+        &&& RowTrace::ordinary_operation(fs, bytes, v[j+1], v[j+2], middle, after)
+    }),
+{
+    ordinary_field_comment_code(fs, parse, line, fields, row);
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    let j = w.len()-1;
+    let a = w.last();
+    let heaps = path.v.last().heaps;
+    assert(crate::audit_rules::word_result(7, a.vm.stack[0].value, a.vm.stack[1].value, measured.0[0]));
+    let word = ordinary_parse_recorded_numeric(fs, bytes, a, heaps, 7, measured, middle, meet);
+    let branch = ordinary_parse_recorded_if(fs, bytes, word, heaps, 21, left as usize, after, test);
+    let taken = meet.1.0.value != 0;
+    let b = if taken { ordinary_line_break(fs, bytes, branch, heaps, 83) } else { branch };
+    let visit = if taken { seq![a, word, branch, b] } else { seq![a, word, branch] };
+    assert forall |i: int| 0 <= i < visit.len()-1 implies #[trigger] mode_turn(fs, bytes, visit[i], visit[i+1], moved()) by {
+        assert(visit[0] == a && visit[1] == word && visit[2] == branch);
+        if i == 2 { assert(taken && visit[3] == b); }
+    }
+    assert forall |i: int| 0 <= i < visit.len()-1 implies ({
+        let x = #[trigger] visit[i];
+        &&& x.callers == a.callers && x.id == fields && x.vm.frame.pc == 17+i
+        &&& projected_parse_kind(fs, bytes, x)
+        &&& projected_buffer_growth(fs[x.id as int].code@[x.vm.frame.pc as int].kind, x.vm.stack) == 0
+    }) by {
+        assert(visit[0] == a && visit[1] == word && visit[2] == branch);
+        if i == 2 { assert(taken); }
+    }
+    let (turns, answers, extended) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
+    assert(turns[j+1] == word && turns[j+2] == branch && turns.last() == b);
+    assert forall |i: int| j <= i < turns.len()-1 implies ({
+        let x = #[trigger] turns[i];
+        &&& x.id == fields && x.vm.frame.pc == 17+i-j
+    }) by {
+        assert(turns[i] == visit[i-j]);
+    }
+    ordinary_field_comment_projection(fs, bytes, turns, extended, path, fields, j, taken);
+    (turns, answers, extended)
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_field_comment_projection(
+    fs: Seq<Function>, bytes: Seq<u8>, turns: Seq<ModeMachine>, extended: DrivePath,
+    path: DrivePath, fields: usize, j: int, taken: bool,
+)
+    requires mode_zero_parse_prefix(fs, bytes, turns, extended),
+        120 <= j && path.v.len() == j+1 && extended.follows(path),
+        turns.len() == extended.v.len() == j+1+(if taken { 3int } else { 2int }),
+        fields < fs.len() && 21 < fs[fields as int].code@.len(),
+        fs[fields as int].code@[17].kind == Kind::Op(7)
+            && fs[fields as int].code@[18].kind == Kind::If(21)
+            && fs[fields as int].code@[19].kind == Kind::Break(83),
+        forall |i: int| j <= i < turns.len()-1 ==> ({
+            let x = #[trigger] turns[i];
+            &&& x.id == fields && x.vm.frame.pc == 17+i-j
+        }),
+        turns.last().callers == turns[j].callers,
+    ensures ({
+        let v = extended.v;
+        let s = extended.seg;
+        &&& v.last().heaps == path.v.last().heaps && v.last().callers == path.v.last().callers
+        &&& s[j+1] == turns[j+1].segment && s[j+2] == turns[j+2].segment && s.last() == turns.last().segment
+        &&& RowTrace::ordinary_operation(fs, bytes, v[j], v[j+1], s[j], s[j+1])
+        &&& RowTrace::ordinary_operation(fs, bytes, v[j+1], v[j+2], s[j+1], s[j+2])
+    }),
+{
+    reveal(mode_zero_parse_prefix);
+    reveal(projected_launch);
+    let v = extended.v;
+    let n = v.len()-1;
+    assert(v[j] == path.v.last());
+    assert(v[n] == turns[n].launch_point(v[n].heaps) && turns[n] == turns.last());
+    assert(v[j] == turns[j].launch_point(v[j].heaps));
+    assert forall |i: int| j <= i < n implies !buffer_kind((#[trigger] v[i]).active.kind(fs)) by {
+        assert(v[i] == turns[i].launch_point(v[i].heaps));
+        assert(turns[i].id == fields && turns[i].vm.frame.pc == 17+i-j);
+    }
+    ordinary_parse_count_history(fs, bytes, v, j, n);
+    ordinary_line_project_record_at(fs, bytes, turns, extended, j+1);
+    ordinary_line_project_record_at(fs, bytes, turns, extended, j+2);
+    ordinary_line_project_record_at(fs, bytes, turns, extended, n);
+    let s = extended.seg;
+    assert(s.last() == s[n]);
+    assert(RowTrace::ordinary_operation(fs, bytes, v[j], v[j+1], s[j], s[j+1]));
+    let k = j+1;
+    assert(v[k+1] == v[j+2] && s[k+1] == s[j+2]);
+    assert(RowTrace::ordinary_operation(fs, bytes, v[k], v[k+1], s[k], s[k+1]));
 }
 
 // Add the actual length guard without replacing the waiting parse frame.

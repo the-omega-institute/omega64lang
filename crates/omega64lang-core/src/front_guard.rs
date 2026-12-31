@@ -86831,7 +86831,7 @@ pub(crate) use mode_launch::{
     ordinary_zero_fields_scan, ordinary_zero_fields_scan_at, ordinary_empty_skip_code, ordinary_empty_skip_path,
     ordinary_parse_advance_code, ordinary_parse_advance_path,
     ordinary_repeat_guard_path,
-    ordinary_field_slice_edge,
+    ordinary_field_comment_code, ordinary_field_comment_path, ordinary_field_slice_edge,
 };
 #[cfg(verus_keep_ghost)]
 pub(crate) use replay_link::{ModeAnswer, ModeMachine};
