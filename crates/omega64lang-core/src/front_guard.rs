@@ -25924,6 +25924,19 @@ pub closed spec fn lookup_body(fs:Seq<Function>,row:usize) -> bool {
     &&& forall |p:int| 0 <= p < 50 ==> (#[trigger] f.code@[p]).kind == NAME_LOOKUP@[p]
 }
 
+pub(crate) proof fn ordinary_operation_call_site(fs: Seq<Function>, row: usize) -> (lookup: usize)
+    requires lookup_body(fs, row), operation_site(fs[row as int].code@),
+    ensures lookup < row < fs.len(),
+        18 < fs[row as int].code@.len(),
+        fs[row as int].code@[17].kind == Kind::Call(lookup),
+        fs[row as int].code@[18].kind == Kind::Local(Local::Set(6)),
+        fs[lookup as int].args == 3 && fs[lookup as int].slots == 6,
+{
+    reveal(lookup_body);
+    reveal(operation_site);
+    called_at(fs, row, 17)
+}
+
 pub closed spec fn lookup_index(fs:Seq<Function>,bytes:Seq<u8>,parse:usize) -> bool {
     let id = called_at(fs,parse,2);
     &&& id < parse < fs.len() && fs[parse as int].code@.len() > 2
@@ -88647,6 +88660,9 @@ pub(crate) use mode_launch::{
     ordinary_row_first_field_code, ordinary_row_first_field_start,
     ordinary_row_first_field_measurement, ordinary_row_first_field_path,
     ordinary_operation_call_path,
+    ordinary_lookup_first_branch_code, ordinary_lookup_first_branch_start,
+    ordinary_lookup_first_branch_measured, ordinary_lookup_first_branch_record,
+    ordinary_lookup_first_branch_path,
     ordinary_row_limit_code, ordinary_row_limit_start, ordinary_row_limit_measured,
     ordinary_row_limit_path,
     ordinary_parse_advance_code, ordinary_parse_advance_path,
