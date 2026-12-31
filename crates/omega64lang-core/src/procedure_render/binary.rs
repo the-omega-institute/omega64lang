@@ -2310,6 +2310,48 @@ pub(super) fn ordinary_fields_head_read(
     ([source, start, stop, comments], table, done, Ghost(states))
 }
 
+// The field scan returns by pushing its own table. Finish only restores the caller.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_fields_final_get(
+    h: &mut H, table: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions)>,
+)
+    requires ({
+        let (fs, bytes, files, parse, fields, caller, child) = site;
+        &&& fields < parse < fs.len() && procedure::valid_program(fs, PRIMITIVES@)
+        &&& 26 < fs[parse as int].code@.len() && fs[parse as int].code@[25].kind == Kind::Call(fields)
+        &&& 84 < fs[fields as int].code@.len()
+        &&& fs[fields as int].code@[83].kind == Kind::Local(crate::control::Local::Get(4))
+        &&& fs[fields as int].code@[84].kind == Kind::Finish
+        &&& caller.located(fs, bytes, parse, files) && caller.at[25].live
+        &&& child.located(fs, bytes, fields, files) && child.at[83].live
+    }),
+    old(h).fault == 0 && old(h).stack@.len() == 0 && old(h).fuel > 0,
+    ensures ({
+        let (fs, bytes, files, parse, fields, caller, child) = site;
+        &&& caller.at[26].live && caller.emit[25] && child.at[84].live && child.emit[83] && child.emit[84]
+        &&& files.rust.subrange(child.at[83].out.rust.len() as int, child.at[84].out.rust.len() as int)
+            == statement::rust_line(fs[fields as int].code@[83], bytes, true)
+        &&& files.rust.subrange(child.at[84].out.rust.len() as int, child.at[85].out.rust.len() as int)
+            == statement::rust_line(fs[fields as int].code@[84], bytes, true)
+        &&& final(h).stack@ == seq![table] && final(h).fault == 0 && final(h).fuel + 1 == old(h).fuel
+        &&& old(h).env(final(h)) && final(h).heap == old(h).heap && final(h).heap@ == old(h).heap@
+    }),
+{
+    proof {
+        let (fs, bytes, files, parse, fields, caller, child) = site;
+        render::flow::follow(caller, fs, bytes, files, parse, 25, 26);
+        render::flow::emitted(caller, fs, bytes, files, parse, 25);
+        ordinary_guard_statement(caller, fs, bytes, files, parse, 25);
+        render::flow::follow(child, fs, bytes, files, fields, 83, 84);
+        render::flow::emitted(child, fs, bytes, files, fields, 83);
+        render::flow::emitted(child, fs, bytes, files, fields, 84);
+        ordinary_guard_statement(child, fs, bytes, files, fields, 83);
+        ordinary_guard_statement(child, fs, bytes, files, fields, 84);
+    }
+    let _ = h.p(table);
+}
+
 // The empty field call continues from the same guard through its original return.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_zero_fields_read_at(

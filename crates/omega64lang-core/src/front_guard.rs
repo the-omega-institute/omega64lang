@@ -87106,6 +87106,7 @@ pub(crate) use mode_launch::{
     ordinary_fields_return_site, ordinary_observed_fields_path,
     ordinary_zero_fields_machine, ordinary_zero_fields_observation, ordinary_zero_fields_path,
     ordinary_nonempty_fields_machine, ordinary_nonempty_fields_steps, ordinary_fields_head_record, ordinary_nonempty_fields_path,
+    ordinary_fields_resume_start, ordinary_fields_resume_path,
     ordinary_zero_fields_scan, ordinary_zero_fields_scan_at, ordinary_empty_skip_code, ordinary_empty_skip_path,
     ordinary_parse_advance_code, ordinary_parse_advance_path,
     ordinary_repeat_guard_path,
