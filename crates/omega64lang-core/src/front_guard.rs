@@ -8937,6 +8937,47 @@ pub struct FieldEntry {
 }
 
 impl FieldEntry {
+    pub(crate) open spec fn ordinary_call_site(v: Seq<RowPoint>, j: int, parse: usize, scan: LineScan) -> bool {
+        let a = v[j];
+        let p = a.active;
+        &&& 7 <= j && j+4 < v.len() && p.id == parse && p.vm.frame.pc == 25
+        &&& a.heaps.len() > 0 && a.heaps.last().valid()
+        &&& scan.end == v[j-7].active && scan.end.slots.len() == 2
+        &&& p.slots.len() == 8 && p.vm.stack.len() == p.vm.frame.base+4
+        &&& p.vm.stack.skip(p.vm.frame.base as int)
+            == seq![p.slots[0], p.slots[3], scan.end.slots[1], expansion::lit(1)]
+    }
+
+    pub(crate) open spec fn ordinary_observation(
+        fs: Seq<Function>, v: Seq<RowPoint>, j: int, fields: usize, scan: LineScan,
+        entry: FieldEntry, before: ReplayHeap, first: RowPoint,
+    ) -> bool {
+        let caller = v[j];
+        let child = v[j+1];
+        let z = v[j+2].heaps.last();
+        let t = before.words().len() as u64;
+        let p = caller.active;
+        let arguments = seq![p.slots[0], p.slots[3], scan.end.slots[1], expansion::lit(1)];
+        &&& caller.call(fs, child) && child.active.id == fields
+        &&& entry.start == child.active && entry.store == v[j+2].active.vm
+        &&& entry.head == v[j+3].active && entry.first == v[j+4].active.vm
+        &&& entry.start.vm.frame.pc == 0 && entry.store.frame.pc == 1 && entry.head.vm.frame.pc == 2
+        &&& entry.store.stack == entry.start.vm.stack.push(expansion::lit(t))
+        &&& entry.start.slots == arguments + seq![expansion::lit(0), expansion::lit(0), expansion::lit(0)]
+        &&& before == caller.heaps.last() && before.valid() && z.valid()
+        &&& entry.steps(fs, fields, &before, &z, t)
+        &&& buffer_effect(Kind::Op(12), seq![], &before, &z, seq![], returned(t))
+        &&& before.added(&z, seq![]) && child.heaps == caller.heaps
+        &&& v[j+2].heaps == caller.heaps.push(z) && v[j+3].heaps == v[j+2].heaps
+        &&& v[j+4].heaps == v[j+2].heaps
+        &&& first == (RowPoint { heaps: seq![z], ..v[j+4] })
+        &&& first.active == (RowFrame { vm: entry.first, ..entry.head })
+        &&& first.active.slots == arguments + seq![expansion::lit(t), expansion::lit(0), expansion::lit(0)]
+        &&& first.active.slots.len() == 7 && first.active.slots[2] == scan.end.slots[1]
+        &&& first.active.vm.frame.pc == 3 && first.active.vm.fuel+8 == p.vm.fuel
+        &&& first.callers == caller.callers.push(p) && first.files == caller.files
+    }
+
     #[verifier::opaque]
     pub open spec fn steps(self, fs: Seq<Function>, id: usize,
         before: &ReplayHeap, next: &ReplayHeap, t: u64) -> bool {
@@ -46809,8 +46850,67 @@ impl RowTrace {
         assert(v[m].active.vm.fuel == v[m-1].active.vm.fuel);
     }
 
+    // Decode the allocation, Set and Loop from the same callee prefix.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_recover_field_entry(
+        fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, j: int, last: int, fields: usize,
+    ) -> (entry: FieldEntry)
+        requires vm_prefix(fs, bytes, v), 0 <= j <= last < v.len(),
+            j+3 <= last || matches!(v.index(last).active.kind(fs), Kind::Return | Kind::Finish),
+            fields < fs.len(), scan_steps(fs, fields), table_sites(fs[fields as int].code@),
+            ({
+                let a = v[j];
+                &&& a.active.id == fields && a.active.vm.frame.pc == 0
+                &&& a.active.slots.len() == 7 && a.active.vm.frame.base == a.active.vm.stack.len()
+                &&& a.heaps.len() > 0 && a.heaps.last().valid()
+            }),
+        ensures ({
+            let a = v[j];
+            let h = a.heaps.last();
+            let z = v[j+1].heaps.last();
+            let t = v[j+1].active.vm.stack.last().value;
+            &&& j+3 <= last && h.valid() && z.valid()
+            &&& entry == (FieldEntry { start: a.active, store: v[j+1].active.vm,
+                head: v[j+2].active, first: v[j+3].active.vm })
+            &&& entry.store.frame.pc == 1 && entry.head.vm.frame.pc == 2
+            &&& entry.store.stack == entry.start.vm.stack.push(arg(t))
+            &&& entry.steps(fs, fields, &h, &z, t)
+            &&& buffer_effect(Kind::Op(12), seq![], &h, &z, seq![], returned(t))
+            &&& t == h.words().len() && h.added(&z, seq![])
+            &&& v[j+1].heaps == a.heaps.push(z) && v[j+2].heaps == v[j+1].heaps
+            &&& v[j+3].heaps == v[j+1].heaps && v[j+3].callers == a.callers && v[j+3].files == a.files
+            &&& v[j+3].active == (RowFrame { vm: entry.first, ..entry.head })
+            &&& v[j+3].active.vm.frame.pc == 3 && v[j+3].active.slots == a.active.slots.update(4, arg(t))
+            &&& v[j+3].active.vm.fuel+4 == v[j].active.vm.fuel
+        }),
+    {
+        reveal(scan_steps);
+        reveal(table_sites);
+        let a = v[j];
+        let h = a.heaps.last();
+        assert(a.active.kind(fs) == Kind::Op(12));
+        assert(j < last);
+        Self::launch_vm_step(fs,bytes,v,j);
+        a.launch_vm_data(fs,bytes,v[j+1]);
+        let ready = a.dispatch_input(fs,v[j+1]);
+        assert(a.moved(fs,bytes,v[j+1],ready));
+        a.allocate_word(fs,bytes,v[j+1],ready);
+        a.launch_vm_buffer(fs,bytes,v[j+1],ready);
+        Self::ordinary_recover_local_edge(fs,bytes,v,j+1,last);
+        Self::ordinary_recover_control_edge(fs,bytes,v,j+2,last);
+        Self::launch_vm_step(fs,bytes,v,j+1);
+        Self::launch_vm_step(fs,bytes,v,j+2);
+        let entry = FieldEntry { start: a.active, store: v[j+1].active.vm,
+            head: v[j+2].active, first: v[j+3].active.vm };
+        reveal(FieldEntry::steps);
+        let z = v[j+1].heaps.last();
+        let t = v[j+1].active.vm.stack.last().value;
+        assert(entry.steps(fs,fields,&h,&z,t));
+        entry.replay(fs,fields,&h,&z,t);
+        entry
+    }
+
     /// Bind the field certificate's first heap to the actual allocation.
-    /// This follows the selected call and uses its already completed edges.
     #[verifier::spinoff_prover]
     pub proof fn ordinary_walk_field_entry(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
         cut:ParseLineCalls,line:usize,fields:usize,row:usize,end:int)
@@ -46833,29 +46933,45 @@ impl RowTrace {
         }),
     {
         field_progress::parse_calls(fs,v[cut.line].active.id,line,fields,row);
+        reveal(field_sites);
         reveal(scan_steps);
-        reveal(table_sites);
         let j = cut.fields+1;
-        let limit = cut.fields_back-1;
-        let a = v[j];
-        let h = a.heaps.last();
-        assert(matches!(v.index(limit).active.kind(fs),Kind::Return | Kind::Finish));
-        assert(a.active.kind(fs) == Kind::Op(12));
-        assert(j < limit);
-        Self::launch_vm_step(fs,bytes,v,j);
-        a.launch_vm_data(fs,bytes,v[j+1]);
-        let ready = a.dispatch_input(fs,v[j+1]);
-        assert(a.moved(fs,bytes,v[j+1],ready));
-        a.allocate_word(fs,bytes,v[j+1],ready);
-        a.launch_vm_buffer(fs,bytes,v[j+1],ready);
-        Self::parse_recover_line_local(fs,bytes,v,j+1,limit);
-        Self::parse_recover_line_control(fs,bytes,v,j+2,limit);
-        let entry = cut.field_entry(v);
-        reveal(FieldEntry::steps);
-        let z = v[j+1].heaps.last();
-        let t = v[j+1].active.vm.stack.last().value;
-        assert(entry.steps(fs,fields,&h,&z,t));
-        entry.replay(fs,fields,&h,&z,t);
+        let last = cut.fields_back-1;
+        assert(matches!(v.index(last).active.kind(fs),Kind::Return | Kind::Finish));
+        let entry = Self::ordinary_recover_field_entry(fs, bytes, v, j, last, fields);
+        assert(entry == cut.field_entry(v));
+    }
+
+    /// Bind the actual PC25 call before requiring any field visit or return.
+    #[verifier::spinoff_prover]
+    pub(crate) proof fn ordinary_field_entry_at(
+        fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+        parse: usize, line: usize, fields: usize, row: usize, j: int, scan: LineScan,
+    ) -> (out: (FieldEntry, ReplayHeap, RowPoint))
+        requires vm_prefix(fs, bytes, path.v), field_sites(fs, parse, line, fields, row),
+            FieldEntry::ordinary_call_site(path.v, j, parse, scan),
+        ensures FieldEntry::ordinary_observation(fs, path.v, j, fields, scan, out.0, out.1, out.2),
+    {
+        let v = path.v;
+        let caller = v[j];
+        let a = caller.active;
+        let child = v[j+1];
+        field_progress::parse_calls(fs, parse, line, fields, row);
+        reveal(field_sites);
+        reveal(scan_steps);
+        assert(a.kind(fs) == Kind::Call(fields));
+        Self::launch_vm_step(fs, bytes, v, j);
+        assert(caller.call(fs, child));
+        assert(child.active.vm.frame.base == a.vm.frame.base);
+        let args = a.vm.stack.skip(a.vm.frame.base as int);
+        let slots = args + seq![arg(0), arg(0), arg(0)];
+        assert(child.active.slots =~= slots);
+        let entry = Self::ordinary_recover_field_entry(fs, bytes, v, j+1, j+4, fields);
+        let before = caller.heaps.last();
+        let t = before.words().len() as u64;
+        let first = RowPoint { heaps: seq![v[j+2].heaps.last()], ..v[j+4] };
+        assert(first.active.slots =~= args + seq![arg(t), arg(0), arg(0)]);
+        (entry, before, first)
     }
 
     /// Reuse the completed internal scanner certificates at their original
@@ -87982,7 +88098,7 @@ pub(crate) use mode_launch::{
     ordinary_launch_tail_code, ordinary_launch_tail_render, ordinary_launch_tail_parse_code,
     ordinary_launch_tail_parse,
     ordinary_loaded_launch_path,
-    mode_zero_parse_prefix, ordinary_parse_init_code, ordinary_parse_init_set,
+    mode_zero_parse_prefix, ordinary_field_entry_at, ordinary_parse_init_code, ordinary_parse_init_set,
     ordinary_parse_init, ordinary_parse_init_edges, ordinary_parse_init_path,
     ordinary_parse_index_call, ordinary_parse_guard_code, ordinary_parse_guard_head,
     OrdinaryRecordedWrite, ordinary_parse_guard_test, ordinary_parse_guard_path,
