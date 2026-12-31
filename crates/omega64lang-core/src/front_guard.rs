@@ -29391,6 +29391,111 @@ impl RowTrace {
         &&& w.active.slots[6] == q[e].active.vm.stack.last()
     }
 
+    // Static #423 draft for the impl RowTrace beside name_query.
+    // The ordinary entry supplies an observed prefix and the f51 table witness.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_row_field_operands(
+        fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath, i: int, n: nat,
+    )
+        requires vm_prefix(fs, bytes, path.v), Self::ordinary_edges(fs, bytes, path.v, path.seg),
+            0 <= i && i+n < path.v.len(), n <= 4,
+            ({
+                let a = path.v[i].active;
+                &&& a.id < fs.len() && operation_site(fs[a.id as int].code@)
+                &&& a.vm.frame.pc == 12 && a.slots.len() >= 4
+            }),
+        ensures ({
+            let a = path.v[i];
+            let b = path.v[i+n];
+            let slots = a.active.slots;
+            let items = seq![slots[2], slots[3], slots[0], arg(0)];
+            &&& b.active.id == a.active.id && b.active.slots == slots
+            &&& b.active.vm.frame == (crate::control::ReplayFrame {
+                pc: (12+n) as usize, ..a.active.vm.frame
+            })
+            &&& b.active.vm.stack == a.active.vm.stack + items.take(n as int)
+            &&& b.active.vm.fuel+n == a.active.vm.fuel
+            &&& b.callers == a.callers && b.heaps == a.heaps && b.files == a.files
+            &&& path.seg[i+n] == path.seg[i]
+        }),
+        decreases n,
+    {
+        if n == 0 {
+            assert(ext_equal(path.v[i].active.vm.stack + Seq::<ReplayWord>::empty(),
+                path.v[i].active.vm.stack));
+        } else {
+            let j = i+n-1;
+            Self::ordinary_row_field_operands(fs, bytes, path, i, (n-1) as nat);
+            reveal(operation_site);
+            reveal(string_local);
+            let a = path.v[i];
+            let p = path.v[j];
+            let q = path.v[j+1];
+            let code = fs[a.active.id as int].code@;
+            let slots = a.active.slots;
+            let items = seq![slots[2], slots[3], slots[0], arg(0)];
+            let ops = seq![Local::Get(2), Local::Get(3), Local::Get(0), Local::Push(0)];
+            assert(n == 1 || n == 2 || n == 3 || n == 4);
+            assert(p.active.kind(fs) == Kind::Local(ops[n-1]));
+            assert(code[12+n-1].kind == p.active.kind(fs));
+            Self::launch_vm_step(fs, bytes, path.v, j);
+            p.launch_vm_data(fs, bytes, q);
+            assert(Self::ordinary_operation(fs, bytes, p, q, path.seg[j], path.seg[j+1]));
+            assert(q.active.vm.stack == p.active.vm.stack.push(items[n-1]));
+            assert(ext_equal(items.take((n-1) as int).push(items[n-1]), items.take(n as int)));
+            assert(ext_equal(q.active.vm.stack, a.active.vm.stack + items.take(n as int)));
+        }
+    }
+
+    // Stop at the pending operation_id call. The result word comes from this
+    // Op(14) on this heap, with the original names and index beneath it.
+    #[verifier::spinoff_prover]
+    pub(crate) proof fn ordinary_row_first_field(
+        fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath, i: int,
+    )
+        requires vm_prefix(fs, bytes, path.v), Self::ordinary_edges(fs, bytes, path.v, path.seg),
+            0 <= i && i+5 < path.v.len(),
+            ({
+                let a = path.v[i];
+                &&& a.active.id < fs.len() && operation_site(fs[a.active.id as int].code@)
+                &&& a.active.vm.frame.pc == 12 && a.active.slots.len() >= 4
+                &&& a.heaps.len() > 0
+            }),
+        ensures ({
+            let a = path.v[i];
+            let q = path.v[i+5];
+            let slots = a.active.slots;
+            let h = a.heaps.last();
+            let table = slots[0].value as int;
+            &&& 0 < table < h.words().len() && 0 < h.words()[table]@.len()
+            &&& q.active.id == a.active.id && q.active.slots == slots
+            &&& q.active.vm.frame == (crate::control::ReplayFrame { pc: 17, ..a.active.vm.frame })
+            &&& q.active.vm.stack == a.active.vm.stack.push(slots[2]).push(slots[3])
+                .push(ReplayWord { value: h.words()[table]@[0], origin: None })
+            &&& q.active.vm.fuel+8 == a.active.vm.fuel
+            &&& q.heaps == a.heaps.push(h) && q.callers == a.callers && q.files == a.files
+            &&& path.seg[i+5] == path.seg[i]
+        }),
+    {
+        Self::ordinary_row_field_operands(fs, bytes, path, i, 4);
+        reveal(operation_site);
+        let a = path.v[i];
+        let p = path.v[i+4];
+        let q = path.v[i+5];
+        let slots = a.active.slots;
+        let prefix = a.active.vm.stack.push(slots[2]).push(slots[3]);
+        assert(p.active.kind(fs) == Kind::Op(14));
+        assert(ext_equal(p.active.vm.stack, prefix.push(slots[0]).push(arg(0))));
+        Self::launch_vm_step(fs, bytes, path.v, i+4);
+        p.launch_vm_data(fs, bytes, q);
+        let ready = p.dispatch_input(fs, q);
+        assert(p.moved(fs, bytes, q, ready));
+        let read = RowTrace { points: seq![p, q], ready: seq![ready] };
+        assert(read.edge(fs, bytes, 0));
+        read.column_get(fs, bytes, 0, prefix, slots[0], arg(0));
+        assert(Self::ordinary_operation(fs, bytes, p, q, path.seg[i+4], path.seg[i+5]));
+    }
+
     #[verifier::spinoff_prover]
     proof fn name_query(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,i:int,h:int)
         requires self.parse_steps(fs,bytes,t),0 <= i < h < self.ready.len(),
