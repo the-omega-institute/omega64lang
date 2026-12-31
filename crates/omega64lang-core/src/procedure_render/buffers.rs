@@ -3892,6 +3892,85 @@ fn ordinary_first_lf_record(
     let ghost receipts = seq![end_eq, end_branch, lf_eq, lf_branch];
     Ghost((states, segments, receipts))
 }
+
+#[verifier::spinoff_prover]
+fn ordinary_first_lf_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(q): Ghost<render::Positions>,
+    Ghost(sites): Ghost<OrdinaryParseSites>,
+    Ghost(w): Ghost<Seq<ModeMachine>>, Ghost(o): Ghost<Seq<crate::front_guard::ModeAnswer>>,
+    Ghost(path): Ghost<crate::front_guard::DrivePath>,
+) -> (out: Ghost<(Seq<ModeMachine>, Seq<crate::front_guard::ModeAnswer>, crate::front_guard::DrivePath)>)
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        fs[sites.parse as int].code@.len() <= usize::MAX,
+        p.located(fs, compiler@, sites.parse, files) && p.at[19].live
+            && q.located(fs, compiler@, sites.line, files),
+        w.len() == 143 && o.len() == 142 && path.v.len() == 143,
+        crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, 142),
+        crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path),
+        RowTrace::ordinary_shallower(path.v, 122).index_of_first(true) == Some(2),
+        RowTrace::ordinary_shallower(path.v, 131).index_of_first(true) == Some(4),
+        ({
+            let a = w[142];
+            &&& a.id == sites.parse && a.vm.frame == (crate::control::ReplayFrame { pc: 19, base: 0, depth: 3 })
+            &&& values(a.vm.stack) == seq![1u64, 0] && a.vm.stack.len() == 2
+            &&& a.vm.stack[1] == expansion::lit(0) && a.vm.fuel == 499999768
+            &&& a.heap.kind() == 0 && a.heap.valid() && a.heap.size() == 44
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& *old(segment) == a.segment && a.segment.shaped()
+            &&& a.segment.nodes().len() + 16 <= crate::audit_rules::K5_ROWS
+        }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@ == seq![1u64, 0] && old(h).fuel == 499999768 && old(h).heap@.len() == 44,
+        0 < old(h).heap@[1]@.len() <= 524288 && old(h).heap@[1]@[0] == 10,
+    ensures ({
+        let (turns, answers, extended) = out@;
+        let v = extended.v;
+        let b = turns[158];
+        &&& turns.len() == 159 && answers.len() == 158 && turns.take(143) == w && answers.take(142) == o
+        &&& v.len() == 159 && v.take(143) == path.v && extended.seg.take(143) == path.seg
+        &&& extended.start == path.start && extended.budget == path.budget
+        &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, 158)
+        &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, extended)
+        &&& RowTrace::ordinary_prefix(fs, compiler@, v) && v[142].call(fs, v[143])
+        &&& v[157].resume(fs, v[158]) && RowTrace::ordinary_shallower(v, 143).index_of_first(true) == Some(15)
+        &&& RowTrace::ordinary_shallower(v, 122).index_of_first(true) == Some(2)
+        &&& RowTrace::ordinary_shallower(v, 131).index_of_first(true) == Some(4)
+        &&& b.id == sites.parse && b.vm.frame == (crate::control::ReplayFrame { pc: 20, base: 0, depth: 3 })
+        &&& b.vm.stack == seq![expansion::lit(0)] && b.vm.fuel == final(h).fuel && final(h).fuel == 499999742
+        &&& b.callers == w[142].callers && b.slots == w[142].slots && b.heap == w[142].heap
+        &&& b.segment == *final(segment) && b.segment.shaped()
+        &&& b.segment.nodes().len() == old(segment).nodes().len() + 16
+        &&& final(h).stack@ == seq![0u64] && final(h).fault == 0
+        &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@
+    }),
+{
+    let Ghost(view) = ordinary_first_lf_record(h, segment, compiler, Ghost(fs), Ghost(files),
+        Ghost(p), Ghost(q), Ghost(sites));
+    let ghost (states, segments, receipts) = view;
+    let ghost (entered, results, in_line) = crate::front_guard::ordinary_parse_line_enter(
+        fs, compiler@, sites.parse, sites.line, sites.fields, sites.row, w, o, path,
+        (states[0].stack@, states[0].fuel), values(w[142].vm.stack));
+    let ghost steps = Seq::new(states.len(), |i: int| (states[i].stack@, states[i].fuel));
+    proof {
+        let a = entered[143];
+        assert(entered[142] == w[142]);
+        assert(a.heap == w[142].heap && a.segment == w[142].segment);
+        assert(a.slots == w[142].vm.stack);
+        assert(steps[5] == (seq![0u64], 499999756u64) && steps[11] == (seq![1u64], 499999744u64));
+    }
+    let ghost (turns, answers, returned) = crate::front_guard::ordinary_line_lf_finish(
+        fs, compiler@, sites.parse, sites.line, sites.fields, sites.row,
+        entered, results, in_line, steps, segments, receipts);
+    proof {
+        assert(turns.take(143) =~= w && answers.take(142) =~= o);
+        assert(returned.v.take(143) =~= path.v && returned.seg.take(143) =~= path.seg);
+        assert(returned.v[142] == in_line.v[142] && returned.v[143] == in_line.v[143]);
+    }
+    Ghost((turns, answers, returned))
+}
 }
 
 // The host supplies the decoded second argument after a successful read.
