@@ -1594,6 +1594,66 @@ pub(super) fn ordinary_parse_test(
     (branch != 0, Ghost((lt, entered, read, zero, eq)))
 }
 
+// Count the first admitted line and prepare the original line_end arguments.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_parse_line_count(
+    h: &mut H, count: &mut u64, source: u64, cursor: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+) -> (out: Ghost<(H, H, H, H, H)>)
+    requires ({
+        let (fs, bytes, files, id, p) = site;
+        &&& id < fs.len() && procedure::valid_function(fs, PRIMITIVES@, id as int)
+        &&& 19 < fs[id as int].code@.len() && p.located(fs, bytes, id, files) && p.at[13].live
+        &&& fs[id as int].code@[13].kind == Kind::Local(crate::control::Local::Get(4))
+        &&& fs[id as int].code@[14].kind == Kind::Local(crate::control::Local::Push(1))
+        &&& fs[id as int].code@[15].kind == Kind::Op(0)
+        &&& fs[id as int].code@[16].kind == Kind::Local(crate::control::Local::Set(4))
+        &&& fs[id as int].code@[17].kind == Kind::Local(crate::control::Local::Get(0))
+        &&& fs[id as int].code@[18].kind == Kind::Local(crate::control::Local::Get(3))
+    }),
+    *old(count) == 0 && source == 1 && cursor == 0,
+    old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+    old(h).stack@.len() == 0 && old(h).fuel == 499999777,
+    ensures ({
+        let (read, one, added, stored, input) = out@;
+        &&& read.stack@ == seq![0u64] && read.fuel == 499999776
+        &&& one.stack@ == seq![0u64, 1u64] && one.fuel == 499999775
+        &&& added.stack@ == seq![1u64] && added.fuel == 499999771
+        &&& physical_binary(0, one.stack@, one.fuel, added.stack@, added.fuel, added.fault)
+        &&& stored.stack@.len() == 0 && stored.fuel == 499999770 && *final(count) == 1
+        &&& input.stack@ == seq![source] && input.fuel == 499999769
+        &&& final(h).stack@ == seq![source, cursor] && final(h).fuel == 499999768
+        &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0
+    }),
+{
+    proof {
+        let (fs, bytes, files, id, p) = site;
+        render::flow::follow(p, fs, bytes, files, id, 13, 14);
+        render::flow::follow(p, fs, bytes, files, id, 14, 15);
+        render::flow::follow(p, fs, bytes, files, id, 15, 16);
+        render::flow::follow(p, fs, bytes, files, id, 16, 17);
+        render::flow::follow(p, fs, bytes, files, id, 17, 18);
+        assert forall |pc: int| 13 <= pc <= 18 implies #[trigger] p.emit[pc] by {
+            assert(p.at[pc].live);
+            render::flow::emitted(p, fs, bytes, files, id, pc);
+            ordinary_guard_statement(p, fs, bytes, files, id, pc);
+        }
+    }
+    let _ = h.p(*count);
+    let ghost read = *h;
+    let _ = h.p(1);
+    let ghost one = *h;
+    let _ = h.op(0);
+    let ghost added = *h;
+    proof { assert(added.stack@ =~= seq![1u64]); }
+    *count = h.take();
+    let ghost stored = *h;
+    let _ = h.p(source);
+    let ghost input = *h;
+    let _ = h.p(cursor);
+    Ghost((read, one, added, stored, input))
+}
+
 // The local has already been selected by the decoded Get(0). The
 // native operations use that same handle and the exact literal bytes.
 #[verifier::spinoff_prover]
