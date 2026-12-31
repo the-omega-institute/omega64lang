@@ -3407,7 +3407,12 @@ pub(super) fn ordinary_field_slice(
         let count = s.last();
         &&& final(h).fault == 0 && final(h).fuel + 5 == old(h).fuel
         &&& final(h).stack@ == s.take(s.len()-3).push(heap.size() as u64)
+        &&& final(h).mode == old(h).mode && final(h).table == old(h).table
+        &&& final(h).memory + 8 * count == old(h).memory
         &&& next.valid() && next.balanced() && next.kind() == 0
+        &&& next.active() == heap.active() + count
+        &&& next.size() == heap.size()+1
+        &&& forall |i: int| 0 <= i < heap.size() ==> #[trigger] next.words()[i] == heap.words()[i]
         &&& next.words() == final(h).heap@ && next.free() == final(h).memory
         &&& heap.slice_effect(&next, src as int, start, count, Ok(heap.size() as usize))
     }),

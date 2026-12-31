@@ -4322,9 +4322,17 @@ pub(crate) proof fn ordinary_field_inner_skip_path(
     (turns, answers, extended, skip)
 }
 
-// The completed ordinary slice supplies the actual receiver's stack,
-// remaining fuel, and copied heap.
-#[verifier::spinoff_prover]
+pub(crate) open spec fn field_slice_argument_instructions(fs: Seq<Function>, fields: usize) -> bool {
+    let c = fs[fields as int].code@;
+    &&& fields < fs.len() && c.len() == 85
+    &&& c[66].kind == Kind::Local(Local::Get(4))
+    &&& c[67].kind == Kind::Local(Local::Get(0))
+    &&& c[68].kind == Kind::Local(Local::Get(6))
+    &&& c[69].kind == Kind::Local(Local::Get(1))
+    &&& c[70].kind == Kind::Local(Local::Get(6))
+    &&& c[71].kind == Kind::Op(1)
+}
+
 #[verifier::spinoff_prover]
 pub(crate) proof fn ordinary_field_slice_arguments_code(
     fs: Seq<Function>, parse: usize, line: usize, fields: usize, row: usize,
@@ -4332,15 +4340,12 @@ pub(crate) proof fn ordinary_field_slice_arguments_code(
     requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
     ensures ({
         let c = fs[fields as int].code@;
-        &&& fields < fs.len() && c.len() == 85
+        &&& field_slice_argument_instructions(fs, fields)
         &&& crate::procedure::valid_function(fs, PRIMITIVES@, fields as int)
-        &&& c[66].kind == Kind::Local(Local::Get(4)) && c[66].depth == 0
-        &&& c[67].kind == Kind::Local(Local::Get(0)) && c[67].depth == 1
-        &&& c[68].kind == Kind::Local(Local::Get(6)) && c[68].depth == 2
-        &&& c[69].kind == Kind::Local(Local::Get(1)) && c[69].depth == 3
-        &&& c[70].kind == Kind::Local(Local::Get(6)) && c[70].depth == 4
-        &&& c[71].kind == Kind::Op(1) && c[71].depth == 5
+        &&& c[66].depth == 0 && c[67].depth == 1 && c[68].depth == 2
+        &&& c[69].depth == 3 && c[70].depth == 4 && c[71].depth == 5
         &&& c[72].kind == Kind::Op(19) && c[72].depth == 4
+        &&& c[73].kind == Kind::Op(16) && c[73].depth == 2
     }),
 {
     ordinary_field_inner_guard_code(fs, parse, line, fields, row);
@@ -4354,6 +4359,8 @@ pub(crate) proof fn ordinary_field_slice_arguments_code(
     crate::procedure::next_depth(fs, PRIMITIVES@, id, 69, false, 0, 1);
     crate::procedure::next_depth(fs, PRIMITIVES@, id, 70, false, 0, 1);
     crate::procedure::next_depth(fs, PRIMITIVES@, id, 71, false, 2, 1);
+    crate::audit_rules::buffer_rows();
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 72, false, 3, 1);
 }
 
 pub(crate) open spec fn ordinary_field_slice_arguments_start(a: ModeMachine, fields: usize) -> bool {
@@ -4383,6 +4390,11 @@ proof fn ordinary_field_slice_arguments_turns(
         heaps.len() > 0 && heaps.last().valid() && heaps.last().words() == a.heap.words(),
         ordinary_space_numeric(a.segment, 1, a.slots[1], a.slots[6], minus),
     ensures ordinary_field_local_visit(fs, bytes, visit), visit.len() == 7 && visit[0] == a,
+        forall |i: int| 0 <= i < 7 ==> ({
+            let point = #[trigger] visit[i];
+            &&& point.id == fields && point.vm.frame.pc == 66+i
+            &&& point.slots == a.slots && point.callers == a.callers
+        }),
         ({
             let b = visit.last();
             &&& b == (ModeMachine { vm: b.vm, segment: minus.2, ..a })
@@ -4420,7 +4432,49 @@ proof fn ordinary_field_slice_arguments_turns(
         assert(visit[4] == cursor && visit[5] == args);
         assert(visit[i].id == fields && visit[i].vm.frame.pc == 66+i);
     }
+    assert forall |i: int| 0 <= i < 7 implies ({
+        let point = #[trigger] visit[i];
+        &&& point.id == fields && point.vm.frame.pc == 66+i
+        &&& point.slots == a.slots && point.callers == a.callers
+    }) by {
+        assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4 || i == 5 || i == 6);
+    }
     visit
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_field_slice_arguments_history(
+    fs: Seq<Function>, bytes: Seq<u8>, fields: usize, turns: Seq<ModeMachine>,
+    path: DrivePath, j: int,
+)
+    requires mode_zero_parse_prefix(fs, bytes, turns, path), 120 <= j,
+        j+7 == turns.len() == path.v.len(),
+        field_slice_argument_instructions(fs, fields),
+        forall |i: int| j <= i <= j+6 ==> ({
+            let point = #[trigger] turns[i];
+            &&& point.id == fields && point.vm.frame.pc == 66+i-j
+            &&& point.slots == turns[j].slots && point.callers == turns[j].callers
+        }),
+    ensures ordinary_field_write_span(path.v, fields, j, j+6),
+        path.v.last().heaps == path.v[j].heaps,
+{
+    reveal(mode_zero_parse_prefix);
+    reveal(projected_launch);
+    reveal(ModeMachine::launch_point);
+    let v = path.v;
+    assert forall |i: int| j <= i <= j+6 implies ({
+        let point = #[trigger] v[i];
+        &&& point.active.id == fields && point.active.vm.frame.pc == 66+i-j
+        &&& point.active.slots == v[j].active.slots && point.callers == v[j].callers
+    }) by {
+        assert(v[j] == turns[j].launch_point(v[j].heaps));
+        assert(v[i] == turns[i].launch_point(v[i].heaps));
+    }
+    assert forall |i: int| j <= i < j+6 implies !buffer_kind((#[trigger] v[i]).active.kind(fs)) by {
+        assert(v[i] == turns[i].launch_point(v[i].heaps));
+        assert(i == j || i == j+1 || i == j+2 || i == j+3 || i == j+4 || i == j+5);
+    }
+    ordinary_parse_count_history(fs, bytes, v, j, j+6);
 }
 
 #[verifier::spinoff_prover]
@@ -4445,6 +4499,8 @@ pub(crate) proof fn ordinary_field_slice_arguments_path(
         &&& extended.start == path.start && extended.budget == path.budget
         &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
         &&& extended.v.take(path.v.len() as int) == path.v && extended.seg.take(path.seg.len() as int) == path.seg
+        &&& ordinary_field_write_span(extended.v, fields, path.v.len()-1, extended.v.len()-1)
+        &&& extended.v.last().heaps == path.v.last().heaps
         &&& extended.seg.last() == minus.2
         &&& b == (ModeMachine { vm: b.vm, segment: minus.2, ..a })
         &&& b.vm.frame == (crate::control::ReplayFrame { pc: 72, ..a.vm.frame })
@@ -4463,6 +4519,21 @@ pub(crate) proof fn ordinary_field_slice_arguments_path(
     assert(turns[j] == visit.last() && turns.last() == turns[j]);
     ordinary_line_project_record_at(fs, bytes, turns, extended, j);
     assert(extended.seg.last() == extended.seg[j]);
+    let start = w.len()-1;
+    ordinary_field_slice_arguments_code(fs, parse, line, fields, row);
+    assert forall |i: int| start <= i <= j implies ({
+        let point = #[trigger] turns[i];
+        &&& point.id == fields && point.vm.frame.pc == 66+i-start
+        &&& point.slots == turns[start].slots && point.callers == turns[start].callers
+    }) by {
+        assert(0 <= i-start < visit.len() && j == start+6);
+        assert(turns.subrange(start, j+1)[i-start] == turns[i]);
+        assert(turns.subrange(start, j+1)[0] == turns[start]);
+        assert(visit[i-start].id == fields && visit[i-start].vm.frame.pc == 66+i-start);
+        assert(visit[i-start].slots == visit[0].slots && visit[i-start].callers == visit[0].callers);
+    }
+    ordinary_field_slice_arguments_history(fs, bytes, fields, turns, extended, start);
+    assert(extended.v[start] == path.v.last());
     (turns, answers, extended)
 }
 
@@ -4547,6 +4618,8 @@ pub(crate) proof fn ordinary_field_buffer_project(
         &&& extended.v.take(path.v.len() as int) == path.v && extended.seg.take(path.seg.len() as int) == path.seg
         &&& extended.v.last() == next.launch_point(extended.v.last().heaps)
         &&& extended.seg.last() == next.segment
+        &&& extended.v.last().heaps.last().used() <= path.v.last().heaps.last().used()
+            + (if w.last().vm.frame.pc == 72 { w.last().vm.stack.last().value as nat } else { 1nat })
     }),
 {
     ordinary_parse_path_heap(fs, bytes, w, path);
@@ -4561,10 +4634,12 @@ pub(crate) proof fn ordinary_field_buffer_project(
     ordinary_parse_keep_prefix(fs, bytes, turns, path);
     ordinary_parse_turn_at(fs, bytes, turns, answers, j, j+1);
     reveal(projected_launch);
+    reveal(ModeMachine::launch_point);
     let (v, seg) = mode_zero_parse_project_edge(fs, bytes, turns, answers, path.v, path.seg);
     let extended = DrivePath { v, seg, ..path };
     assert(mode_zero_parse_prefix(fs, bytes, turns, extended));
     assert(v.last() == v[j+1] && seg.last() == seg[j+1]);
+    assert(path.v.last() == a.launch_point(path.v.last().heaps));
     (turns, answers, extended)
 }
 
@@ -4664,7 +4739,6 @@ pub(crate) proof fn ordinary_field_count_code(
     let id = fields as int;
     crate::audit_rules::buffer_rows();
     crate::audit_rules::numeric_row(10);
-    crate::procedure::next_depth(fs, PRIMITIVES@, id, 72, false, 3, 1);
     crate::procedure::next_depth(fs, PRIMITIVES@, id, 73, false, 2, 0);
     crate::procedure::next_depth(fs, PRIMITIVES@, id, 74, false, 0, 1);
     crate::procedure::next_depth(fs, PRIMITIVES@, id, 75, false, 1, 1);
@@ -4979,7 +5053,7 @@ pub(crate) open spec fn ordinary_field_write_span(
     })
 }
 
-// The append adds one state in the original field frame.
+// A successful Slice or append adds one state in the original field frame.
 #[verifier::spinoff_prover]
 pub(crate) proof fn ordinary_field_write_extend(
     fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, path: DrivePath,
@@ -4988,19 +5062,20 @@ pub(crate) proof fn ordinary_field_write_extend(
     requires mode_zero_parse_prefix(fs, bytes, w, path),
         mode_zero_parse_prefix(fs, bytes, turns, extended),
         w.len() == path.v.len() && turns.len() == extended.v.len(),
-        ordinary_field_write_span(path.v, fields, j, j+7),
-        j+8 == path.v.len() && extended.v.len() == path.v.len()+1,
+        ordinary_field_write_span(path.v, fields, j, path.v.len()-1),
+        extended.v.len() == path.v.len()+1,
         extended.v.take(path.v.len() as int) == path.v,
-        turns.last().id == fields && turns.last().vm.frame.pc == 74,
+        turns.last().id == fields && turns.last().vm.frame.pc == 66+path.v.len()-j,
         turns.last().slots == w.last().slots && turns.last().callers == w.last().callers,
-    ensures ordinary_field_write_span(extended.v, fields, j, j+8),
+    ensures ordinary_field_write_span(extended.v, fields, j, path.v.len() as int),
 {
     let v = path.v;
     let end = extended.v;
     ordinary_parse_path_heap(fs, bytes, w, path);
     ordinary_parse_path_heap(fs, bytes, turns, extended);
     reveal(ModeMachine::launch_point);
-    assert(end[j+8].active.slots == v[j+7].active.slots && end[j+8].callers == v[j+7].callers);
+    let i = v.len()-1;
+    assert(end[i+1].active.slots == v[i].active.slots && end[i+1].callers == v[i].callers);
     assert forall |k: int| j <= k < v.len() implies #[trigger] end[k] == v[k] by {
         assert(end.take(v.len() as int)[k] == end[k]);
     }

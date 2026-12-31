@@ -5761,6 +5761,43 @@ proof fn ordinary_field_body_add_visit(
     }
 }
 
+// The real field-body entry is shared by the scan and its write consumer.
+spec fn ordinary_field_body_ready(
+    h: &H, segment: &crate::scalar_closure::ReplaySegment, source: ReplayWord, start: ReplayWord,
+    stop: ReplayWord, comments: ReplayWord, bytes: Seq<u8>, bound: int,
+    fs: Seq<procedure::Function>, files: render::Output, p: render::Positions, q: render::Positions,
+    sites: OrdinaryParseSites, trace: OrdinaryLineTrace, initial: RowPoint,
+) -> bool {
+    &&& crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row)
+    &&& procedure::valid_program(fs, procedure::PRIMITIVES@)
+    &&& p.located(fs, bytes, sites.fields, files) && p.at[33].live
+        && q.located(fs, bytes, crate::front_guard::ordinary_field_space_id(fs, sites.fields), files)
+    &&& ({
+        let (w, o, path) = trace;
+        let a = w.last();
+        let raw = path.v.last();
+        let cells = h.view_cells(source.value);
+        &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+        &&& crate::front_guard::ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int)
+        &&& crate::front_guard::mode_zero_parse_prefix(fs, bytes, w, path)
+        &&& a.id == sites.fields && a.vm.frame == (crate::control::ReplayFrame { pc: 33, base: 0, depth: 4 })
+        &&& a.slots.len() == 7 && a.slots[0] == source && a.slots[1] == start && a.slots[2] == stop
+        &&& a.slots[3] == comments && a.vm.stack.len() == 0 && a.heap.handle(source.value as int)
+        &&& !crate::buffer_rules::is_stream_spec(0, source.value)
+        &&& start.value < bound <= stop.value <= cells.len() <= 524288
+        &&& forall |i: int| start.value <= i < bound ==> !ordinary_field_inner_stops(#[trigger] cells[i], comments.value)
+        &&& bound < stop.value ==> ordinary_field_inner_stops(cells[bound], comments.value)
+        &&& a.vm.fuel == h.fuel && a.heap.words() == h.heap@ && a.heap.free() == h.memory
+        &&& a.segment == *segment
+        &&& expansion::sourced(segment, start) && expansion::sourced(segment, stop)
+        &&& expansion::sourced(segment, comments)
+        &&& initial == (RowPoint { heaps: initial.heaps, ..raw })
+        &&& initial.heaps.len() > 0 && raw.heaps.len() > 0 && initial.heaps.last() == raw.heaps.last()
+    })
+    &&& h.mode == 0 && h.table == 0 && h.fault == 0 && h.stack@.len() == 0
+    &&& h.fuel >= 3 + 86*(bound-start.value) + (if bound == stop.value { 7int } else { 78int })
+}
+
 // Run the inner loop until its actual terminating visit, then fold exactly
 // the visits observed on this receiver.
 #[verifier::spinoff_prover]
@@ -5772,35 +5809,8 @@ fn ordinary_field_body_model(
     Ghost(trace): Ghost<OrdinaryLineTrace>, Ghost(initial): Ghost<RowPoint>,
 ) -> (out: Result<(ReplayWord, Ghost<(OrdinaryLineTrace, crate::front_guard::FieldBody)>),
     crate::scalar_closure::SealFault>)
-    requires
-        crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
-        procedure::valid_program(fs, procedure::PRIMITIVES@),
-        p.located(fs, compiler@, sites.fields, files) && p.at[33].live
-            && q.located(fs, compiler@, crate::front_guard::ordinary_field_space_id(fs, sites.fields), files),
-        ({
-            let (w, o, path) = trace;
-            let a = w.last();
-            let raw = path.v.last();
-            let cells = old(h).view_cells(source.value);
-            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
-            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
-            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
-            &&& a.id == sites.fields && a.vm.frame == (crate::control::ReplayFrame { pc: 33, base: 0, depth: 4 })
-            &&& a.slots.len() == 7 && a.slots[0] == source && a.slots[1] == start && a.slots[2] == stop
-            &&& a.slots[3] == comments && a.vm.stack.len() == 0 && a.heap.handle(source.value as int)
-            &&& !crate::buffer_rules::is_stream_spec(0, source.value)
-            &&& start.value < bound <= stop.value <= cells.len() <= 524288
-            &&& forall |i: int| start.value <= i < bound ==> !ordinary_field_inner_stops(#[trigger] cells[i], comments.value)
-            &&& bound < stop.value ==> ordinary_field_inner_stops(cells[bound], comments.value)
-            &&& a.vm.fuel == old(h).fuel && a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
-            &&& a.segment == *old(segment)
-            &&& expansion::sourced(old(segment), start) && expansion::sourced(old(segment), stop)
-            &&& expansion::sourced(old(segment), comments)
-            &&& initial == (RowPoint { heaps: initial.heaps, ..raw })
-            &&& initial.heaps.len() > 0 && raw.heaps.len() > 0 && initial.heaps.last() == raw.heaps.last()
-        }),
-        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0 && old(h).stack@.len() == 0,
-        old(h).fuel >= 3 + 86*(bound-start.value) + (if bound == stop.value { 7int } else { 78int }),
+    requires ordinary_field_body_ready(old(h), old(segment), source, start, stop, comments, compiler@,
+        bound, fs, files, p, q, sites, trace, initial),
     ensures
         old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0 && final(segment).shaped(),
         forall |word: ReplayWord| #[trigger] expansion::sourced(old(segment), word)
@@ -6057,6 +6067,8 @@ fn ordinary_field_slice_arguments_model(
             &&& b.vm.stack == seq![table, source, start, word] && values(b.vm.stack) == final(h).stack@
             &&& b.vm.fuel == final(h).fuel && extended.seg.last() == *final(segment)
             &&& word.value as int == cursor.value as int-start.value && expansion::sourced(final(segment), word)
+            &&& crate::front_guard::ordinary_field_write_span(extended.v, sites.fields, trace.2.v.len()-1, extended.v.len()-1)
+            &&& extended.v.last().heaps == trace.2.v.last().heaps
             &&& p.at[72].live
         }),
 {
@@ -6131,7 +6143,13 @@ fn ordinary_field_slice_model(
             stack[stack.len()-2].value, stack.last().value, Ok(a.heap.size() as usize))
         &&& values(b.vm.stack) == final(h).stack@ && b.vm.fuel == final(h).fuel
         &&& final(h).fuel + 5 == old(h).fuel && final(h).fault == 0
+        &&& final(h).mode == old(h).mode && final(h).table == old(h).table
+        &&& final(h).memory + 8 * stack.last().value == old(h).memory
         &&& b.heap.valid() && b.heap.balanced() && b.heap.kind() == 0
+        &&& b.heap.active() == a.heap.active() + stack.last().value
+        &&& b.heap.size() == a.heap.size()+1
+        &&& forall |i: int| 0 <= i < a.heap.size() ==> #[trigger] b.heap.words()[i] == a.heap.words()[i]
+        &&& extended.v.last().heaps.last().used() <= trace.2.v.last().heaps.last().used() + stack.last().value
         &&& b.heap.words() == final(h).heap@ && b.heap.free() == final(h).memory
         &&& site.2.at[73].live
     }),
@@ -6426,10 +6444,13 @@ fn ordinary_field_commit_model(
             &&& ordinary_line_extends(trace, next)
             &&& crate::front_guard::ordinary_after_second_mode(site.0, compiler@, next.0, next.1, 5, next.1.len() as int)
             &&& crate::front_guard::mode_zero_parse_prefix(site.0, compiler@, next.0, next.2)
-            &&& next.2.v.len() == next.0.len() && next.2.seg.last() == *final(segment)
+            &&& next.0.len() == next.1.len()+1 && next.2.v.len() == next.0.len()
+            &&& next.2.seg.len() == next.0.len() && next.2.seg.last() == *final(segment)
             &&& append.steps(site.0, sites.fields) && count.steps(site.0, sites.fields)
             &&& append.start == v[v.len()-8] && append.next == next.2.v[v.len() as int]
             &&& count.start == append.next
+            &&& count.next == (RowPoint { heaps: append.next.heaps, ..next.2.v.last() })
+            &&& site.2.at[if full { 83int } else { 3int }].live
             &&& next.0.last().vm.frame == (crate::control::ReplayFrame { pc: if full { 83 } else { 3 }, ..a.vm.frame })
             &&& next.0.last().vm.fuel == final(h).fuel && next.0.last().heap.words() == final(h).heap@
             &&& final(h).fuel + (if full { 13int } else { 14int }) == old(h).fuel
@@ -6466,6 +6487,188 @@ fn ordinary_field_commit_model(
         assert(end.last() == next.2.v[v.len() as int]);
     }
     Ok((full, Ghost((next, append, count))))
+}
+
+// Copy the token into a new handle, append it to this field table, and
+// count that table on the same receiver and replay path.
+#[verifier::spinoff_prover]
+fn ordinary_field_token_commit_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment,
+    table: ReplayWord, source: ReplayWord, start: ReplayWord, cursor: ReplayWord, compiler: &[u8],
+    Ghost(site): Ghost<(Seq<procedure::Function>, render::Output, render::Positions)>,
+    Ghost(sites): Ghost<OrdinaryParseSites>, Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<(bool, Ghost<(OrdinaryLineTrace, crate::front_guard::FieldAppend,
+    crate::front_guard::FieldCount)>), crate::scalar_closure::SealFault>)
+    requires ({
+        let (fs, files, p) = site;
+        let (w, o, path) = trace;
+        let a = w.last();
+        let cells = old(h).heap@[table.value as int]@.len();
+        let amount = cursor.value as int-start.value;
+        &&& crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row)
+        &&& procedure::valid_program(fs, procedure::PRIMITIVES@)
+        &&& fs[sites.parse as int].code@.len() <= usize::MAX
+        &&& p.located(fs, compiler@, sites.fields, files) && p.at[66].live
+        &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+        &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+        &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+        &&& crate::front_guard::ordinary_field_slice_arguments_start(a, sites.fields)
+        &&& a.slots[4] == table && a.slots[0] == source && a.slots[6] == start && a.slots[1] == cursor
+        &&& a.vm.fuel == old(h).fuel && a.heap.balanced()
+        &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+        &&& a.segment == *old(segment) && a.segment.shaped()
+        &&& old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0 && old(h).stack@.len() == 0
+        &&& 6 <= a.heap.size() <= 2_000_000
+        &&& a.heap.handle(source.value as int) && a.heap.handle(table.value as int)
+        &&& !crate::buffer_rules::is_stream_spec(0, source.value)
+        &&& !crate::buffer_rules::is_stream_spec(0, table.value)
+        &&& start.value <= cursor.value <= old(h).heap@[source.value as int]@.len() <= 524288
+        &&& cells < 524288
+        &&& a.heap.active() + amount + 1 <= 32_000_000
+        &&& path.v.last().heaps.last().used() + amount + 1 <= crate::mode_transfer::quota()
+        &&& 8 * (amount+1) <= old(h).memory
+        &&& old(h).fuel >= if cells == 4 { 27u64 } else { 28u64 }
+    }),
+    ensures final(h).fault == 0 && final(segment).shaped(),
+        forall |word: ReplayWord| #[trigger] expansion::sourced(old(segment), word)
+            ==> expansion::sourced(final(segment), word),
+        out.is_ok() ==> ({
+            let (full, evidence) = out.unwrap();
+            let (next, append, count) = evidence@;
+            let a = trace.0.last();
+            &&& full == (old(h).heap@[table.value as int]@.len() == 4)
+            &&& ordinary_line_extends(trace, next)
+            &&& crate::front_guard::ordinary_after_second_mode(site.0, compiler@, next.0, next.1, 5, next.1.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(site.0, compiler@, next.0, next.2)
+            &&& next.0.len() == next.1.len()+1 && next.2.v.len() == next.0.len()
+            &&& next.2.seg.last() == *final(segment)
+            &&& append.steps(site.0, sites.fields) && count.steps(site.0, sites.fields)
+            &&& append.start == trace.2.v.last() && count.start == append.next
+            &&& append.next == next.2.v[trace.2.v.len() as int+7]
+            &&& count.next == (RowPoint { heaps: append.next.heaps, ..next.2.v.last() })
+            &&& site.2.at[if full { 83int } else { 3int }].live
+            &&& next.0.last().vm.frame == (crate::control::ReplayFrame { pc: if full { 83 } else { 3 }, ..a.vm.frame })
+            &&& next.0.last().vm.fuel == final(h).fuel && next.0.last().heap.words() == final(h).heap@
+            &&& final(h).stack@.len() == 0
+            &&& final(h).fuel + (if full { 27int } else { 28int }) == old(h).fuel
+            &&& final(h).memory + 8 * (cursor.value as int-start.value+1) == old(h).memory
+        }),
+{
+    let ghost (fs, files, p) = site;
+    let ghost a = trace.0.last();
+    let ghost j = trace.2.v.len()-1;
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, trace.0, trace.2);
+        crate::front_guard::ordinary_field_slice_arguments_code(fs, sites.parse, sites.line, sites.fields, sites.row);
+    }
+    let (distance, Ghost(args)) = ordinary_field_slice_arguments_model(h, segment, table, source,
+        start, cursor, compiler, Ghost(fs), Ghost(files), Ghost(p), Ghost(sites), Ghost(trace))?;
+    let ghost middle = *segment;
+    proof {
+        assert(args.0.last().vm.stack == seq![table, source, start, distance]);
+        assert(h.stack@ =~= seq![table.value, source.value, start.value, distance.value]);
+        assert(h.ordinary_slice_input());
+    }
+    let Ghost(copied) = ordinary_field_slice_model(h, compiler, Ghost(site), Ghost(args));
+    proof {
+        ordinary_line_chain(trace, args, copied);
+        crate::front_guard::ordinary_field_write_extend(fs, compiler@, args.0, args.2,
+            copied.0, copied.2, sites.fields, j);
+        assert(copied.0.last().heap.words()[table.value as int] == a.heap.words()[table.value as int]);
+        assert(h.stack@ =~= seq![table.value, a.heap.size() as u64]);
+        assert(h.ordinary_word_append_input());
+        assert(fs[sites.fields as int].code@[73].kind == procedure::Kind::Op(16));
+        assert(fs[sites.fields as int].code@[73].depth == 2);
+        assert(ordinary_field_append_ready(h, compiler@, site, copied));
+    }
+    let result = ordinary_field_commit_model(h, segment, table, compiler, Ghost(site), Ghost(sites), Ghost(copied));
+    proof { ordinary_field_space_source_chain(*old(segment), middle, *segment); }
+    let (full, evidence) = result?;
+    proof {
+        let (next, append, _) = evidence@;
+        ordinary_line_chain(trace, copied, next);
+        assert(copied.2.v[j] == trace.2.v.last());
+        assert(append.start == copied.2.v[j]);
+        assert(next.0.len() == next.1.len()+1);
+        assert(append.next == next.2.v[copied.2.v.len() as int]);
+        assert(copied.2.v.len() == trace.2.v.len()+7);
+    }
+    Ok((full, evidence))
+}
+
+// Finish a nonempty field using the same receiver that read its bytes.
+#[verifier::spinoff_prover]
+fn ordinary_nonempty_field_commit_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, table: ReplayWord,
+    source: ReplayWord, start: ReplayWord, stop: ReplayWord, comments: ReplayWord, compiler: &[u8],
+    Ghost(bound): Ghost<int>, Ghost(site): Ghost<(Seq<procedure::Function>, render::Output, render::Positions)>,
+    Ghost(q): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>,
+    Ghost(trace): Ghost<OrdinaryLineTrace>, Ghost(initial): Ghost<RowPoint>,
+) -> (out: Result<(bool, Ghost<(OrdinaryLineTrace, crate::front_guard::FieldBody,
+    crate::front_guard::FieldAppend, crate::front_guard::FieldCount)>), crate::scalar_closure::SealFault>)
+    requires ({
+        let (fs, files, p) = site;
+        let a = trace.0.last();
+        let cells = a.heap.words()[table.value as int]@.len();
+        let amount = bound-start.value;
+        &&& ordinary_field_body_ready(old(h), old(segment), source, start, stop, comments, compiler@,
+            bound, fs, files, p, q, sites, trace, initial)
+        &&& fs[sites.parse as int].code@.len() <= usize::MAX
+        &&& a.slots[4] == table && a.heap.handle(table.value as int)
+        &&& !crate::buffer_rules::is_stream_spec(0, table.value)
+        &&& a.heap.balanced() && 6 <= a.heap.size() <= 2_000_000
+        &&& cells < 524288 && a.heap.active() + amount + 1 <= 32_000_000
+        &&& initial.heaps.last().used() + amount + 1 <= crate::mode_transfer::quota()
+        &&& 8 * (amount+1) <= old(h).memory
+        &&& old(h).fuel >= 3 + 86*amount + (if bound == stop.value { 7int } else { 78int })
+            + (if cells == 4 { 27int } else { 28int })
+    }),
+    ensures final(h).fault == 0 && final(segment).shaped(),
+        forall |word: ReplayWord| #[trigger] expansion::sourced(old(segment), word)
+            ==> expansion::sourced(final(segment), word),
+        out.is_ok() ==> ({
+            let (full, evidence) = out.unwrap();
+            let (next, body, append, count) = evidence@;
+            let a = trace.0.last();
+            let amount = bound-start.value;
+            &&& ordinary_line_extends(trace, next)
+            &&& next.0.len() == next.1.len()+1 && next.2.v.len() == next.0.len()
+            &&& crate::front_guard::ordinary_after_second_mode(site.0, compiler@, next.0, next.1, 5, next.1.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(site.0, compiler@, next.0, next.2)
+            &&& next.2.seg.last() == *final(segment)
+            &&& body.steps(site.0, sites.fields, initial) && body.heads.last() == append.start
+            &&& append.steps(site.0, sites.fields) && count.steps(site.0, sites.fields) && count.start == append.next
+            &&& count.next == (RowPoint { heaps: count.next.heaps, ..next.2.v.last() })
+            &&& site.2.at[if full { 83int } else { 3int }].live
+            &&& full == (a.heap.words()[table.value as int]@.len() == 4)
+            &&& next.0.last().vm.frame == (crate::control::ReplayFrame { pc: if full { 83 } else { 3 }, ..a.vm.frame })
+            &&& next.0.last().vm.fuel == final(h).fuel && next.0.last().heap.words() == final(h).heap@
+            &&& final(h).stack@.len() == 0
+            &&& final(h).fuel + 3 + 86*amount + (if bound == stop.value { 7int } else { 78int })
+                + (if full { 27int } else { 28int }) == old(h).fuel
+            &&& final(h).memory + 8 * (amount+1) == old(h).memory
+        }),
+{
+    let ghost (fs, files, p) = site;
+    let (cursor, Ghost(receipt)) = ordinary_field_body_model(h, segment, source, start, stop, comments,
+        compiler, Ghost(bound), Ghost(fs), Ghost(files), Ghost(p), Ghost(q), Ghost(sites), Ghost(trace), Ghost(initial))?;
+    let ghost (scanned, body) = receipt;
+    let ghost middle = *segment;
+    proof {
+        assert(scanned.0.last().heap == trace.0.last().heap);
+        assert(scanned.2.v.last().heaps.last() == initial.heaps.last());
+        assert(h.heap@[source.value as int]@ == old(h).view_cells(source.value));
+        crate::front_guard::ordinary_field_slice_arguments_code(fs, sites.parse, sites.line, sites.fields, sites.row);
+    }
+    let result = ordinary_field_token_commit_model(h, segment, table, source, start, cursor, compiler,
+        Ghost(site), Ghost(sites), Ghost(scanned));
+    proof { ordinary_field_space_source_chain(*old(segment), middle, *segment); }
+    let (full, Ghost(receipt)) = result?;
+    let ghost (next, raw_append, raw_count) = receipt;
+    let ghost (append, count) = crate::front_guard::ordinary_field_commit_history(
+        fs, sites.fields, body.heads.last(), raw_append, raw_count);
+    proof { ordinary_line_chain(trace, scanned, next); }
+    Ok((full, Ghost((next, body, append, count))))
 }
 
 // Record the equality and the conditional that consumes its exact word.
