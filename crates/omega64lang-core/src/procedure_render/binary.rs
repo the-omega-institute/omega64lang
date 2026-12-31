@@ -1663,6 +1663,125 @@ pub(super) fn ordinary_parse_line_count(
     Ghost((read, one, added, stored, input))
 }
 
+// The first line scan on input beginning with LF. The two direct pop
+// bindings come from the callee's original two generated argument locals.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_first_lf_read(
+    h: &mut H,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions)>,
+) -> (out: Ghost<Seq<H>>)
+    requires ({
+        let (fs, bytes, files, parse, line, caller, child) = site;
+        &&& parse < fs.len() && line < parse && procedure::valid_program(fs, PRIMITIVES@)
+        &&& 19 < fs[parse as int].code@.len()
+        &&& fs[parse as int].code@[19].kind == Kind::Call(line)
+        &&& caller.located(fs, bytes, parse, files) && caller.at[19].live
+        &&& child.located(fs, bytes, line, files)
+        &&& fs[line as int].args == 2 && fs[line as int].slots == 2
+        &&& ({
+            let c = fs[line as int].code@;
+            &&& c.len() == 23 && c[0].kind == Kind::Loop
+            &&& c[1].kind == Kind::Local(crate::control::Local::Get(1))
+            &&& c[2].kind == Kind::Local(crate::control::Local::Get(0))
+            &&& c[3].kind == Kind::Op(13) && c[4].kind == Kind::Op(10) && c[5].kind == Kind::If(8)
+            &&& c[8].kind == Kind::Local(crate::control::Local::Get(0))
+            &&& c[9].kind == Kind::Local(crate::control::Local::Get(1))
+            &&& c[10].kind == Kind::Op(14)
+            &&& c[11].kind == Kind::Local(crate::control::Local::Push(10))
+            &&& c[12].kind == Kind::Op(10) && c[13].kind == Kind::If(16) && c[14].kind == Kind::Break(21)
+            &&& c[21].kind == Kind::Local(crate::control::Local::Get(1)) && c[22].kind == Kind::Finish
+        })
+    }),
+    old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+    old(h).stack@ == seq![1u64, 0] && old(h).fuel == 499999768 && old(h).heap@.len() == 44,
+    0 < old(h).heap@[1]@.len() <= 524288 && old(h).heap@[1]@[0] == 10,
+    ensures ({
+        let states = out@;
+        let length = old(h).heap@[1]@.len() as u64;
+        &&& states.len() == 14
+        &&& states[0].stack@.len() == 0 && states[0].fuel == 499999766
+        &&& states[1].stack@.len() == 0 && states[1].fuel == 499999765
+        &&& states[2].stack@ == seq![0u64] && states[2].fuel == 499999764
+        &&& states[3].stack@ == seq![0u64, 1] && states[3].fuel == 499999763
+        &&& states[4].stack@ == seq![0u64, length] && states[4].fuel == 499999760
+        &&& states[5].stack@ == seq![0u64] && states[5].fuel == 499999756
+        &&& states[6].stack@.len() == 0 && states[6].fuel == 499999755
+        &&& states[7].stack@ == seq![1u64] && states[7].fuel == 499999754
+        &&& states[8].stack@ == seq![1u64, 0] && states[8].fuel == 499999753
+        &&& states[9].stack@ == seq![10u64] && states[9].fuel == 499999749
+        &&& states[10].stack@ == seq![10u64, 10] && states[10].fuel == 499999748
+        &&& states[11].stack@ == seq![1u64] && states[11].fuel == 499999744
+        &&& states[12].stack@.len() == 0 && states[12].fuel == 499999743
+        &&& states[13] == *final(h)
+        &&& final(h).stack@ == seq![0u64] && final(h).fuel == 499999742 && final(h).fault == 0
+        &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@
+    }),
+{
+    proof {
+        let (fs, bytes, files, parse, line, caller, child) = site;
+        render::flow::emitted(caller, fs, bytes, files, parse, 19);
+        ordinary_guard_statement(caller, fs, bytes, files, parse, 19);
+        render::entry_step(child, fs, bytes, files, line, h.stack@, h.fuel as usize, 0);
+        render::entry_step(child, fs, bytes, files, line, h.stack@, h.fuel as usize, 1);
+        assert(child.at[0].live);
+        render::flow::follow(child, fs, bytes, files, line, 0, 1);
+        render::flow::follow(child, fs, bytes, files, line, 1, 2);
+        render::flow::follow(child, fs, bytes, files, line, 2, 3);
+        render::flow::follow(child, fs, bytes, files, line, 3, 4);
+        render::flow::follow(child, fs, bytes, files, line, 4, 5);
+        render::flow::follow(child, fs, bytes, files, line, 5, 8);
+        render::flow::follow(child, fs, bytes, files, line, 8, 9);
+        render::flow::follow(child, fs, bytes, files, line, 9, 10);
+        render::flow::follow(child, fs, bytes, files, line, 10, 11);
+        render::flow::follow(child, fs, bytes, files, line, 11, 12);
+        render::flow::follow(child, fs, bytes, files, line, 12, 13);
+        render::flow::follow(child, fs, bytes, files, line, 13, 14);
+        render::flow::follow(child, fs, bytes, files, line, 14, 21);
+        render::flow::follow(child, fs, bytes, files, line, 21, 22);
+        assert forall |pc: int| 0 <= pc <= 5 || 8 <= pc <= 14 || 21 <= pc <= 22
+            implies #[trigger] child.emit[pc] by {
+            assert(child.at[pc].live);
+            render::flow::emitted(child, fs, bytes, files, line, pc);
+            ordinary_guard_statement(child, fs, bytes, files, line, pc);
+        }
+    }
+    let cursor = h.take();
+    let source = h.take();
+    let ghost entered = *h;
+    let _ = h.tick();
+    let ghost looped = *h;
+    let _ = h.p(cursor);
+    let ghost left = *h;
+    let _ = h.p(source);
+    let ghost len_args = *h;
+    proof { assert(h.ordinary_len_input()); }
+    let _ = h.op(13);
+    let ghost length = *h;
+    let _ = h.op(10);
+    let ghost end_test = *h;
+    let at_end = h.take();
+    let ghost after_end = *h;
+    proof { assert(at_end == 0); }
+    let _ = h.p(source);
+    let ghost handle = *h;
+    let _ = h.p(cursor);
+    let ghost at_args = *h;
+    proof { assert(h.ordinary_at_input()); }
+    let _ = h.op(14);
+    let ghost byte = *h;
+    let _ = h.p(10);
+    let ghost lf_args = *h;
+    let _ = h.op(10);
+    let ghost lf_test = *h;
+    let is_lf = h.take();
+    let ghost after_lf = *h;
+    proof { assert(is_lf == 1); }
+    let _ = h.p(cursor);
+    let ghost states = seq![entered, looped, left, len_args, length, end_test, after_end, handle, at_args,
+        byte, lf_args, lf_test, after_lf, *h];
+    Ghost(states)
+}
+
 // The local has already been selected by the decoded Get(0). The
 // native operations use that same handle and the exact literal bytes.
 #[verifier::spinoff_prover]
@@ -4008,24 +4127,7 @@ let a=s0;let _=a;
 let s0=r2;
 let s1=r6;
 let s0=self.raw(s0,s1,);
-proof! {
-    if old(self).ordinary_at_input() {
-        let stack = old(self).stack@;
-        let n = stack.len() - 2;
-        assert(r2 == stack[n] && r6 == stack.last());
-        assert(self.heap@ == old(self).heap@ && self.mode == 0);
-        assert(self.view_cells(r2) == old(self).heap@[r2 as int]@);
-        assert(self.stack@ =~= stack.take(n));
-        assert(self.fuel + 3 == old(self).fuel && self.fault == 0);
-        assert(s0 == old(self).heap@[r2 as int]@[r6 as int]);
-    }
-}
 let s0=self.p(s0,);
-proof! {
-    if old(self).ordinary_at_input() {
-        assert(old(self).ran(self, 14));
-    }
-}
 let a=s0;let _=a;
 }
 let s0=0u64;
