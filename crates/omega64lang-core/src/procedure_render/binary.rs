@@ -3124,6 +3124,107 @@ pub(super) fn ordinary_parse_fields_gate_read(
     (condition, Ghost(states))
 }
 
+// The emitted five Gets push the live caller locals in source order.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_row_call_setup_push(
+    h: &mut H, words: [u64; 5],
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions)>,
+) -> (out: Ghost<Seq<H>>)
+    requires ({
+        let (fs, bytes, files, parse, row, p) = site;
+        let c = fs[parse as int].code@;
+        &&& row < parse < fs.len() && 35 < c.len()
+        &&& procedure::valid_function(fs,PRIMITIVES@,parse as int)
+        &&& p.located(fs,bytes,parse,files) && p.at[30].live
+        &&& c[30].kind == Kind::Local(crate::control::Local::Get(6))
+        &&& c[31].kind == Kind::Local(crate::control::Local::Get(2))
+        &&& c[32].kind == Kind::Local(crate::control::Local::Get(1))
+        &&& c[33].kind == Kind::Local(crate::control::Local::Get(7))
+        &&& c[34].kind == Kind::Local(crate::control::Local::Get(4))
+        &&& c[35].kind == Kind::Call(row)
+    }),
+    old(h).fault == 0 && old(h).stack@.len() == 0 && old(h).fuel >= 5,
+    ensures ({
+        let s = out@;
+        &&& s.len() == 5 && s[4] == *final(h)
+        &&& s[0].fuel+1 == old(h).fuel && s[1].fuel+1 == s[0].fuel
+        &&& s[2].fuel+1 == s[1].fuel && s[3].fuel+1 == s[2].fuel
+        &&& s[4].fuel+1 == s[3].fuel && final(h).fuel+5 == old(h).fuel
+        &&& final(h).stack@ == words@ && final(h).fault == 0
+        &&& old(h).env(final(h)) && final(h).heap == old(h).heap
+        &&& site.5.at[35].live
+    }),
+{
+    proof {
+        let (fs, bytes, files, parse, row, p) = site;
+        render::flow::follow(p,fs,bytes,files,parse,30,31);
+        render::flow::follow(p,fs,bytes,files,parse,31,32);
+        render::flow::follow(p,fs,bytes,files,parse,32,33);
+        render::flow::follow(p,fs,bytes,files,parse,33,34);
+        render::flow::follow(p,fs,bytes,files,parse,34,35);
+        assert forall |pc:int| 30 <= pc < 35 implies #[trigger] p.emit[pc] by {
+            render::flow::emitted(p,fs,bytes,files,parse,pc);
+            ordinary_guard_statement(p,fs,bytes,files,parse,pc);
+        }
+    }
+    let _ = h.p(words[0]);
+    let ghost a = *h;
+    let _ = h.p(words[1]);
+    let ghost b = *h;
+    let _ = h.p(words[2]);
+    let ghost c = *h;
+    let _ = h.p(words[3]);
+    let ghost d = *h;
+    let _ = h.p(words[4]);
+    proof { assert(h.stack@ =~= words@); }
+    let ghost states = seq![a,b,c,d,*h];
+    Ghost(states)
+}
+
+// The original call prologue takes exactly those words, in reverse stack
+// order, and stores them as the first five row-function parameters.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_row_call_setup_enter(
+    h: &mut H,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions)>,
+) -> (out: [u64; 5])
+    requires ({
+        let (fs, bytes, files, parse, row, p, q) = site;
+        &&& row < parse < fs.len() && 35 < fs[parse as int].code@.len()
+        &&& procedure::valid_program(fs,PRIMITIVES@)
+        &&& fs[parse as int].code@[35].kind == Kind::Call(row)
+        &&& fs[row as int].args == 5
+        &&& p.located(fs,bytes,parse,files) && p.at[35].live
+        &&& q.located(fs,bytes,row,files)
+    }),
+    old(h).fault == 0 && old(h).stack@.len() == 5 && 5 <= old(h).fuel <= usize::MAX,
+    ensures out@ == old(h).stack@ && final(h).stack@.len() == 0
+        && final(h).fuel+5 == old(h).fuel && final(h).fault == 0,
+        old(h).env(final(h)) && final(h).heap == old(h).heap && site.6.at[0].live,
+{
+    proof {
+        let (fs, bytes, files, parse, row, p, q) = site;
+        render::flow::emitted(p,fs,bytes,files,parse,35);
+        ordinary_guard_statement(p,fs,bytes,files,parse,35);
+        assert(procedure::valid_function(fs,PRIMITIVES@,row as int));
+        let fuel = h.fuel as usize;
+        assert(5 <= fuel);
+        render::entry_step(q,fs,bytes,files,row,h.stack@,fuel,0);
+        render::entry_step(q,fs,bytes,files,row,h.stack@,fuel,1);
+        render::entry_step(q,fs,bytes,files,row,h.stack@,fuel,2);
+        render::entry_step(q,fs,bytes,files,row,h.stack@,fuel,3);
+        render::entry_step(q,fs,bytes,files,row,h.stack@,fuel,4);
+    }
+    let line = h.take();
+    let index = h.take();
+    let names = h.take();
+    let rows = h.take();
+    let fields = h.take();
+    let out = [fields, rows, names, index, line];
+    proof { assert(out@ =~= old(h).stack@); }
+    out
+}
+
 // The four emitted statements update the cursor on the current receiver.
 // The closing brace has no H operation, including no tick.
 #[verifier::spinoff_prover]
