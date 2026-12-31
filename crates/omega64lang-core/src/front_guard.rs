@@ -86989,7 +86989,7 @@ pub(crate) use mode_launch::{
     mode_zero_parse_prefix, ordinary_parse_init_code, ordinary_parse_init_set,
     ordinary_parse_init, ordinary_parse_init_edges, ordinary_parse_init_path,
     ordinary_parse_index_call, ordinary_parse_guard_code, ordinary_parse_guard_head,
-    ordinary_parse_guard_test, ordinary_parse_guard_path,
+    OrdinaryGuardWrite, ordinary_parse_guard_test, ordinary_parse_guard_path,
     ordinary_parse_count_code, ordinary_parse_count_turns, ordinary_parse_count_path, ordinary_parse_path_heap,
     ordinary_parse_line_enter, ordinary_parse_line_enter_at,
     ordinary_line_lf_code, ordinary_line_lf_finish, ordinary_line_head_path, ordinary_line_byte_path, ordinary_line_advance_path, ordinary_line_return_path, ordinary_line_bind_return, ordinary_line_limit_step, ordinary_line_waiting_caller, ordinary_line_keep_waiting, ordinary_zero_fields_code, ordinary_zero_fields_finish,

@@ -1561,6 +1561,7 @@ pub(super) fn ordinary_parse_test(
         &&& zero.stack@ == seq![less, 0u64] && zero.fuel + 1 == read.fuel
         &&& eq.stack@ == seq![(1u64 - less) as u64] && eq.fuel + 4 == zero.fuel
         &&& final(h).stack@.len() == 0 && final(h).fuel + 1 == eq.fuel
+        &&& site.5.at[10].live
         &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0
     }),
 {
