@@ -9647,7 +9647,7 @@ proof fn ordinary_selector_init_call(fs: Seq<Function>, bytes: Seq<u8>,
         let a = v[i];
         let c = v[i+3];
         let b = v[i+4];
-        &&& c.active.id == parent && c.active.vm.frame.pc == 21
+        &&& c.active.id == parent && c.active.vm.frame.pc == 21 && c.active.slots == a.active.slots
         &&& c.call(fs,b) && b.active.id == id && b.active.vm.frame.pc == 0
         &&& b.active.vm.stack == a.active.vm.stack && b.active.vm.frame.base == a.active.vm.stack.len()
         &&& b.active.slots.len() == 15 && b.active.slots[3] == arg(0)
@@ -10129,6 +10129,324 @@ pub(super) proof fn ordinary_selector_init_first_row(fs: Seq<Function>, bytes: S
         parsed,buffers);
     let next = ordinary_selector_init_guard(fs,bytes,drive,at,id,head,end+1);
     (buffers,init,trace,at,next)
+}
+
+// Select guard snapshots at the depth of this invocation. A nested call
+// can have a PC16 of its own, so its snapshots do not enter this sequence.
+pub(super) open spec fn ordinary_column_loop_head(v: Seq<RowPoint>, i: int, entry: int) -> bool {
+    &&& v[i].callers.len() == v[entry].callers.len()
+    &&& v[i].active.id == v[entry].active.id && v[i].active.vm.frame.pc == 16
+}
+
+pub(super) closed spec fn ordinary_column_loop_heads(v: Seq<RowPoint>, entry: int, end: int) -> Seq<int>
+    decreases (end-entry+1) as nat,
+{
+    if end < entry {
+        seq![]
+    } else {
+        let earlier = ordinary_column_loop_heads(v,entry,end-1);
+        if ordinary_column_loop_head(v,end,entry) { earlier.push(end) } else { earlier }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_column_loop_heads_order(v: Seq<RowPoint>, entry: int, end: int)
+    requires 0 <= entry <= end < v.len(), ordinary_column_loop_head(v,entry,entry),
+    ensures ({
+        let heads = ordinary_column_loop_heads(v,entry,end);
+        &&& heads.len() > 0 && heads[0] == entry
+        &&& forall |k:int| 0 <= k < heads.len() ==> ({
+            let j = #[trigger] heads[k];
+            &&& entry <= j <= end && ordinary_column_loop_head(v,j,entry)
+            &&& k > 0 ==> heads[k-1] < j
+        })
+        &&& forall |j:int| entry <= j <= end && #[trigger] ordinary_column_loop_head(v,j,entry)
+            ==> heads.contains(j)
+    }),
+    decreases end-entry,
+{
+    reveal_with_fuel(ordinary_column_loop_heads,2);
+    if entry < end {
+        ordinary_column_loop_heads_order(v,entry,end-1);
+        let earlier = ordinary_column_loop_heads(v,entry,end-1);
+        let heads = ordinary_column_loop_heads(v,entry,end);
+        assert forall |j:int| entry <= j <= end && #[trigger] ordinary_column_loop_head(v,j,entry)
+            implies heads.contains(j) by {
+            if j < end {
+                assert(earlier.contains(j));
+                let k = choose |k:int| 0 <= k < earlier.len() && earlier[k] == j;
+                assert(heads[k] == j);
+            } else {
+                assert(heads.last() == j);
+            }
+        }
+    }
+}
+
+// The audited child has a single terminal PC. Reuse the decoded arithmetic
+// and string regions, including the two alternatives of the conditional.
+spec fn ordinary_column_loop_no_terminal(code: Seq<Kind>, n: nat) -> bool
+    decreases n,
+{
+    n == 0 || {
+        let k = code[n-1];
+        !matches!(k,Kind::Return | Kind::Finish) && ordinary_column_loop_no_terminal(code,(n-1) as nat)
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_column_loop_no_terminal_at(code: Seq<Kind>, n: nat, i: int)
+    requires 0 <= i < n <= code.len(), ordinary_column_loop_no_terminal(code,n),
+    ensures ({
+        let k = code[i];
+        !matches!(k,Kind::Return | Kind::Finish)
+    }),
+    decreases n,
+{
+    if i < n-1 {
+        ordinary_column_loop_no_terminal_at(code,(n-1) as nat,i);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_column_loop_finish_pc(fs: Seq<Function>, bytes: Seq<u8>, parent: usize,
+    id: usize, p: int)
+    requires column_call_code(fs,parent,id,bytes), 0 <= p < fs[id as int].code@.len(),
+        ({
+            let k = fs[id as int].code@[p].kind;
+            matches!(k,Kind::Return | Kind::Finish)
+        }),
+    ensures p == 125 && fs[id as int].code@[p].kind == Kind::Finish,
+{
+    reveal(column_call_code);
+    reveal(column_math_code);
+    reveal(column_strings);
+    let code = fs[id as int].code@;
+    let k = code[p].kind;
+    if 2 <= p < 14 {
+        let i = (p-2)/3;
+        assert(column_arg(code,bytes,i));
+        assert(p == 2+3*i || p == 3+3*i || p == 4+3*i);
+    } else if 23 <= p <= 60 || 64 <= p <= 71 || 88 <= p <= 89 || 97 <= p <= 118 {
+        let i = if p <= 60 {p-23} else if p <= 71 {p-26} else if p <= 89 {p-42} else {p-49};
+        assert(0 <= i < 70 && column_pc(i) == p);
+        assert(k == COLUMN_OPS@[i]);
+        assert(ordinary_column_loop_no_terminal(COLUMN_OPS@,70)) by (compute_only);
+        ordinary_column_loop_no_terminal_at(COLUMN_OPS@,70,i);
+    } else if 62 <= p <= 63 || 73 <= p <= 82 || 84 <= p <= 87 || 92 <= p <= 96 {
+        let i = if p <= 63 {p-62} else if p <= 82 {p-71} else if p <= 87 {p-72} else {p-76};
+        assert(0 <= i < 21 && string_pc(i) == p);
+        assert(k == COLUMN_STRINGS@[i]);
+        assert(ordinary_column_loop_no_terminal(COLUMN_STRINGS@,21)) by (compute_only);
+        ordinary_column_loop_no_terminal_at(COLUMN_STRINGS@,21,i);
+    } else if 119 <= p < 124 {
+        assert(counter_back(fs,id,16,119,3));
+    } else {
+        assert(p == 0 || p == 1 || 14 <= p <= 22 || p == 61 || p == 72 || p == 83
+            || p == 90 || p == 91 || p == 124 || p == 125);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_column_loop_actor(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    call: int, j: int, id: usize)
+    requires vm_prefix(fs,bytes,v), 0 <= call < j < v.len(),
+        v[call].active.kind(fs) == Kind::Call(id),
+        v[j].callers == v[call].callers.push(v[call].active),
+    ensures v[j].active.id == id && id < fs.len(),
+        v[j].active.vm.frame.pc < fs[id as int].code@.len(),
+{
+    vm_project(fs,bytes,v,j as nat);
+    let r = vm_trace(fs,v,j as nat);
+    r.nested_progress(fs,bytes,j as nat);
+    assert(v[j].callers.last() == v[call].active);
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_column_loop_drop(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, back: int)
+    requires vm_prefix(fs,bytes,v), 0 < back && back+1 < v.len(),
+        v[back-1].resume(fs,v[back]), v[back].active.kind(fs) == Kind::Op(22),
+    ensures ({
+        let a = v[back];
+        let b = v[back+1];
+        let r = a.dispatch_input(fs,b);
+        &&& a.moved(fs,seq![],b,r)
+        &&& crate::procedure::data_effect(a.active.kind(fs),PRIMITIVES@,a.active.vm.frame.base,
+            a.active.vm.stack,a.active.vm.fuel,r.stack,r.fuel)
+        &&& b.active.id == a.active.id && b.active.vm.frame.pc == a.active.vm.frame.pc+1
+        &&& b.active.slots == a.active.slots && b.callers == a.callers && b.heaps == a.heaps
+        &&& b.active.vm.stack == v[back-1].active.vm.stack.drop_last()
+        &&& b.active.vm.fuel+2 == v[back-1].active.vm.fuel
+    }),
+{
+    let e = v[back-1];
+    let a = v[back];
+    let b = v[back+1];
+    let r = a.dispatch_input(fs,b);
+    vm_project(fs,bytes,v,(back-1) as nat);
+    let before = vm_trace(fs,v,(back-1) as nat);
+    before.nested_progress(fs,bytes,(back-1) as nat);
+    let p = e.callers.last();
+    assert(p.kind(fs) == Kind::Call(e.active.id));
+    assert(a.active.vm.stack == e.active.vm.stack && a.active.vm.fuel == e.active.vm.fuel);
+    vm_project(fs,bytes,v,(back+1) as nat);
+    let trace = vm_trace(fs,v,(back+1) as nat);
+    assert(trace.edge(fs,bytes,back));
+    a.launch_vm_data(fs,bytes,b);
+    crate::audit_rules::drop_row();
+    assert(a.moved(fs,seq![],b,r));
+    assert(b.active.vm.stack =~= a.active.vm.stack.drop_last());
+    assert(b.active.vm.fuel+2 == a.active.vm.fuel);
+}
+
+// The first return is determined by the saved caller depth. No return
+// index or successful execution of a later selector invocation is assumed.
+#[verifier::spinoff_prover]
+proof fn ordinary_column_loop_init_frame(fs: Seq<Function>, bytes: Seq<u8>,
+    init: ColumnInit, id: usize, i: nat)
+    requires init.steps(fs,id,bytes), i <= 16,
+    ensures init.at[i as int].callers == init.at[0].callers,
+    decreases i,
+{
+    if i > 0 {
+        ordinary_column_loop_init_frame(fs,bytes,init,id,(i-1) as nat);
+        reveal(ColumnInit::steps);
+        reveal(ColumnInit::edge);
+        assert(init.edge(fs,id,bytes,i-1));
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_column_loop_return_window(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    call: int, limit: int, parent: usize, id: usize, init: ColumnInit) -> (back: int)
+    requires vm_prefix(fs,bytes,v), column_call_code(fs,parent,id,bytes),
+        0 <= call && call+17 <= limit && limit+1 < v.len(),
+        v[call].active.id == parent && v[call].active.vm.frame.pc == 21,
+        init.steps(fs,id,bytes) && init.at == v.subrange(call+1,call+18),
+        v[call+17].active.id == id && v[call+17].active.vm.frame.pc == 16,
+        v[limit].callers.len() <= v[call].callers.len(),
+    ensures ({
+        let entry = call+17;
+        let a = v[call];
+        let e = v[back-1];
+        let r = v[back];
+        let b = v[back+1];
+        let c = v[call+1];
+        &&& entry < back-1 < back <= limit
+        &&& RowTrace::ordinary_shallower(v,call+1).index_of_first(true) == Some(back-call-1)
+        &&& a.call(fs,c) && c.active.id == id
+        &&& v[entry].callers == c.callers && e.callers == c.callers
+        &&& e.active.id == id && e.active.vm.frame.pc == 125 && e.active.kind(fs) == Kind::Finish
+        &&& e.resume(fs,r) && r.active.id == parent && r.active.vm.frame.pc == 22
+        &&& r.active.slots == a.active.slots && r.callers == a.callers
+        &&& r.moved(fs,seq![],b,r.dispatch_input(fs,b))
+        &&& crate::procedure::data_effect(r.active.kind(fs),PRIMITIVES@,r.active.vm.frame.base,
+            r.active.vm.stack,r.active.vm.fuel,b.active.vm.stack,b.active.vm.fuel)
+        &&& b.active.id == parent && b.active.vm.frame.pc == 23
+        &&& b.active.slots == a.active.slots && b.callers == a.callers && b.heaps == e.heaps
+        &&& b.active.vm.stack == e.active.vm.stack.drop_last() && b.active.vm.fuel+2 == e.active.vm.fuel
+        &&& forall |j:int| call+1 <= j < back ==> (#[trigger] v[j]).callers.len() >= c.callers.len()
+    }),
+{
+    reveal(column_call_code);
+    reveal(column_math_code);
+    let a = v[call];
+    let c = v[call+1];
+    let entry = call+17;
+    let back = RowTrace::ordinary_walk_call_return(fs,bytes,v,call,limit);
+    let e = v[back-1];
+    ordinary_column_loop_init_frame(fs,bytes,init,id,16);
+    assert(v[entry].callers == c.callers);
+    assert(entry < back) by {
+        if back <= entry {
+            let i = back-call-1;
+            ordinary_column_loop_init_frame(fs,bytes,init,id,i as nat);
+            assert(v[back] == init.at[i]);
+        }
+    }
+    ordinary_column_loop_actor(fs,bytes,v,call,back-1,id);
+    ordinary_column_loop_finish_pc(fs,bytes,parent,id,e.active.vm.frame.pc as int);
+    assert(entry < back-1);
+    ordinary_column_loop_drop(fs,bytes,v,back);
+    back
+}
+
+// Recover the first return and all intervening loop head indices from
+// the same trace used for ColumnInit. Retain the original parse table up
+// to and including the caller's drop.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_column_loop_return(fs: Seq<Function>, bytes: Seq<u8>, drive: DrivePath,
+    first: int, limit: int, parent: usize, id: usize, parsed: ParsedColumns,
+    buffers: ColumnBuffers, init: ColumnInit)
+    -> (out: (int, Seq<int>, RowTrace))
+    requires vm_prefix(fs,bytes,drive.v), column_call_code(fs,parent,id,bytes),
+        0 <= first && first+32 <= limit && limit+1 < drive.v.len(), ({
+            let v = drive.v;
+            let a = v[first];
+            let t = parsed.rows();
+            &&& parsed.transfer(fs,bytes,parent,a)
+            &&& a.heaps.len() > 0 && a.heaps.last().valid()
+            &&& buffers.steps(fs,parent) && buffers.start == a && buffers.next == v[first+12]
+            &&& a.active.slots.len() == 36 && a.active.vm.stack.len() == a.active.vm.frame.base
+            &&& init.steps(fs,id,bytes) && init.at == v.subrange(first+16,first+33)
+            &&& init.at[16].active.id == id && init.at[16].active.vm.frame.pc == 16
+            &&& v[first+15].active.id == parent && v[first+15].active.vm.frame.pc == 21
+            &&& v[limit].callers.len() <= v[first+15].callers.len()
+            &&& forall |j:int| first <= j <= limit ==> ({
+                let p = #[trigger] v[j];
+                outside_fields(p.active.kind(fs),p.active.vm.stack,p.active.vm.frame.base,t,t as nat+1)
+            })
+        }),
+    ensures ({
+        let (back,heads,trace) = out;
+        let v = drive.v;
+        let e = v[back-1];
+        let b = v[back+1];
+        let t = parsed.rows();
+        &&& first+32 < back-1 < back <= limit
+        &&& RowTrace::ordinary_shallower(v,first+16).index_of_first(true) == Some(back-first-16)
+        &&& e.active.id == id && e.active.vm.frame.pc == 125 && e.active.kind(fs) == Kind::Finish
+        &&& e.resume(fs,v[back]) && v[back].active.vm.frame.pc == 22
+        &&& v[back].moved(fs,seq![],b,v[back].dispatch_input(fs,b))
+        &&& b.active.id == parent && b.active.vm.frame.pc == 23
+        &&& b.callers == v[first+15].callers && b.active.slots == v[first+15].active.slots
+        &&& b.active.slots == buffers.next.active.slots && b.active.slots[0].value == t
+        &&& b.active.slots[5] == v[first].active.slots[5] && b.active.slots[6] == v[first].active.slots[6]
+        &&& b.active.vm.stack == e.active.vm.stack.drop_last() && b.active.vm.fuel+2 == e.active.vm.fuel
+        &&& heads == ordinary_column_loop_heads(v,first+32,back-1)
+        &&& heads.len() > 0 && heads[0] == first+32
+        &&& forall |k:int| 0 <= k < heads.len() ==> ({
+            let j = #[trigger] heads[k];
+            &&& first+32 <= j < back-1 && ordinary_column_loop_head(v,j,first+32)
+            &&& k > 0 ==> heads[k-1] < j
+        })
+        &&& forall |j:int| first+32 <= j < back-1 && #[trigger] ordinary_column_loop_head(v,j,first+32)
+            ==> heads.contains(j)
+        &&& trace.points == v.subrange(first,back+2) && trace.kept_path(fs,bytes,t,t as nat+1)
+        &&& b.heaps.len() > 0 && b.heaps.last().valid()
+        &&& 0 < t < b.heaps.last().words().len() && b.heaps.last().words()[t as int]@ == parsed.cells()
+    }),
+{
+    let v = drive.v;
+    let entry = first+32;
+    let t = parsed.rows();
+    parsed.delivered(fs,bytes,parent,v[first]);
+    reveal(column_call_code);
+    buffers.advance(fs,parent);
+    ordinary_selector_init_call(fs,bytes,v,first+12,parent,id);
+    let back = ordinary_column_loop_return_window(fs,bytes,v,first+15,limit,parent,id,init);
+    ordinary_column_loop_heads_order(v,entry,back-1);
+    let heads = ordinary_column_loop_heads(v,entry,back-1);
+    assert forall |k:int| 0 <= k < heads.len() implies ({
+        let j = #[trigger] heads[k];
+        &&& entry <= j < back-1 && ordinary_column_loop_head(v,j,entry)
+        &&& k > 0 ==> heads[k-1] < j
+    }) by {
+        assert(heads[k] != back-1);
+    }
+    let trace = ordinary_selector_prefix_slice(fs,bytes,v,first,back+1,t);
+    assert(v[back+1].heaps.last().words()[t as int] == v[first].heaps.last().words()[t as int]);
+    (back,heads,trace)
 }
 
 // PC26 allocates; the next three local instructions determine the two
