@@ -1789,6 +1789,40 @@ pub(super) fn ordinary_line_byte_read(
 
 // The non-LF arm updates the local cursor and takes the zero-cost loop backedge.
 #[verifier::spinoff_prover]
+fn ordinary_cursor_increment(h: &mut H, cursor: &mut u64) -> (out: Ghost<Seq<H>>)
+    requires *old(cursor) < u64::MAX,
+        old(h).fault == 0 && old(h).stack@.len() == 0 && old(h).fuel >= 7,
+    ensures ({
+        let states = out@;
+        let start = old(h).fuel;
+        &&& states.len() == 4 && states[3] == *final(h)
+        &&& states[0].stack@ == seq![*old(cursor)] && states[0].fuel + 1 == start
+        &&& states[1].stack@ == seq![*old(cursor), 1u64] && states[1].fuel + 2 == start
+        &&& states[2].stack@ == seq![*final(cursor)] && states[2].fuel + 6 == start
+        &&& physical_binary(0, states[1].stack@, states[1].fuel, states[2].stack@, states[2].fuel, states[2].fault)
+        &&& *final(cursor) as int == *old(cursor) as int + 1
+        &&& final(h).stack@.len() == 0 && final(h).fuel + 7 == start && final(h).fault == 0
+        &&& old(h).env(final(h)) && old(h).heap@ == final(h).heap@
+    }),
+{
+    let previous = *cursor;
+    let _ = h.p(previous);
+    let ghost read = *h;
+    let _ = h.p(1);
+    let ghost one = *h;
+    let _ = h.op(0);
+    let ghost added = *h;
+    proof {
+        assert(one.stack@ =~= seq![previous, 1u64]);
+        assert(word_result(0, previous, 1, added.stack@.last()));
+        assert((previous as int + 1) % 0x10000000000000000 == previous as int + 1);
+    }
+    *cursor = h.take();
+    let ghost states = seq![read, one, added, *h];
+    Ghost(states)
+}
+
+#[verifier::spinoff_prover]
 pub(super) fn ordinary_line_cursor_advance(
     h: &mut H, cursor: &mut u64,
     Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
@@ -1835,21 +1869,7 @@ pub(super) fn ordinary_line_cursor_advance(
             ordinary_guard_statement(p, fs, bytes, files, line, pc);
         }
     }
-    let previous = *cursor;
-    let _ = h.p(previous);
-    let ghost read = *h;
-    let _ = h.p(1);
-    let ghost one = *h;
-    let _ = h.op(0);
-    let ghost added = *h;
-    proof {
-        assert(one.stack@ =~= seq![previous, 1u64]);
-        assert(word_result(0, previous, 1, added.stack@.last()));
-        assert((previous as int + 1) % 0x10000000000000000 == previous as int + 1);
-    }
-    *cursor = h.take();
-    let ghost states = seq![read, one, added, *h];
-    Ghost(states)
+    ordinary_cursor_increment(h, cursor)
 }
 
 // Bind the two original argument locals of line_end on the caller's H.
@@ -2531,6 +2551,52 @@ pub(super) fn ordinary_field_inner_comment_read(
         assert(crate::front_guard::ordinary_field_inner_comment_measured(mask, byte, comments, old(h).fuel, measured));
     }
     (taken, Ghost(measured))
+}
+
+// The inner End is free; the following Loop is the only new tick.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_field_inner_skip_read(
+    h: &mut H, cursor: &mut u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+) -> (out: Ghost<Seq<H>>)
+    requires ({
+        let (fs, bytes, files, fields, p) = site;
+        &&& fields < fs.len() && procedure::valid_function(fs, PRIMITIVES@, fields as int)
+        &&& crate::front_guard::ordinary_field_inner_skip_code_at(fs[fields as int].code@)
+        &&& p.located(fs, bytes, fields, files) && p.at[61].live
+    }),
+    *old(cursor) < u64::MAX,
+    old(h).fault == 0 && old(h).stack@.len() == 0 && old(h).fuel >= 8,
+    ensures ({
+        let s = out@;
+        let start = old(h).fuel;
+        &&& s.len() == 4 && site.4.at[36].live
+        &&& s[0].stack@ == seq![*old(cursor)] && s[0].fuel + 1 == start
+        &&& s[1].stack@ == seq![*old(cursor), 1u64] && s[1].fuel + 2 == start
+        &&& s[2].stack@ == seq![*final(cursor)] && s[2].fuel + 6 == start
+        &&& s[3].stack@.len() == 0 && s[3].fuel + 7 == start
+        &&& *final(cursor) as int == *old(cursor) as int + 1
+        &&& final(h).fault == 0 && final(h).stack@.len() == 0 && final(h).fuel + 8 == start
+        &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@
+    }),
+{
+    proof {
+        let (fs, bytes, files, fields, p) = site;
+        render::flow::follow(p, fs, bytes, files, fields, 61, 62);
+        render::flow::follow(p, fs, bytes, files, fields, 62, 63);
+        render::flow::follow(p, fs, bytes, files, fields, 63, 64);
+        render::flow::follow(p, fs, bytes, files, fields, 64, 65);
+        render::flow::follow(p, fs, bytes, files, fields, 65, 35);
+        render::flow::follow(p, fs, bytes, files, fields, 35, 36);
+        assert forall |i: int| 61 <= i <= 65 || i == 35 implies #[trigger] p.emit[i] by {
+            assert(p.at[i].live);
+            render::flow::emitted(p, fs, bytes, files, fields, i);
+            ordinary_guard_statement(p, fs, bytes, files, fields, i);
+        }
+    }
+    let Ghost(increment) = ordinary_cursor_increment(h, cursor);
+    let _ = h.tick();
+    Ghost(increment)
 }
 
 // Save the cursor in the token-start slot before the first inner test.
