@@ -83774,11 +83774,12 @@ impl FieldGuard {
     // The two Get instructions, equality event and branch are consecutive
     // edges of one drive. Only the scanner's heap history is local.
     #[verifier::spinoff_prover]
-    proof fn recover_outer(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    pub(super) proof fn recover_outer(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
         i: int, last: int, start: RowPoint) -> (guard: FieldGuard)
         requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
             0 <= i <= last < path.v.len(),
-            i+5 <= last || matches!(path.v.index(last).active.kind(fs), Kind::Return | Kind::Finish),
+            i+(if start.active.slots[1].value == start.active.slots[2].value { 5int } else { 4 }) <= last
+                || matches!(path.v.index(last).active.kind(fs), Kind::Return | Kind::Finish),
             scan_steps(fs, start.active.id), start.active.vm.frame.pc == 3,
             start.active.vm.frame.base == start.active.vm.stack.len(), start.active.slots.len() == 7,
             start == (RowPoint { heaps: start.heaps, ..path.v[i] }),
@@ -84177,7 +84178,7 @@ impl FieldLead {
         i: int, last: int, start: RowPoint, s: Seq<u8>, p: int) -> (lead: FieldLead)
         requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
             0 <= i <= last < path.v.len(),
-            matches!(path.v.index(last).active.kind(fs), Kind::Return | Kind::Finish),
+            i+15 <= last || matches!(path.v.index(last).active.kind(fs), Kind::Return | Kind::Finish),
             scan_steps(fs, start.active.id), table_sites(fs[start.active.id as int].code@),
             start == (RowPoint { heaps: start.heaps, ..path.v[i] }),
             path.v[i].heaps.len() > 0 && start.heaps.len() > 0,
@@ -87783,7 +87784,9 @@ pub(crate) use mode_launch::{
     ordinary_space_measured, ordinary_space_round_path, ordinary_space_visit_start,
     ordinary_space_prefix_state,
     ordinary_field_space_path, ordinary_field_space_witness_sites, ordinary_outer_field_lead,
+    ordinary_outer_field_decision_sites, ordinary_outer_field_decision_prefix,
     ordinary_outer_field_blank_visit, ordinary_outer_field_limit_lead,
+    ordinary_outer_field_comment_lead, ordinary_outer_field_guard_history,
     ordinary_field_inner_visit_witness, ordinary_parse_row_frame,
     ordinary_field_blank_code, ordinary_field_blank_record, ordinary_field_blank_path, ordinary_field_blank_edges, ordinary_field_blank_mask,
     ordinary_field_blank_prefix_at, ordinary_field_blank_prefix_record, ordinary_field_blank_prefix_edges,
@@ -87796,6 +87799,7 @@ pub(crate) use mode_launch::{
     ordinary_field_inner_skip_path,
     ordinary_field_body_entry_code, ordinary_field_body_entry_edges, ordinary_field_body_entry_path,
     ordinary_field_inner_guard_code, ordinary_field_inner_guard_measured, ordinary_field_inner_guard_record, ordinary_field_inner_guard_path,
+    ordinary_field_outer_start, ordinary_field_outer_guard_path,
 };
 #[cfg(verus_keep_ghost)]
 pub(crate) use replay_link::{ModeAnswer, ModeMachine, Waiting};

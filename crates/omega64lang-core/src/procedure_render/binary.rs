@@ -2642,19 +2642,23 @@ pub(super) fn ordinary_field_body_enter_read(
 
 // The inner guard reads the current cursor and original stop. Break has no H instruction.
 #[verifier::spinoff_prover]
-pub(super) fn ordinary_field_inner_guard_read(
+pub(super) fn ordinary_field_guard_read(
     h: &mut H, cursor: u64, stop: u64,
-    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions, int)>,
 ) -> (out: (bool, Ghost<Seq<(Seq<u64>, u64)>>))
     requires ({
-        let (fs, bytes, files, fields, p) = site;
+        let (fs, bytes, files, fields, p, pc) = site;
+        let next = if pc == 3 { 9usize } else { 42 };
+        let exit = if pc == 3 { 83usize } else { 66 };
+        let code = fs[fields as int].code@;
+        &&& pc == 3 || pc == 36
         &&& fields < fs.len() && procedure::valid_function(fs, PRIMITIVES@, fields as int)
-        &&& 66 < fs[fields as int].code@.len() && p.located(fs, bytes, fields, files) && p.at[36].live
-        &&& fs[fields as int].code@[36].kind == Kind::Local(crate::control::Local::Get(1))
-        &&& fs[fields as int].code@[37].kind == Kind::Local(crate::control::Local::Get(2))
-        &&& fs[fields as int].code@[38].kind == Kind::Op(10)
-        &&& fs[fields as int].code@[39].kind == Kind::If(42)
-        &&& fs[fields as int].code@[40].kind == Kind::Break(66)
+        &&& exit < code.len() && p.located(fs, bytes, fields, files) && p.at[pc].live
+        &&& code[pc].kind == Kind::Local(crate::control::Local::Get(1))
+        &&& code[pc+1].kind == Kind::Local(crate::control::Local::Get(2))
+        &&& code[pc+2].kind == Kind::Op(10)
+        &&& code[pc+3].kind == Kind::If(next)
+        &&& code[pc+4].kind == Kind::Break(exit)
     }),
     old(h).fault == 0 && old(h).stack@.len() == 0 && old(h).fuel >= 7,
     ensures ({
@@ -2667,18 +2671,21 @@ pub(super) fn ordinary_field_inner_guard_read(
         &&& s[2].0 == seq![equal as u64] && s[2].1 + 6 == old(h).fuel
         &&& final(h).stack@.len() == 0 && final(h).fuel + 7 == old(h).fuel && final(h).fault == 0
         &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@
-        &&& p.at[42].live && p.at[66].live
+        &&& p.at[if site.5 == 3 { 9int } else { 42 }].live
+        &&& p.at[if site.5 == 3 { 83int } else { 66 }].live
     }),
 {
     proof {
-        let (fs, bytes, files, fields, p) = site;
-        render::flow::follow(p, fs, bytes, files, fields, 36, 37);
-        render::flow::follow(p, fs, bytes, files, fields, 37, 38);
-        render::flow::follow(p, fs, bytes, files, fields, 38, 39);
-        render::flow::follow(p, fs, bytes, files, fields, 39, 40);
-        render::flow::follow(p, fs, bytes, files, fields, 39, 42);
-        render::flow::follow(p, fs, bytes, files, fields, 40, 66);
-        assert forall |i: int| 36 <= i <= 40 implies #[trigger] p.emit[i] by {
+        let (fs, bytes, files, fields, p, pc) = site;
+        let next = if pc == 3 { 9int } else { 42 };
+        let exit = if pc == 3 { 83int } else { 66 };
+        render::flow::follow(p, fs, bytes, files, fields, pc, pc+1);
+        render::flow::follow(p, fs, bytes, files, fields, pc+1, pc+2);
+        render::flow::follow(p, fs, bytes, files, fields, pc+2, pc+3);
+        render::flow::follow(p, fs, bytes, files, fields, pc+3, pc+4);
+        render::flow::follow(p, fs, bytes, files, fields, pc+3, next);
+        render::flow::follow(p, fs, bytes, files, fields, pc+4, exit);
+        assert forall |i: int| pc <= i <= pc+4 implies #[trigger] p.emit[i] by {
             assert(p.at[i].live);
             render::flow::emitted(p, fs, bytes, files, fields, i);
             ordinary_guard_statement(p, fs, bytes, files, fields, i);
