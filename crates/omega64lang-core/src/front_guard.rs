@@ -33555,6 +33555,83 @@ impl RowTrace {
         self.saved_slot(fs,bytes,t,v.header,v.finish,d,6,v.finish);
     }
 
+    /// Bind the two reservation writes to the same parse_row invocation
+    /// as the supplied entry and first return.
+    #[verifier::spinoff_prover]
+    pub(crate) proof fn ordinary_row_write_header(
+        self, fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, start: int,
+        entry: int, header: int, back: int, row: usize, table: u64,
+    )
+        requires vm_prefix(fs,bytes,v), self.parse_steps(fs,bytes,table),
+            parse_write_code(fs,row),
+            0 <= start && start+self.ready.len() < v.len(),
+            self.points == v.subrange(start,start+self.ready.len()+1),
+            0 <= entry <= header && header+6 < back <= self.ready.len(),
+            Self::ordinary_shallower(v,start+entry).index_of_first(true) == Some(back-entry),
+            ({
+                let a = self.points[entry];
+                let b = self.points[header];
+                &&& a.active.id == row && a.active.vm.frame.pc == 0
+                &&& a.active.slots.len() == 24 && a.active.slots[1].value == table
+                &&& b.callers.len() == a.callers.len()
+                &&& b.active.vm.frame.pc == 30 && b.active.vm.stack.len() == b.active.vm.frame.base
+            }),
+        ensures ({
+            let a = self.points[entry];
+            let b = self.points[header];
+            let z = self.points[header+6];
+            let op = b.active.slots[6].value;
+            let prior = b.heaps.last().words()[table as int]@;
+            &&& b.active.id == row && b.callers == a.callers
+            &&& b.active.slots.len() == 24 && b.active.slots[1] == a.active.slots[1]
+            &&& z.active.id == row && z.active.vm.frame.pc == 36 && z.active.slots == b.active.slots
+            &&& z.active.vm.stack.len() == b.active.vm.stack.len()
+            &&& self.row_edits(fs,table,(header+6) as nat)
+                == self.row_edits(fs,table,header as nat)
+                    .push(RowEdit::Append(op)).push(RowEdit::Append(0))
+            &&& z.heaps.last().words()[table as int]@ == prior.push(op).push(0)
+        }),
+    {
+        reveal(parse_write_code);
+        let a = self.points[entry];
+        let b = self.points[header];
+        let d = a.callers.len();
+        let c = start+entry;
+        let h = start+header;
+        Self::ordinary_first_shallow(fs,bytes,v,c);
+        assert(self.parse_write_inside(fs,entry,header,d)) by {
+            assert forall |i:int| entry <= i < header implies ({
+                let p = #[trigger] self.points[i];
+                &&& d <= p.callers.len()
+                &&& p.callers.len() == d ==> !matches!(p.active.kind(fs),Kind::Return | Kind::Finish)
+            }) by { assert(self.points[i] == v[start+i]); }
+        }
+        assert forall |i:int| c <= i <= h implies d <= (#[trigger] v[i]).callers.len() by {}
+        Self::ordinary_walk_saved_callers(fs,bytes,v,c,h,d);
+        assert(a.callers.take(d as int) =~= a.callers && b.callers.take(d as int) =~= b.callers);
+        self.parse_write_live(fs,bytes,table,entry,header,0,24,1);
+        self.saved_slot(fs,bytes,table,entry,header,d,1,header);
+        assert(self.parse_write_entry(row,table,header,30));
+        self.parse_write_append(fs,bytes,table,row,header,0);
+        self.parse_write_append(fs,bytes,table,row,header+3,1);
+        self.parse_write_skip(fs,table,header,header+2);
+        self.parse_write_skip(fs,table,header+3,header+5);
+        reveal(RowTrace::row_edits);
+        assert forall |i:int| header <= i < header+6 implies ({
+            let x = (#[trigger] self.points[i]).heaps.last().words()[table as int]@;
+            let y = self.points[i+1].heaps.last().words()[table as int]@;
+            y == if i == header+2 { x.push(b.active.slots[6].value) }
+                else if i == header+5 { x.push(0) } else { x }
+        }) by {
+            self.view_allocate_table(fs,bytes,table,i);
+            assert(self.edge(fs,bytes,i));
+            self.edit_step(fs,bytes,table,i);
+            if i < header+2 {} else if header+3 <= i < header+5 {}
+            else { assert(i == header+2 || i == header+5); }
+        }
+        assert(self.points[header+6].heaps.last().words()[table as int]@
+            == b.heaps.last().words()[table as int]@.push(b.active.slots[6].value).push(0));
+    }
     // After the reservation's first push and within the final block, the
     // next write follows immediately in the very same parse_row frame.
     spec fn parse_write_continuation(self,rows:Seq<ParseVisits>,n:int) -> bool {
