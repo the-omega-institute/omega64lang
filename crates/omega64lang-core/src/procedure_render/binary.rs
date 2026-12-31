@@ -2082,6 +2082,52 @@ pub(super) fn ordinary_fields_arguments(
     (end, Ghost(states))
 }
 
+// The nonempty field visit tests the saved hash equality and comment flag.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_field_comment_read(
+    h: &mut H, Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+) -> (out: (bool, Ghost<H>))
+    requires ({
+        let (fs, bytes, files, id, p) = site;
+        &&& id < fs.len() && procedure::valid_function(fs, PRIMITIVES@, id as int)
+        &&& 83 < fs[id as int].code@.len() && p.located(fs, bytes, id, files) && p.at[17].live
+        &&& fs[id as int].code@[17].kind == Kind::Op(7)
+        &&& fs[id as int].code@[18].kind == Kind::If(21)
+        &&& fs[id as int].code@[19].kind == Kind::Break(83)
+    }),
+    old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+    old(h).stack@.len() == 2 && old(h).fuel >= 5,
+    ensures ({
+        let (taken, test) = out;
+        let (fs, bytes, files, id, p) = site;
+        let s = old(h).stack@;
+        &&& test@.stack@ == seq![s[0] & s[1]] && test@.fuel + 4 == old(h).fuel && test@.fault == 0
+        &&& physical_binary(7, s, old(h).fuel, test@.stack@, test@.fuel, test@.fault)
+        &&& taken == (test@.stack@.last() != 0)
+        &&& final(h).stack@.len() == 0 && final(h).fuel + 5 == old(h).fuel && final(h).fault == 0
+        &&& old(h).env(&test@) && old(h).env(final(h))
+        &&& test@.heap@ == old(h).heap@ && final(h).heap@ == old(h).heap@
+        &&& p.at[21].live && p.at[83].live && p.emit[17] && p.emit[18] && p.emit[19]
+    }),
+{
+    proof {
+        let (fs, bytes, files, id, p) = site;
+        render::flow::follow(p, fs, bytes, files, id, 17, 18);
+        render::flow::follow(p, fs, bytes, files, id, 18, 19);
+        render::flow::follow(p, fs, bytes, files, id, 18, 21);
+        render::flow::follow(p, fs, bytes, files, id, 19, 83);
+        assert forall |pc: int| 17 <= pc <= 19 implies #[trigger] p.emit[pc] by {
+            assert(p.at[pc].live);
+            render::flow::emitted(p, fs, bytes, files, id, pc);
+            ordinary_guard_statement(p, fs, bytes, files, id, pc);
+        }
+    }
+    let _ = h.op(7);
+    let ghost test = *h;
+    let taken = h.take() != 0;
+    (taken, Ghost(test))
+}
+
 // Consume the four already loaded arguments at parse PC25 on the same H.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_zero_fields_read_at(
