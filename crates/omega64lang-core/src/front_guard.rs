@@ -29471,7 +29471,7 @@ impl RowTrace {
             &&& q.active.id == a.active.id && q.active.slots == slots
             &&& q.active.vm.frame == (crate::control::ReplayFrame { pc: 17, ..a.active.vm.frame })
             &&& q.active.vm.stack == a.active.vm.stack.push(slots[2]).push(slots[3])
-                .push(arg(h.words()[table]@[0]))
+                .push(ReplayWord { value: h.words()[table]@[0], origin: None })
             &&& q.active.vm.fuel+8 == a.active.vm.fuel
             &&& q.heaps == a.heaps.push(h) && q.callers == a.callers && q.files == a.files
             &&& path.seg[i+5] == path.seg[i]
