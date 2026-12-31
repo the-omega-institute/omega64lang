@@ -13272,7 +13272,9 @@ pub(crate) proof fn ordinary_lookup_short_return_path(
         let v = extended.v;
         &&& turns.len() == w.len()+2 && answers.len() == o.len()+2
         &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
-        &&& extended.follows(path) && v.len() == turns.len() && extended.seg.len() == turns.len()
+        &&& extended.start == path.start && extended.budget == path.budget
+        &&& v.len() == turns.len() && extended.seg.len() == turns.len()
+        &&& v.take(path.v.len() as int) == path.v && extended.seg.take(path.seg.len() as int) == path.seg
         &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
         &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
         &&& b == (ModeMachine { vm: b.vm, ..a })
