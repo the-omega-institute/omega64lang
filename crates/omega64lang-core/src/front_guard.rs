@@ -83163,23 +83163,28 @@ pub struct FieldInnerBlank {
 impl FieldInnerBlank {
     #[verifier::opaque]
     pub open spec fn steps(self, fs: Seq<Function>, id: usize) -> bool {
-        let r = self.prefix.resumed;
-        let v = self.at;
-        let b = self.next.active;
         &&& self.prefix.steps(fs, id, self.start)
-        &&& v.len() == 7 && v[0] == self.prefix.test
+        &&& Self::suffix_steps(fs, id, self.prefix.test, self.prefix.resumed, self.at, self.jump, self.next)
+    }
+
+    pub open spec fn suffix_steps(
+        fs: Seq<Function>, id: usize, test: ReplayState, r: RowPoint, v: Seq<ReplayState>,
+        jump: Option<ReplayState>, next: RowPoint,
+    ) -> bool {
+        let b = next.active;
+        &&& v.len() == 7 && v[0] == test
         &&& hash_steps(fs, id, v, 0, r.active.slots)
         &&& blank_op(fs, id, v[5], v[6])
         &&& if v[6].stack.last().value != 0 {
-            &&& self.jump is Some
-            &&& step_result::<()>(fs, id as int, v[6], self.jump.unwrap(), Ok(ReplayProgress::Moved))
-            &&& step_result::<()>(fs, id as int, self.jump.unwrap(), b.vm, Ok(ReplayProgress::Moved))
+            &&& jump is Some
+            &&& step_result::<()>(fs, id as int, v[6], jump.unwrap(), Ok(ReplayProgress::Moved))
+            &&& step_result::<()>(fs, id as int, jump.unwrap(), b.vm, Ok(ReplayProgress::Moved))
         } else {
-            &&& self.jump is None
+            &&& jump is None
             &&& step_result::<()>(fs, id as int, v[6], b.vm, Ok(ReplayProgress::Moved))
         }
         &&& b.id == id && b.slots == r.active.slots
-        &&& self.next.heaps == r.heaps && self.next.callers == r.callers
+        &&& next.heaps == r.heaps && next.callers == r.callers
     }
 
     proof fn advance(self, fs: Seq<Function>, id: usize)
@@ -87151,6 +87156,8 @@ pub(crate) use mode_launch::{
     ordinary_field_blank_code, ordinary_field_blank_record, ordinary_field_blank_path, ordinary_field_blank_edges, ordinary_field_blank_mask,
     ordinary_field_blank_prefix_at, ordinary_field_blank_prefix_record, ordinary_field_blank_prefix_edges,
     ordinary_field_inner_mask_code, ordinary_field_inner_mask_path,
+    ordinary_field_inner_comment_code_at, ordinary_field_inner_comment_code, ordinary_field_inner_comment_measured,
+    ordinary_field_inner_comment_records, ordinary_field_inner_comment_path,
     ordinary_field_body_entry_code, ordinary_field_body_entry_edges, ordinary_field_body_entry_path,
     ordinary_field_inner_guard_code, ordinary_field_inner_guard_measured, ordinary_field_inner_guard_record, ordinary_field_inner_guard_path,
 };

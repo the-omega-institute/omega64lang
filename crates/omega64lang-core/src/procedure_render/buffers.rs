@@ -4899,6 +4899,129 @@ fn ordinary_field_inner_mask_model(
     Ok((or.0, Ghost(result)))
 }
 
+// Keep the four original receipts and the segment reached after each numeric instruction.
+#[verifier::spinoff_prover]
+fn ordinary_field_inner_comment_receipts(
+    segment: &mut crate::scalar_closure::ReplaySegment, byte: ReplayWord, comments: ReplayWord, mask: ReplayWord,
+) -> (out: Result<(
+    crate::front_guard::OrdinaryRecordedWrite, crate::front_guard::OrdinaryRecordedWrite,
+    crate::front_guard::OrdinaryRecordedWrite, crate::front_guard::OrdinaryRecordedWrite,
+    Ghost<(crate::scalar_closure::ReplaySegment, crate::scalar_closure::ReplaySegment,
+        crate::scalar_closure::ReplaySegment)>,
+), crate::scalar_closure::SealFault>)
+    requires old(segment).shaped(),
+    ensures final(segment).shaped(),
+        forall |word: ReplayWord| #[trigger] expansion::sourced(old(segment), word)
+            ==> expansion::sourced(final(segment), word),
+        out.is_ok() ==> ({
+            let (eq, meet, or, branch, saved) = out.unwrap();
+            let (compared, flagged, joined) = saved@;
+            &&& crate::front_guard::ordinary_field_inner_comment_records(*old(segment), byte, comments, mask,
+                (eq.0, eq.1, compared), (meet.0, meet.1, flagged), (or.0, or.1, joined),
+                (branch.0, branch.1, *final(segment)))
+            &&& (or.1).0.value == (mask.value | ((byte.value == 35) as u64 & comments.value))
+        }),
+{
+    let eq = ordinary_field_space_record(segment, 10, byte, crate::control::literal(35))?;
+    let ghost compared = *segment;
+    let matched = segment.expand(expansion::Expansion::Numeric(7, eq.1.0, comments));
+    proof { ordinary_field_space_source_chain(*old(segment), compared, *segment); }
+    let (meet_seal, meet) = matched?;
+    let meet = meet.unwrap();
+    let ghost flagged = *segment;
+    let combined = ordinary_field_space_record(segment, 8, mask, meet.0);
+    proof { ordinary_field_space_source_chain(*old(segment), flagged, *segment); }
+    let or = combined?;
+    let ghost joined = *segment;
+    let conditional = segment.expand(expansion::Expansion::Condition(or.1.0));
+    proof { ordinary_field_space_source_chain(*old(segment), joined, *segment); }
+    let (branch_seal, branch) = conditional?;
+    let branch = branch.unwrap();
+    Ok((eq, (meet_seal, meet), or, (branch_seal, branch), Ghost((compared, flagged, joined))))
+}
+
+// Stay on the H returned by the PC48 mask and finish only the inner decision.
+#[verifier::spinoff_prover]
+fn ordinary_field_inner_comment_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment,
+    byte: ReplayWord, comments: ReplayWord, mask: ReplayWord, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>, Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<(bool, Ghost<OrdinaryLineTrace>, Ghost<(Seq<procedure::ReplayState>, Option<procedure::ReplayState>)>),
+    crate::scalar_closure::SealFault>)
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        p.located(fs, compiler@, sites.fields, files) && p.at[52].live,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == sites.fields && a.vm.frame == (crate::control::ReplayFrame { pc: 52, base: 0, depth: 4 })
+            &&& a.slots.len() == 7 && a.slots[3] == comments && a.slots[5] == byte && a.vm.stack == seq![mask]
+            &&& a.vm.fuel == old(h).fuel && a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.segment == *old(segment) && expansion::sourced(old(segment), byte)
+            &&& expansion::sourced(old(segment), comments) && expansion::sourced(old(segment), mask)
+        }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0
+            && old(h).stack@ == seq![mask.value] && old(h).fuel >= 16,
+    ensures old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0,
+        final(h).stack@.len() == 0 && final(h).fuel + 16 == old(h).fuel && final(segment).shaped(),
+        forall |word: ReplayWord| #[trigger] expansion::sourced(old(segment), word)
+            ==> expansion::sourced(final(segment), word),
+        out.is_ok() ==> ({
+            let (taken, view, witness) = out.unwrap();
+            let (w, o, path) = trace;
+            let (turns, answers, extended) = view@;
+            let (at, jump) = witness@;
+            let a = w.last();
+            let b = turns.last();
+            let j = w.len()-1;
+            let n = if taken { 8int } else { 7int };
+            let v = extended.v;
+            let s = extended.seg;
+            &&& taken == ((mask.value | ((byte.value == 35) as u64 & comments.value)) != 0)
+            &&& ordinary_line_extends(trace, view@)
+            &&& turns.len() == w.len()+n && answers.len() == o.len()+n
+            &&& v.len() == turns.len() && s.len() == turns.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, extended)
+            &&& crate::front_guard::FieldInnerBlank::suffix_steps(fs, sites.fields, a.vm, path.v.last(), at, jump, v.last())
+            &&& at == Seq::new(7, |i: int| v[j+i].active.vm)
+            &&& at[0] == a.vm && at[3].stack[0] == mask && at[4].stack.last() == comments && at[5].stack[0] == mask
+            &&& jump == if taken { Some(v[j+7].active.vm) } else { None }
+            &&& taken ==> jump.unwrap().frame.pc == 59 && jump.unwrap().fuel == final(h).fuel
+            &&& b == (ModeMachine { vm: b.vm, segment: *final(segment), ..a })
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: if taken { 66 } else { 61 }, ..a.vm.frame })
+            &&& b.vm.stack.len() == 0 && b.vm.fuel == final(h).fuel
+            &&& v.last().heaps == path.v.last().heaps && v.last().callers == path.v.last().callers
+            &&& s[j+2] == *old(segment) && s[j+7] == *final(segment) && s.last() == *final(segment)
+            &&& RowTrace::ordinary_operation(fs, compiler@, v[j+2], v[j+3], s[j+2], s[j+3])
+            &&& RowTrace::ordinary_operation(fs, compiler@, v[j+4], v[j+5], s[j+4], s[j+5])
+            &&& RowTrace::ordinary_operation(fs, compiler@, v[j+5], v[j+6], s[j+5], s[j+6])
+            &&& RowTrace::ordinary_operation(fs, compiler@, v[j+6], v[j+7], s[j+6], s[j+7])
+            &&& p.at[if taken { 66int } else { 61int }].live
+        }),
+{
+    let ghost (w, o, path) = trace;
+    let ghost a = w.last();
+    proof {
+        crate::front_guard::ordinary_field_inner_comment_code(fs, sites.parse, sites.line, sites.fields, sites.row);
+        crate::front_guard::ordinary_space_prefix_state(fs, compiler@, w, path);
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+    }
+    let (taken, Ghost(steps)) = binary::ordinary_field_inner_comment_read(h, byte.value, comments.value,
+        Ghost((fs, compiler@, files, sites.fields, p)));
+    let (eq, meet, or, branch, Ghost(saved)) = ordinary_field_inner_comment_receipts(segment, byte, comments, mask)?;
+    let ghost (compared, flagged, joined) = saved;
+    let ghost (turns, answers, extended, at, jump) =
+        crate::front_guard::ordinary_field_inner_comment_path(fs, compiler@,
+            sites.parse, sites.line, sites.fields, sites.row, w, o, path, steps, h.fuel,
+            (eq.0, eq.1, compared), (meet.0, meet.1, flagged), (or.0, or.1, joined), (branch.0, branch.1, *segment));
+    Ok((taken, Ghost((turns, answers, extended)), Ghost((at, jump))))
+}
+
 // The physical token start is the current cursor; its checked origin comes
 // from slot 1 of this invocation's ordinary path.
 #[verifier::spinoff_prover]

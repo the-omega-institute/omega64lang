@@ -2448,6 +2448,91 @@ pub(super) fn ordinary_field_blank_read(
     (taken, Ghost(measured))
 }
 
+// Execute the original inner comment test on the result of the preceding Or.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_field_inner_comment_read(
+    h: &mut H, byte: u64, comments: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+) -> (out: (bool, Ghost<Seq<(Seq<u64>, u64)>>))
+    requires ({
+        let (fs, bytes, files, id, p) = site;
+        &&& id < fs.len() && procedure::valid_function(fs, PRIMITIVES@, id as int)
+        &&& crate::front_guard::ordinary_field_inner_comment_code_at(fs[id as int].code@)
+        &&& p.located(fs, bytes, id, files) && p.at[52].live
+    }),
+    old(h).fault == 0 && old(h).stack@.len() == 1 && old(h).fuel >= 16,
+    ensures ({
+        let (taken, view) = out;
+        let steps = view@;
+        let mask = old(h).stack@.last();
+        &&& crate::front_guard::ordinary_field_inner_comment_measured(mask, byte, comments, old(h).fuel, steps)
+        &&& taken == ((mask | ((byte == 35) as u64 & comments)) != 0)
+        &&& final(h).stack@.len() == 0 && final(h).fuel + 16 == old(h).fuel && final(h).fault == 0
+        &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@
+        &&& site.4.at[61].live && site.4.at[66].live
+    }),
+{
+    proof {
+        let (fs, bytes, files, id, p) = site;
+        render::flow::follow(p, fs, bytes, files, id, 52, 53);
+        render::flow::follow(p, fs, bytes, files, id, 53, 54);
+        render::flow::follow(p, fs, bytes, files, id, 54, 55);
+        render::flow::follow(p, fs, bytes, files, id, 55, 56);
+        render::flow::follow(p, fs, bytes, files, id, 56, 57);
+        render::flow::follow(p, fs, bytes, files, id, 57, 58);
+        render::flow::follow(p, fs, bytes, files, id, 58, 59);
+        render::flow::follow(p, fs, bytes, files, id, 58, 61);
+        render::flow::follow(p, fs, bytes, files, id, 59, 66);
+        assert forall |i: int| 52 <= i <= 59 implies #[trigger] p.emit[i] by {
+            assert(p.at[i].live);
+            render::flow::emitted(p, fs, bytes, files, id, i);
+            ordinary_guard_statement(p, fs, bytes, files, id, i);
+        }
+    }
+    let _ = h.p(byte);
+    let ghost loaded = (h.stack@, h.fuel);
+    let _ = h.p(35);
+    let ghost args = (h.stack@, h.fuel);
+    let ghost mask = old(h).stack@.last();
+    proof {
+        assert(loaded.0 =~= seq![mask, byte]);
+        assert(loaded.1 + 1 == old(h).fuel && args.1 + 1 == loaded.1);
+        assert(args.0 == seq![mask, byte, 35u64]);
+        assert(args.0.take(1) =~= seq![mask]);
+    }
+    let _ = h.op(10);
+    let ghost equal = (h.stack@, h.fuel);
+    proof {
+        assert(equal.0 == seq![mask, (byte == 35) as u64]);
+        assert(equal.1 + 4 == args.1);
+    }
+    let _ = h.p(comments);
+    let ghost flags = (h.stack@, h.fuel);
+    proof {
+        assert(flags.0 =~= seq![mask, (byte == 35) as u64, comments]);
+        assert(flags.0.take(1) =~= seq![mask] && flags.1 + 1 == equal.1);
+    }
+    let _ = h.op(7);
+    let ghost meet = (h.stack@, h.fuel);
+    proof {
+        assert(meet.0 == seq![mask, (byte == 35) as u64 & comments]);
+        assert(meet.1 + 4 == flags.1);
+        assert(meet.0.take(0) =~= Seq::<u64>::empty());
+    }
+    let _ = h.op(8);
+    let ghost joined = (h.stack@, h.fuel);
+    proof {
+        assert(joined.0 == seq![mask | ((byte == 35) as u64 & comments)]);
+        assert(joined.1 + 4 == meet.1);
+    }
+    let taken = h.take() != 0;
+    let ghost measured = seq![loaded, args, equal, flags, meet, joined];
+    proof {
+        assert(crate::front_guard::ordinary_field_inner_comment_measured(mask, byte, comments, old(h).fuel, measured));
+    }
+    (taken, Ghost(measured))
+}
+
 // Save the cursor in the token-start slot before the first inner test.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_field_body_enter_read(
