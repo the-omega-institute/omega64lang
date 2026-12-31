@@ -2223,10 +2223,12 @@ where
             &&& path.v[120].active.id == sites.parse && path.v[120].active.vm == turns[120].vm
             &&& path.v[120].active.vm.frame.pc == 1 && path.v[120].active.slots == turns[120].slots
             &&& path.v[120].heaps.last().words() == final(h).heap@ && path.seg[120] == segment
+            &&& ordinary_parse_ready(program@, compiler@, sites.parse, turns, path)
         }),
 {
     hide(native_entry_sources);
     hide(binary::ordinary_projected_runtime);
+    hide(ordinary_parse_ready);
     let ghost compiler_bytes = compiler@;
     let ghost fs = program@;
     let main = root.id;
@@ -2307,7 +2309,141 @@ where
     let ghost (path, trace, scan) = crate::front_guard::ordinary_loaded_launch_path(
         fs, compiler_bytes, args.source@, args.extra@, root, continued, results,
         main, names, renderer, parse, sites.parent, sites.caller_pc, sites.line, sites.fields, sites.row, files);
+    proof {
+        ordinary_parse_setup_capacity(fs, compiler_bytes, parse, path, continued, args.source@, args.extra@);
+    }
     Some((segment, Ghost((positions, rows, states, continued, results, path, trace, scan))))
+}
+
+spec fn ordinary_parse_ready(
+    fs: Seq<procedure::Function>, bytes: Seq<u8>, parse: usize,
+    turns: Seq<ModeMachine>, path: crate::front_guard::DrivePath,
+) -> bool {
+    let a = turns[120];
+    let heaps = path.v[120].heaps;
+    &&& crate::front_guard::mode_zero_parse_prefix(fs, bytes, turns, path)
+    &&& path.seg.len() == 121
+    &&& a.id == parse && parse < fs.len() && procedure::valid_program(fs, procedure::PRIMITIVES@)
+    &&& a.vm.frame == (crate::control::ReplayFrame { pc: 1, base: 0, depth: 3 })
+    &&& a.vm.stack == seq![expansion::lit(42)] && a.slots.len() == 8
+    &&& a.heap.kind() == 0 && a.heap.valid() && a.heap.balanced() && a.heap.size() == 43
+    &&& heaps.len() > 0 && heaps.last().valid() && crate::mode_heap::covered(&heaps.last(), &a.heap)
+    &&& heaps.last().used() + 64 <= 32_000_000
+    &&& a.heap.active() + 64 <= 32_000_000 && a.heap.free() >= 512
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_parse_setup_capacity(
+    fs: Seq<procedure::Function>, bytes: Seq<u8>, parse: usize,
+    path: crate::front_guard::DrivePath, turns: Seq<ModeMachine>, source: Seq<u8>, table: Seq<u8>,
+)
+    requires path.v.len() == 121 && turns.len() == 121 && path.seg.len() == 121,
+        crate::front_guard::mode_zero_parse_prefix(fs, bytes, turns, path),
+        turns[120].id == parse && parse < fs.len() && procedure::valid_program(fs, procedure::PRIMITIVES@),
+        turns[120].vm.frame == (crate::control::ReplayFrame { pc: 1, base: 0, depth: 3 }),
+        turns[120].vm.stack == seq![expansion::lit(42)] && turns[120].slots.len() == 8,
+        turns[120].heap.kind() == 0 && turns[120].heap.balanced() && turns[120].heap.size() == 43,
+        path.v[120].heaps.len() > 0 && path.v[120].heaps.last().valid(),
+        path.v[120].heaps.last().words() == turns[120].heap.words(),
+        turns[120].heap.valid() && crate::mode_heap::covered(&path.v[120].heaps.last(), &turns[120].heap),
+        path.v[120].heaps.last().used() + 64 <= 32_000_000,
+        path.v[120].heaps.last().used() <= source.len() + table.len() + 9*120,
+        source.len() <= 524288 && table.len() <= 524288,
+    ensures ordinary_parse_ready(fs, bytes, parse, turns, path),
+{
+    reveal(ordinary_parse_ready);
+    let physical = turns[120].heap;
+    let replay = path.v[120].heaps.last();
+    crate::buffer_rules::byte_units();
+    assert(physical.words() == replay.words());
+    assert(physical.active() == replay.active());
+}
+
+// Continue the admitted launch on its original receiver and path.
+#[verifier::spinoff_prover]
+fn native_ordinary_parse_setup<'a, E, A, P>(
+    h: &mut H, argv: &[String], source: NativeRead, table: NativeRead, compiler: &[u8],
+    program: &[procedure::Function], root: crate::procedure::ReplayStart, parse: usize,
+    Ghost(rust): Ghost<Seq<u8>>, Ghost(split): Ghost<usize>, Ghost(nodes): Ghost<Seq<u8>>,
+    Ghost(approve): Ghost<A>, Ghost(project): Ghost<P>, Ghost(end): Ghost<crate::procedure::ReplayStart>,
+    Ghost(seal): Ghost<Option<crate::scalar_closure::Seal>>,
+    Ghost(witness): Ghost<crate::front_guard::DrivePath>, Ghost(target): Ghost<usize>,
+    Ghost(sites): Ghost<OrdinaryParseSites>,
+) -> (out: Option<(crate::scalar_closure::ReplaySegment, [u64; 2],
+    Ghost<(Seq<ModeMachine>, Seq<crate::front_guard::ModeAnswer>, crate::front_guard::DrivePath)>)>)
+where
+    A: FnOnce(&'a [u8], (usize, usize), &[crate::audit_rules::RuntimeMark]) -> Result<[String; 14], E>,
+    P: FnOnce() -> Result<(String, String), E>,
+    requires old(h).launch_initial(), native_ordinary_reads(argv@, source, table),
+        program@.len() <= usize::MAX, target == root.id,
+        split <= rust.len(),
+        exists |run: render::RuntimeRun| #[trigger]
+            render::runtime_prepared(rust.take(split as int), run, approve, project)
+            && run.start <= split && rust.subrange(run.start as int, split as int) == run.bytes@,
+        render::audited(program@, compiler@, rust, split, nodes, 500_000_000, end, seal),
+        crate::front_guard::drive_delivered(witness, &end, program@, compiler@, seal),
+        witness.budget == 500_000_000 && witness.start == root,
+        render::root_outcome(program@, compiler@, render::Output { rust: rust.skip(split as int), nodes },
+            witness, end, Ok(seal)),
+        crate::front_guard::main_render_code(program@, compiler@, end.id, sites.names, sites.renderer),
+        crate::front_guard::render_rows(program@, sites.parse, sites.renderer, sites.parent, sites.caller_pc),
+        crate::front_guard::field_sites(program@, sites.parse, sites.line, sites.fields, sites.row),
+        parse == sites.parse && crate::front_guard::lookup_index(program@, compiler@, parse),
+    ensures native_entry_sources(rust, split, approve, project),
+        out.is_some() == (native_ordinary_status(source, table) == 0),
+        out.is_none() ==> ({
+            &&& final(h).fault == native_ordinary_status(source, table)
+            &&& final(h).mode == 0 && final(h).stack@.len() == 0
+            &&& final(h).heap@.len() == if !source.is_some() { 1nat }
+                else if !table.is_some() { 2nat } else { 3nat }
+        }),
+        out.is_some() ==> ({
+            let (segment, handles, view) = out.unwrap();
+            let (turns, answers, path) = view@;
+            let a = turns[125];
+            &&& segment == a.segment && segment.shaped() && segment.nodes().len() == 16
+            &&& handles@ == seq![42u64, 43u64]
+            &&& turns.len() == 126 && answers.len() == 125
+            &&& crate::front_guard::ordinary_after_second_mode(program@, compiler@, turns, answers, 5, 125)
+            &&& crate::front_guard::mode_zero_parse_prefix(program@, compiler@, turns, path)
+            &&& path.start == root && path.budget == 500_000_000
+            &&& path.v.len() == 126 && path.seg.len() == 126
+            &&& RowTrace::ordinary_shallower(path.v, 122).index_of_first(true) == Some(2)
+            &&& a.id == parse && a.vm.frame == (crate::control::ReplayFrame { pc: 4, base: 0, depth: 3 })
+            &&& a.slots[2].value == handles[0] && a.slots[7].value == handles[1]
+            &&& a.heap.words() == final(h).heap@ && a.heap.free() == final(h).memory
+            &&& a.heap.kind() == 0 && a.heap.valid() && a.heap.balanced() && a.heap.size() == 44
+            &&& final(h).mode == 0 && final(h).table == 0 && final(h).fault == 0
+            &&& a.vm.fuel == final(h).fuel && final(h).fuel == 499999795 && final(h).stack@.len() == 0
+        }),
+{
+    hide(ordinary_parse_ready);
+    let launched = native_ordinary_entry_model::<E, A, P>(h, argv, source, table, compiler, program, root,
+        Ghost(rust), Ghost(split), Ghost(nodes), Ghost(approve), Ghost(project), Ghost(end),
+        Ghost(seal), Ghost(witness), Ghost(target), Ghost(sites));
+    let Some((segment, view)) = launched else {
+        return None;
+    };
+    let ghost (_, _, _, turns, answers, path, _, _) = view@;
+    let ghost files = render::Output { rust: rust.skip(split as int), nodes };
+    proof {
+        reveal(ordinary_parse_ready);
+        crate::front_guard::ordinary_parse_index_call(program@, compiler@, parse,
+            sites.line, sites.fields, sites.row);
+        let data = match program@[parse as int].code@[2].kind {
+            Kind::Call(id) => id,
+            _ => arbitrary(),
+        };
+        crate::front_guard::ordinary_parse_init_code(program@, compiler@, parse, data,
+            sites.line, sites.fields, sites.row);
+        assert(render::has_positions(program@, compiler@, files, parse));
+        assert(path.v.last() == path.v[120] && path.seg.last() == path.seg[120]);
+    }
+    let ghost p = choose |p: render::Positions| #[trigger] p.located(program@, compiler@, parse, files);
+    let (handles, Ghost(view)) = ordinary_parse_init_model(h, program, compiler, parse,
+        Ghost(files), Ghost(p), Ghost(sites.line), Ghost(sites.fields), Ghost(sites.row),
+        Ghost(turns), Ghost(answers), Ghost(path));
+    Some((segment, handles, Ghost(view)))
 }
 
 // Extend the modeled second mode read with both original receipts.

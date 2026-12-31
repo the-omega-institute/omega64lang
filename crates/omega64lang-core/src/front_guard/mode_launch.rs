@@ -2607,7 +2607,9 @@ pub(crate) proof fn ordinary_loaded_launch_path(
         &&& v[120].active.vm.fuel == 499999798
         &&& v[120].active.vm.stack == seq![ReplayWord { value: 42, origin: None }]
         &&& v[120].active.vm == w[120].vm && v[120].active.slots == w[120].slots
+        &&& path.seg.len() == v.len() && v[120].heaps.len() > 0 && v[120].heaps.last().valid()
         &&& v[120].heaps.last().words() == w[120].heap.words()
+        &&& crate::mode_heap::covered(&v[120].heaps.last(), &w[120].heap)
         &&& v[120].heaps.last().used() <= source.len() + table.len() + 9*120
         &&& v[120].heaps.last().used() + 64 <= quota()
         &&& path.seg[120] == w[120].segment
@@ -2638,6 +2640,8 @@ pub(crate) proof fn ordinary_loaded_launch_path(
     assert(out.0.v[120].heaps.last().used() <= source.len() + table.len() + 9*120);
     reveal(projected_launch);
     assert(out.0.v[120] == w[120].launch_point(out.0.v[120].heaps));
+    reveal(mode_zero_parse_prefix);
+    assert(out.0.v.last() == out.0.v[120]);
     assert(RenderParse::ordinary_parse_result(out.0.v, parse));
     out
 }
