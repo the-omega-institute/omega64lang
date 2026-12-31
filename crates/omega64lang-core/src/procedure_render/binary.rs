@@ -1915,6 +1915,59 @@ pub(super) fn ordinary_zero_fields_read(
     ((start, stop), Ghost(states))
 }
 
+// The empty-table branch uses the length read by the same receiver.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_empty_skip_read(
+    h: &mut H, Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+) -> (out: (u64, Ghost<Seq<H>>))
+    requires ({
+        let (fs, bytes, files, id, p) = site;
+        &&& id < fs.len() && 38 < fs[id as int].code@.len()
+        &&& procedure::valid_function(fs, PRIMITIVES@, id as int)
+        &&& p.located(fs, bytes, id, files) && p.at[26].live
+        &&& fs[id as int].code@[26].kind == Kind::Local(crate::control::Local::Set(6))
+        &&& fs[id as int].code@[27].kind == Kind::Local(crate::control::Local::Get(6))
+        &&& fs[id as int].code@[28].kind == Kind::Op(13)
+        &&& fs[id as int].code@[29].kind == Kind::If(38)
+    }),
+    old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+    old(h).stack@ == seq![44u64] && old(h).fuel >= 6
+        && old(h).heap@.len() == 45 && old(h).heap@[44]@.len() == 0,
+    ensures ({
+        let (condition, view) = out;
+        let states = view@;
+        &&& condition == 0 && states.len() == 4 && states[3] == *final(h)
+        &&& states[0].stack@.len() == 0 && states[0].fuel + 1 == old(h).fuel
+        &&& states[1].stack@ == seq![44u64] && states[1].fuel + 2 == old(h).fuel
+        &&& states[2].stack@ == seq![condition] && states[2].fuel + 5 == old(h).fuel
+        &&& final(h).stack@.len() == 0 && final(h).fuel + 6 == old(h).fuel
+        &&& final(h).fault == 0 && old(h).env(final(h)) && old(h).heap@ == final(h).heap@
+    }),
+{
+    proof {
+        let (fs, bytes, files, id, p) = site;
+        render::flow::follow(p, fs, bytes, files, id, 26, 27);
+        render::flow::follow(p, fs, bytes, files, id, 27, 28);
+        render::flow::follow(p, fs, bytes, files, id, 28, 29);
+        render::flow::follow(p, fs, bytes, files, id, 29, 38);
+        assert forall |pc: int| 26 <= pc <= 29 implies #[trigger] p.emit[pc] by {
+            assert(p.at[pc].live);
+            render::flow::emitted(p, fs, bytes, files, id, pc);
+            ordinary_guard_statement(p, fs, bytes, files, id, pc);
+        }
+    }
+    let handle = h.take();
+    let ghost stored = *h;
+    let _ = h.p(handle);
+    let ghost read = *h;
+    proof { assert(h.ordinary_len_input()); }
+    let _ = h.op(13);
+    let ghost length = *h;
+    let condition = h.take();
+    let ghost states = seq![stored, read, length, *h];
+    (condition, Ghost(states))
+}
+
 // The local has already been selected by the decoded Get(0). The
 // native operations use that same handle and the exact literal bytes.
 #[verifier::spinoff_prover]

@@ -4108,6 +4108,67 @@ fn ordinary_first_zero_fields_model(
         heap, compared, *segment, (equal, condition));
     Ghost((turns, answers, returned))
 }
+#[verifier::spinoff_prover]
+fn ordinary_empty_skip_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>,
+    Ghost(w): Ghost<Seq<ModeMachine>>, Ghost(o): Ghost<Seq<crate::front_guard::ModeAnswer>>,
+    Ghost(path): Ghost<crate::front_guard::DrivePath>,
+) -> (out: Ghost<(Seq<ModeMachine>, Seq<crate::front_guard::ModeAnswer>, crate::front_guard::DrivePath)>)
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        fs[sites.parse as int].code@.len() <= usize::MAX,
+        p.located(fs, compiler@, sites.parse, files) && p.at[26].live,
+        w.len() == 175 && o.len() == 174 && path.v.len() == 175,
+        crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, 174),
+        crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path),
+        ({
+            let a = w[174];
+            &&& a.id == sites.parse && a.vm.frame.pc == 26 && a.vm.frame.base == 0
+            &&& a.vm.stack == seq![expansion::lit(44)] && a.slots.len() == 8
+            &&& a.vm.fuel == old(h).fuel && a.heap.words() == old(h).heap@
+            &&& *old(segment) == a.segment
+        }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@ == seq![44u64] && old(h).fuel >= 6
+            && old(h).heap@.len() == 45 && old(h).heap@[44]@.len() == 0,
+        old(segment).shaped() && old(segment).nodes().len() + 3 <= crate::audit_rules::K5_ROWS,
+    ensures ({
+        let (turns, answers, extended) = out@;
+        let b = turns[178];
+        &&& turns.len() == 179 && answers.len() == 178 && turns.take(175) == w && answers.take(174) == o
+        &&& extended.v.len() == 179 && extended.seg.len() == 179
+        &&& extended.v.take(175) == path.v && extended.seg.take(175) == path.seg
+        &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, 178)
+        &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, extended)
+        &&& b.id == sites.parse && b.vm.frame.pc == 38 && b.slots == w[174].slots.update(6, expansion::lit(44))
+        &&& b.vm.stack.len() == 0 && b.vm.fuel == final(h).fuel && final(h).fuel + 6 == old(h).fuel
+        &&& b.heap == w[174].heap && b.segment == *final(segment)
+        &&& final(segment).shaped() && final(segment).nodes().len() == old(segment).nodes().len() + 3
+        &&& final(h).fault == 0 && final(h).stack@.len() == 0
+        &&& old(h).env(final(h)) && old(h).heap@ == final(h).heap@
+    }),
+{
+    proof {
+        crate::front_guard::ordinary_empty_skip_code(fs, sites.parse, sites.line, sites.fields, sites.row);
+    }
+    let (condition, Ghost(states)) = binary::ordinary_empty_skip_read(h,
+        Ghost((fs, compiler@, files, sites.parse, p)));
+    let ghost initial = *segment;
+    let test = expansion::Expansion::Condition(ReplayWord { value: condition, origin: None });
+    let receipt = segment.expand(test);
+    proof { ordinary_guard_unsealed_rows(&initial, segment, test, receipt); }
+    let written = receipt.unwrap().1.unwrap();
+    let ghost steps = Seq::new(states.len(), |i: int| (states[i].stack@, states[i].fuel));
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+    }
+    let ghost (turns, answers, extended) = crate::front_guard::ordinary_empty_skip_path(
+        fs, compiler@, sites.parse, sites.line, sites.fields, sites.row, w, o, path, steps, *segment, written);
+    Ghost((turns, answers, extended))
+}
+
 }
 
 // The host supplies the decoded second argument after a successful read.
