@@ -3326,6 +3326,71 @@ pub(super) fn ordinary_row_limit_read(
     (full, Ghost(measured))
 }
 
+// Keep both lookup arguments on the original receiver while reading field zero.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_row_first_field_read(
+    h: &mut H, locals: [u64; 3],
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+) -> (out: (u64, Ghost<Seq<(Seq<u64>, u64)>>))
+    requires ({
+        let (fs, bytes, files, row, p) = site;
+        &&& row < fs.len() && crate::front_guard::operation_site(fs[row as int].code@)
+        &&& procedure::valid_program(fs, PRIMITIVES@) && fs[row as int].code@.len() <= usize::MAX
+        &&& fs[row as int].code@[12].depth == 0
+        &&& p.located(fs, bytes, row, files) && p.at[12].live
+    }),
+    old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+    old(h).stack@.len() == 0 && old(h).fuel >= 8,
+    old(h).valid(locals[2]) && !crate::buffer_rules::is_stream_spec(0, locals[2]),
+    0 < old(h).heap@[locals[2] as int]@.len() <= 5,
+    ensures ({
+        let (field, observed) = out;
+        let steps = observed@;
+        let fuel = old(h).fuel;
+        &&& field == old(h).heap@[locals[2] as int]@[0]
+        &&& steps.len() == 5
+        &&& steps[0].0 == seq![locals[0]] && steps[0].1+1 == fuel
+        &&& steps[1].0 == seq![locals[0], locals[1]] && steps[1].1+2 == fuel
+        &&& steps[2].0 == seq![locals[0], locals[1], locals[2]] && steps[2].1+3 == fuel
+        &&& steps[3].0 == seq![locals[0], locals[1], locals[2], 0u64] && steps[3].1+4 == fuel
+        &&& steps[4] == (final(h).stack@, final(h).fuel)
+        &&& final(h).stack@ == seq![locals[0], locals[1], field] && final(h).fuel+8 == fuel
+        &&& final(h).fault == 0 && old(h).env(final(h)) && final(h).heap@ == old(h).heap@
+        &&& site.4.at[17].live
+    }),
+{
+    proof {
+        let (fs, bytes, files, row, p) = site;
+        crate::front_guard::ordinary_row_first_field_code(fs, row);
+        render::flow::follow(p, fs, bytes, files, row, 12, 13);
+        render::flow::follow(p, fs, bytes, files, row, 13, 14);
+        render::flow::follow(p, fs, bytes, files, row, 14, 15);
+        render::flow::follow(p, fs, bytes, files, row, 15, 16);
+        render::flow::follow(p, fs, bytes, files, row, 16, 17);
+        assert forall |pc: int| 12 <= pc < 17 implies #[trigger] p.emit[pc] by {
+            render::flow::emitted(p, fs, bytes, files, row, pc);
+            ordinary_guard_statement(p, fs, bytes, files, row, pc);
+        }
+    }
+    let _ = h.p(locals[0]);
+    let ghost names = (h.stack@, h.fuel);
+    let _ = h.p(locals[1]);
+    let ghost index = (h.stack@, h.fuel);
+    let _ = h.p(locals[2]);
+    let ghost table = (h.stack@, h.fuel);
+    let _ = h.p(0);
+    let ghost at = (h.stack@, h.fuel);
+    proof {
+        assert(h.stack@ =~= seq![locals[0], locals[1], locals[2], 0u64]);
+        assert(h.heap@ == old(h).heap@);
+        assert(h.ordinary_at_input());
+    }
+    let _ = h.op(14);
+    let field = h.stack[2];
+    let ghost steps = seq![names, index, table, at, (h.stack@, h.fuel)];
+    (field, Ghost(steps))
+}
+
 // The four emitted statements update the cursor on the current receiver.
 // The closing brace has no H operation, including no tick.
 #[verifier::spinoff_prover]

@@ -11102,6 +11102,74 @@ fn ordinary_row_limit_model(
     Ok((full,Ghost(next)))
 }
 
+// Connect the physical read to the ordinary trace before entering operation_id.
+#[verifier::spinoff_prover]
+fn ordinary_row_first_field_model(
+    h: &mut H, locals: [u64; 3], compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(row): Ghost<usize>,
+    Ghost(trace): Ghost<OrdinaryLineTrace>, Ghost(field_bytes): Ghost<Seq<u8>>,
+) -> (out: (u64, Ghost<OrdinaryLineTrace>))
+    requires row < fs.len() && crate::front_guard::operation_site(fs[row as int].code@),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        fs[row as int].code@.len() <= usize::MAX && fs[row as int].code@[12].depth == 0,
+        p.located(fs, compiler@, row, files) && p.at[12].live, ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            let table = a.slots[0].value;
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& crate::front_guard::ordinary_row_first_field_start(a, row)
+            &&& locals@ == values(seq![a.slots[2], a.slots[3], a.slots[0]])
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.vm.fuel == old(h).fuel
+            &&& crate::front_guard::token_bytes(&path.v.last().heaps.last(),
+                a.heap.words()[table as int]@[0], field_bytes)
+        }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@.len() == 0 && old(h).fuel >= 8,
+    ensures ({
+        let (field, receipt) = out;
+        let (turns, answers, path) = receipt@;
+        let a = trace.0.last();
+        let b = turns.last();
+        &&& field == old(h).heap@[locals[2] as int]@[0]
+        &&& final(h).stack@ == seq![locals[0], locals[1], field]
+        &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@
+        &&& final(h).fault == 0 && final(h).fuel+8 == old(h).fuel && p.at[17].live
+        &&& ordinary_line_extends(trace, receipt@)
+        &&& turns.len() == trace.0.len()+5 && answers.len() == trace.1.len()+5
+        &&& path.v.len() == turns.len() && path.seg.len() == turns.len()
+        &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
+        &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, path)
+        &&& b == (ModeMachine { vm: b.vm, ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 17, ..a.vm.frame })
+        &&& b.vm.stack == seq![a.slots[2], a.slots[3], expansion::lit(field)]
+        &&& b.vm.fuel == final(h).fuel
+        &&& path.v.last().heaps == trace.2.v.last().heaps.push(trace.2.v.last().heaps.last())
+        &&& path.seg.last() == trace.2.seg.last()
+        &&& crate::front_guard::token_bytes(&path.v.last().heaps.last(), field, field_bytes)
+    }),
+{
+    let ghost (w, o, path) = trace;
+    let ghost a = w.last();
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+        assert(locals[2] == a.slots[0].value);
+        assert(h.valid(locals[2]));
+    }
+    let (field, Ghost(measured)) = binary::ordinary_row_first_field_read(
+        h, locals, Ghost((fs, compiler@, files, row, p)));
+    proof {
+        assert(crate::front_guard::ordinary_row_first_field_measurement(a, measured));
+    }
+    let ghost next = crate::front_guard::ordinary_row_first_field_path(
+        fs, compiler@, row, field_bytes, w, o, path, measured);
+    proof { assert(ordinary_line_extends(trace, next)); }
+    (field, Ghost(next))
+}
+
 // An empty field table follows the original Len/If branch and Add/End backedge.
 #[verifier::spinoff_prover]
 fn ordinary_empty_backedge_model(
