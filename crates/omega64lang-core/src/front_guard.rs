@@ -87766,6 +87766,7 @@ pub(crate) use mode_launch::{
     ordinary_nonempty_fields_machine, ordinary_nonempty_fields_steps, ordinary_fields_head_record, ordinary_nonempty_fields_path,
     ordinary_fields_resume_start, ordinary_fields_resume_path,
     ordinary_zero_fields_scan, ordinary_zero_fields_scan_at, ordinary_empty_skip_code, ordinary_parse_fields_gate_path,
+    ordinary_row_call_setup_code, ordinary_row_call_setup_path, ordinary_row_call_setup_words,
     ordinary_parse_advance_code, ordinary_parse_advance_path,
     ordinary_repeat_guard_path,
     ordinary_field_read_code, ordinary_field_read_start, ordinary_field_read_states, ordinary_field_read_path,
