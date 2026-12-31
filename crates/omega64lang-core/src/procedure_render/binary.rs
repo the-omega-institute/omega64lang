@@ -1,6 +1,6 @@
 //! Generated operations 0 through 27 on the same stack, heap and buffer views.
-//! The replay access and edit contracts use mode 3. Ordinary Len and word
-//! append can also use the dispatcher with no pending table load.
+//! The replay access and edit contracts use mode 3. Ordinary Len, word
+//! append and diagnostics can also use the dispatcher with no pending table load.
 //! Each modeled fault corresponds to the first diagnostic followed by exit.
 #![allow(unused_mut, unused_variables, unused_assignments, dead_code)]
 use super::{H,packed,correspondence};
@@ -70,6 +70,10 @@ spec fn good(&self,x:u64)->bool {0<x<self.heap@.len()}
 spec fn ordinary_len_input(&self)->bool {
     &&& self.mode==0 && self.table==0 && self.fault==0
     &&& 0<self.stack@.len()<=16384 && self.valid(self.stack@.last())
+}
+spec fn ordinary_fail_input(&self) -> bool {
+    &&& self.ordinary_len_input()
+    &&& !crate::buffer_rules::is_stream_spec(0, self.stack@.last())
 }
 spec fn ordinary_at_input(&self) -> bool {
     let stack = self.stack@;
@@ -3284,6 +3288,68 @@ pub(super) fn ordinary_row_length_read(
     (length, Ghost(steps))
 }
 
+// Materialize and report the parser diagnostic on the original receiver.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_parse_diagnostic_read(
+    h: &mut H, compiler: &[u8], start: usize, end: usize,
+    Ghost(site): Ghost<(Seq<Function>, Output, usize, Positions)>,
+) -> (out: (u64, Ghost<H>))
+    requires ({
+        let (fs, files, parse, p) = site;
+        &&& parse < fs.len() && procedure::valid_function(fs, PRIMITIVES@, parse as int)
+        &&& p.located(fs, compiler@, parse, files) && p.at[47].live
+        &&& 48 < fs[parse as int].code@.len()
+        &&& fs[parse as int].code@[47].kind == (Kind::Text { start, end })
+        &&& fs[parse as int].code@[48].kind == Kind::Op(23)
+    }),
+        start <= end <= compiler.len() && end-start == 13,
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0 && old(h).stack@.len() == 0,
+        6 <= old(h).heap@.len() <= 2_000_000 && old(h).memory >= 104 && old(h).fuel >= 3,
+    ensures ({
+        let (handle, text) = out;
+        let literal = compiler@.subrange(start as int,end as int);
+        &&& text@.fault == 0 && text@.fuel+1 == old(h).fuel && text@.memory+104 == old(h).memory
+        &&& text@.mode == 0 && text@.table == 0 && text@.pending == old(h).pending
+        &&& handle == old(h).heap@.len() && text@.stack@ == seq![handle]
+        &&& text@.heap@.len() == old(h).heap@.len()+1
+        &&& forall |i:int| 0 <= i < old(h).heap@.len() ==> (#[trigger] text@.heap@[i]) == old(h).heap@[i]
+        &&& site.3.at[48].live
+        &&& final(h).heap == text@.heap && final(h).heap@[handle as int]@ == Seq::new(13, |i:int| literal[i] as u64)
+        &&& final(h).files == old(h).files && final(h).name == old(h).name && final(h).budget == old(h).budget
+        &&& final(h).mode == 0 && final(h).table == 0 && final(h).bytes == old(h).bytes
+        &&& final(h).pending@ == literal && final(h).fault == 23
+        &&& final(h).stack@.len() == 0 && final(h).fuel+3 == old(h).fuel && final(h).memory+104 == old(h).memory
+    }),
+{
+    proof {
+        let (fs, files, parse, p) = site;
+        render::flow::follow(p,fs,compiler@,files,parse,47,48);
+        render::flow::emitted(p,fs,compiler@,files,parse,47);
+        render::flow::emitted(p,fs,compiler@,files,parse,48);
+        ordinary_guard_statement(p,fs,compiler@,files,parse,47);
+        ordinary_guard_statement(p,fs,compiler@,files,parse,48);
+        assert(h.admissible());
+    }
+    let _ = h.text(&compiler[start..end]);
+    let ghost text = *h;
+    proof {
+        assert(h.stack@ =~= seq![old(h).heap@.len() as u64]);
+        assert(h.ordinary_fail_input());
+    }
+    let handle = h.stack[0];
+    let _ = h.op(23);
+    proof {
+        let c = text.heap@[handle as int]@;
+        let literal = compiler@.subrange(start as int,end as int);
+        assert forall |i:int| 0 <= i < c.len() implies #[trigger] c[i] <= 255 by {
+            assert(c[i] == literal[i] as u64);
+        }
+        correspondence(c,h.pending@,if h.fault==23 {0u8} else {5u8});
+        assert(h.pending@ =~= literal);
+    }
+    (handle, Ghost(text))
+}
+
 // Evaluate the original row-capacity branch with the length just read.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_row_limit_read(
@@ -6182,7 +6248,7 @@ let a=s0;self.table=a;
 }
 let s0=r0;
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<=27,25<=r0<=26 ==> 4<=old(self).stack@.len(),r0==24 ==> old(self).save_ready(),r0==23 ==> old(self).ready() && 0<old(self).stack@.len(),r0==19 ==> (old(self).bounded() || old(self).ordinary_slice_input()) && 3<=old(self).stack@.len(),16<=r0<=21 ==> 2<=old(self).stack@.len() && (old(self).bounded() || (r0==16 && old(self).ordinary_word_append_input()) || (r0==19 && old(self).ordinary_slice_input())),13<=r0<=15 ==> arity(r0)<=old(self).stack@.len() && (old(self).ready() || (r0==13 && old(self).ordinary_len_input() && 3<=old(self).fuel) || (r0==14 && old(self).ordinary_at_input())),old(self).fault==0,old(self).stack@.len()<=16384,r0==12 ==> old(self).admissible(),ensures r0==27 ==> old(self).read_mode(final(self)),25<=r0<=26 ==> old(self).changed(final(self),r0),r0==24 ==> old(self).stored(final(self)),r0==23 ==> old(self).halted(final(self)),r0==22 ==> old(self).dropped(final(self)),r0==21 ==> old(self).printed(final(self)),r0==20 ==> old(self).equal_result(final(self)),r0==19 ==> old(self).sliced(final(self)),16<=r0<=18 ==> old(self).edit_result(final(self),r0),r0<=15 ==> old(self).env(final(self)),13<=r0<=15 && old(self).ready() ==> old(self).ran(final(self),r0),r0==13 && old(self).ordinary_len_input() ==> old(self).ordinary_len_read(final(self)),r0==14 && old(self).ordinary_at_input() ==> old(self).ran(final(self),14),r0<12 ==> effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 && old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 ==> final(self).heap@==old(self).heap@ && final(self).memory==old(self).memory,r0==12 ==> old(self).op12(final(self)),out==0,))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<=27,25<=r0<=26 ==> 4<=old(self).stack@.len(),r0==24 ==> old(self).save_ready(),r0==23 ==> (old(self).ready() || old(self).ordinary_fail_input()) && 0<old(self).stack@.len(),r0==19 ==> (old(self).bounded() || old(self).ordinary_slice_input()) && 3<=old(self).stack@.len(),16<=r0<=21 ==> 2<=old(self).stack@.len() && (old(self).bounded() || (r0==16 && old(self).ordinary_word_append_input()) || (r0==19 && old(self).ordinary_slice_input())),13<=r0<=15 ==> arity(r0)<=old(self).stack@.len() && (old(self).ready() || (r0==13 && old(self).ordinary_len_input() && 3<=old(self).fuel) || (r0==14 && old(self).ordinary_at_input())),old(self).fault==0,old(self).stack@.len()<=16384,r0==12 ==> old(self).admissible(),ensures r0==27 ==> old(self).read_mode(final(self)),25<=r0<=26 ==> old(self).changed(final(self),r0),r0==24 ==> old(self).stored(final(self)),r0==23 ==> old(self).halted(final(self)),r0==22 ==> old(self).dropped(final(self)),r0==21 ==> old(self).printed(final(self)),r0==20 ==> old(self).equal_result(final(self)),r0==19 ==> old(self).sliced(final(self)),16<=r0<=18 ==> old(self).edit_result(final(self),r0),r0<=15 ==> old(self).env(final(self)),13<=r0<=15 && old(self).ready() ==> old(self).ran(final(self),r0),r0==13 && old(self).ordinary_len_input() ==> old(self).ordinary_len_read(final(self)),r0==14 && old(self).ordinary_at_input() ==> old(self).ran(final(self),14),r0<12 ==> effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 && old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 ==> final(self).heap@==old(self).heap@ && final(self).memory==old(self).memory,r0==12 ==> old(self).op12(final(self)),out==0,))]
 fn op(&mut self,mut r0:u64,)->u64{
 proof! { parts(self.stack@); }
 let mut r1=0u64;
