@@ -2120,12 +2120,16 @@ impl NativeEntryObservation {
     }
 }
 
+#[verifier::spinoff_prover]
 proof fn bind_native_entry_observation(
     function: usize, h: &H, model: HStateProjection, source: Seq<u8>, table: Seq<u8>,
 )
     requires binary::relay::ordinary_entry_projection(h, source, table, model),
     ensures NativeEntryObservation::from_reads(function, source, table).agrees(function, model),
+        render::ordinary_native_load_states(source, table).3 == model,
 {
+    render::ordinary_native_load_state_effect(source, table);
+    let entry = render::ordinary_native_load_states(source, table).3;
     let observed = NativeEntryObservation::from_reads(function, source, table);
     assert(observed.stack =~= model.stack);
     assert(observed.memory == model.memory);
@@ -2134,6 +2138,11 @@ proof fn bind_native_entry_observation(
             assert(observed.heap[i] =~= model.heap[i]);
         }
     });
+    assert(entry.heap == observed.heap);
+    assert(entry.stack =~= model.stack);
+    assert(entry.bytes.0 =~= model.bytes.0 && entry.bytes.1 =~= model.bytes.1);
+    assert(entry.pending =~= model.pending && entry.name =~= model.name);
+    assert(entry == model);
 }
 
 // Use the receiver from run and the outcomes of the original launch reads.
@@ -2208,6 +2217,7 @@ where
                 == b"fn main(){run(f"@ + crate::business_render::decimal(root.id as u64) + b");}\n"@
             &&& NativeEntryObservation::from_reads(target, native_read_bytes(source),
                 native_read_bytes(table)).agrees(rows[0].active.id, states[0])
+            &&& render::ordinary_native_load_states(native_read_bytes(source), native_read_bytes(table)).3 == states[0]
             &&& binary::ordinary_guard_eq_take(states[2], states[3], states[4], 0)
             &&& rows[2].record_answer(program@, rows[3], &turns[2].segment, &turns[3].segment)
             &&& rows[3].record_answer(program@, rows[4], &turns[3].segment, &turns[4].segment)

@@ -2536,11 +2536,225 @@ where
             && run.start <= split && rust.subrange(run.start as int, split as int) == run.bytes@,
     ensures exists |run: RuntimeRun| #[trigger] runtime_prepared(rust.take(split as int), run, approve, project)
         && run.start <= split && rust.subrange(run.start as int, split as int) == run.bytes@
-        && audited_native_entry(fs, bytes, rust, split, nodes, root.id, run, approve, project),
+        && audited_native_entry(fs, bytes, rust, split, nodes, root.id, run, approve, project)
+        && audited_native_load_sites(rust, split, run, approve, project),
 {
     let run = choose |run: RuntimeRun| #[trigger] runtime_prepared(rust.take(split as int), run, approve, project)
         && run.start <= split && rust.subrange(run.start as int, split as int) == run.bytes@;
     prove_audited_native_entry(fs, bytes, rust, split, nodes, budget, root, seal, run, approve, project);
+    prove_audited_native_load_sites(fs, bytes, rust, split, nodes, root.id, run, approve, project);
+}
+
+
+// The scalar fields are copied by the constructor projection. Require
+// their actual initialization as well as the already checked run shape.
+pub open spec fn ordinary_native_run_bytes() -> Seq<u8> {
+    use vstd::string::StringSliceAdditionalSpecFns;
+    crate::business_runtime::RUN_HEAD.spec_bytes()
+        + b"mode: 0,\nfuel: 0,\nmemory: 0,\nbudget: 0,\ntable: 0,\nstack: vec![],\nheap: vec![vec![]],\nbytes: [vec![],vec![]],\nargs: vec![],\ninput: String::new(),\npending: vec![],\nname: String::new(),\nkeys: vec![],\nfiles: Default::default(),\ndest: Default::default(),\nstage: Default::default(),\nio: Ok(()),\n"@
+        + crate::business_runtime::RUN_TAIL.spec_bytes()
+}
+
+pub open spec fn ordinary_native_initial() -> HStateProjection {
+    HStateProjection {
+        mode: 0, table: 0, fault: 0, fuel: 0, memory: 0, budget: 0,
+        heap: seq![Seq::<u64>::empty()], stack: Seq::empty(),
+        files: crate::procedure::ReplayFiles { rust: None, nodes: None },
+        bytes: (Seq::empty(), Seq::empty()), pending: Seq::empty(), name: Seq::empty(),
+    }
+}
+
+// The two successful reads preserve the borrow. The source gets the
+// fresh handle 1. The next fresh handle is also the table's destination;
+// only after both reads return does launch make the three empty handles.
+#[verifier::opaque]
+pub open spec fn ordinary_native_load_states(source: Seq<u8>, table: Seq<u8>)
+    -> (HStateProjection, HStateProjection, HStateProjection, HStateProjection)
+{
+    let empty = Seq::<u64>::empty();
+    let source_words = Seq::new(source.len(), |i: int| source[i] as u64);
+    let table_words = Seq::new(table.len(), |i: int| table[i] as u64);
+    let init = ordinary_native_initial();
+    let start = HStateProjection { fuel: 499_999_997, memory: 256_000_000, budget: 50_331_648, ..init };
+    let opening_source = HStateProjection { heap: start.heap.push(empty), ..start };
+    let read_source = HStateProjection {
+        heap: opening_source.heap.update(1, opening_source.heap[1] + source_words),
+        memory: (opening_source.memory as int - 8 * source.len()) as u64,
+        ..opening_source
+    };
+    let opening_table = HStateProjection { heap: read_source.heap.push(empty), ..read_source };
+    let read_table = HStateProjection {
+        heap: opening_table.heap.update(2, opening_table.heap[2] + table_words),
+        memory: (opening_table.memory as int - 8 * table.len()) as u64,
+        ..opening_table
+    };
+    let entered = HStateProjection { heap: read_table.heap.push(empty).push(empty).push(empty), ..read_table };
+    (init, read_source, read_table, entered)
+}
+
+// This is the state effect of the already selected mode-zero branch on
+// two successful bounded Read returns. Compiler source bytes are absent
+// from the state effect.
+#[verifier::spinoff_prover]
+pub proof fn ordinary_native_load_state_effect(source: Seq<u8>, table: Seq<u8>)
+    requires source.len() <= 524288, table.len() <= 524288,
+    ensures ({
+        let (init, first, second, entry) = ordinary_native_load_states(source, table);
+        let empty = Seq::<u64>::empty();
+        let source_words = Seq::new(source.len(), |i: int| source[i] as u64);
+        let table_words = Seq::new(table.len(), |i: int| table[i] as u64);
+        &&& init == ordinary_native_initial()
+        &&& first == (HStateProjection {
+            fuel: 499_999_997, budget: 50_331_648, heap: seq![empty, source_words],
+            memory: (256_000_000 - 8 * source.len()) as u64, ..init
+        })
+        &&& second == (HStateProjection {
+            heap: first.heap.push(table_words),
+            memory: (256_000_000 - 8 * (source.len() + table.len())) as u64, ..first
+        })
+        &&& entry == (HStateProjection { heap: second.heap.push(empty).push(empty).push(empty), ..second })
+        &&& entry.heap == seq![empty, source_words, table_words, empty, empty, empty]
+        &&& 8 * source.len() <= 256_000_000 && 8 * table.len() <= first.memory
+    }),
+{
+    reveal(ordinary_native_load_states);
+    let (init, first, second, entry) = ordinary_native_load_states(source, table);
+    let empty = Seq::<u64>::empty();
+    let source_words = Seq::new(source.len(), |i: int| source[i] as u64);
+    let table_words = Seq::new(table.len(), |i: int| table[i] as u64);
+    assert(first.heap =~= seq![empty, source_words]);
+    assert(second.heap =~= first.heap.push(table_words));
+    assert(entry.heap =~= seq![empty, source_words, table_words, empty, empty, empty]);
+}
+
+/// The startup code slices approved by the original production audit.
+#[verifier::prophetic]
+#[verifier::opaque]
+pub open spec fn audited_native_load_sites<'a, E, A, P>(
+    rust: Seq<u8>, split: usize, run: RuntimeRun, approve: A, project: P,
+) -> bool
+where
+    A: FnOnce(&'a [u8], (usize, usize), &[RuntimeMark]) -> Result<[String; 14], E>,
+    P: FnOnce() -> Result<(String, String), E>,
+{
+    let prefix = rust.take(split as int);
+    exists |input: &'a [u8], reference: (usize, usize), marks: &[RuntimeMark],
+            methods: [String; 14], startup: (String, String), ranges: Seq<(int, int)>, parts: Seq<Seq<u8>>| {
+            &&& #[trigger] approve.ensures((input, reference, marks), Ok(methods))
+            &&& #[trigger] project.ensures((), Ok(startup))
+            &&& input@ == prefix
+            &&& prepared_runtime_sections(prefix, run, marks@, methods@,
+                encode_utf8(startup.0@), encode_utf8(startup.1@))
+            &&& ranges.len() == 6 && parts.len() == 6
+            &&& #[trigger] ranges[5] == (run.start as int, split as int)
+            &&& parts[5] == run.bytes@
+            &&& ranges[4].1 == run.start
+            &&& (forall |i: int| 0 <= i < 6 ==> ({
+                let (begin, end) = #[trigger] ranges[i];
+                0 <= begin <= end <= split && rust.subrange(begin, end) == parts[i]
+            }))
+            &&& (forall |i: int| 0 <= i < 4 ==> ({
+                let (begin, end) = #[trigger] ranges[i];
+                &&& begin == crate::audit_rules::runtime_method_boundary(prefix, marks@, i+1)
+                &&& end == crate::audit_rules::runtime_method_boundary(prefix, marks@, i+2)
+                &&& parts[i] == encode_utf8(methods[i+1]@)
+            }))
+            &&& ranges[4].0 == crate::audit_rules::runtime_method_boundary(prefix, marks@, 14)
+                + encode_utf8(startup.0@).len()
+            &&& #[trigger] parts[4] == encode_utf8(startup.1@)
+        }
+}
+
+// Keep the four methods and both call bodies in the artifact that was
+// checked. This proof does not run the constructor or a reader.
+#[verifier::spinoff_prover]
+proof fn prove_audited_native_load_sites<'a, E, A, P>(
+    fs: Seq<Function>, compiler: Seq<u8>, rust: Seq<u8>, split: usize, nodes: Seq<u8>,
+    id: usize, run: RuntimeRun, approve: A, project: P,
+)
+where
+    A: FnOnce(&'a [u8], (usize, usize), &[RuntimeMark]) -> Result<[String; 14], E>,
+    P: FnOnce() -> Result<(String, String), E>,
+    requires audited_native_entry(fs, compiler, rust, split, nodes, id, run, approve, project),
+    ensures audited_native_load_sites(rust, split, run, approve, project),
+{
+    use crate::audit_rules::{native_entry_shape, runtime_method_boundary, runtime_method_matched};
+    use vstd::string::StringSliceAdditionalSpecFns;
+
+    reveal(audited_native_entry);
+    let prefix = rust.take(split as int);
+    let (input, reference, marks, methods, startup, calls) = choose |
+        input: &'a [u8], reference: (usize, usize), marks: &[RuntimeMark],
+        methods: [String; 14], startup: (String, String), calls: (usize, usize)| {
+        let publication = encode_utf8(startup.0@);
+        let launch = encode_utf8(startup.1@);
+        let begin = runtime_method_boundary(prefix, marks@, 14) + publication.len();
+        let entry_at = begin + calls.0;
+        let launch_at = run.start + calls.1;
+        let entry_line = crate::audit_rules::ENTRY_CALL.spec_bytes();
+        let launch_line = crate::audit_rules::LAUNCH_CALL.spec_bytes();
+        &&& #[trigger] approve.ensures((input, reference, marks), Ok(methods))
+        &&& #[trigger] project.ensures((), Ok(startup))
+        &&& input@ == prefix
+        &&& prepared_runtime_sections(prefix, run, marks@, methods@, publication, launch)
+        &&& 0 <= begin <= run.start && rust.subrange(begin, run.start as int) == launch
+        &&& #[trigger] native_entry_shape(encode_utf8(startup.1@), run.bytes@, calls.0 as int, calls.1 as int)
+        &&& rust.subrange(entry_at, entry_at + entry_line.len()) == entry_line
+        &&& rust.subrange(launch_at, launch_at + launch_line.len()) == launch_line
+    };
+    let launch = runtime_method_boundary(prefix, marks@, 14) + encode_utf8(startup.0@).len();
+    let ranges = Seq::new(6, |i: int| {
+        if i < 4 {
+            (runtime_method_boundary(prefix, marks@, i+1), runtime_method_boundary(prefix, marks@, i+2))
+        } else if i == 4 { (launch, run.start as int) }
+        else { (run.start as int, split as int) }
+    });
+    let parts = Seq::new(6, |i: int| if i < 4 { encode_utf8(methods[i+1]@) }
+        else if i == 4 { encode_utf8(startup.1@) } else { run.bytes@ });
+    assert forall |i: int| 0 <= i < 6 implies ({
+        let (begin, end) = #[trigger] ranges[i];
+        0 <= begin <= end <= split && rust.subrange(begin, end) == parts[i]
+    }) by {
+        if i < 4 {
+            assert(runtime_method_matched(prefix, marks@, methods@, i+1));
+            let (begin, end) = ranges[i];
+            assert(rust.subrange(begin, end) =~= prefix.subrange(begin, end));
+        }
+    }
+    assert(ranges[4] == (launch, run.start as int) && ranges[5] == (run.start as int, split as int));
+    assert(parts[4] == encode_utf8(startup.1@) && parts[5] == run.bytes@);
+    reveal(audited_native_load_sites);
+    assert(audited_native_load_sites(rust, split, run, approve, project));
+}
+
+// Couple the fixed constructor to the successful ordinary load
+// calculation. Invoking the checked sections on one borrow remains
+// the host step.
+#[verifier::spinoff_prover]
+pub proof fn audited_ordinary_native_load<'a, E, A, P>(
+    fs: Seq<Function>, compiler: Seq<u8>, rust: Seq<u8>, split: usize, nodes: Seq<u8>,
+    id: usize, run: RuntimeRun, approve: A, project: P, source: Seq<u8>, table: Seq<u8>,
+)
+where
+    A: FnOnce(&'a [u8], (usize, usize), &[RuntimeMark]) -> Result<[String; 14], E>,
+    P: FnOnce() -> Result<(String, String), E>,
+    requires audited_native_entry(fs, compiler, rust, split, nodes, id, run, approve, project),
+        run.bytes@ == ordinary_native_run_bytes(),
+        source.len() <= 524288, table.len() <= 524288,
+    ensures audited_native_load_sites(rust, split, run, approve, project), ({
+        let (init, first, second, entry) = ordinary_native_load_states(source, table);
+        let source_words = Seq::new(source.len(), |i: int| source[i] as u64);
+        let table_words = Seq::new(table.len(), |i: int| table[i] as u64);
+        &&& init == ordinary_native_initial()
+        &&& first.heap == seq![Seq::<u64>::empty(), source_words]
+        &&& second.heap == first.heap.push(table_words)
+        &&& entry.heap == second.heap.push(Seq::empty()).push(Seq::empty()).push(Seq::empty())
+        &&& entry.fuel == 499_999_997 && entry.budget == 50_331_648
+        &&& entry.memory as int + 8 * (source.len() + table.len()) == 256_000_000
+    }),
+{
+    prove_audited_native_load_sites(fs, compiler, rust, split, nodes, id, run, approve, project);
+    ordinary_native_load_state_effect(source, table);
 }
 
 /// The host preparation and the final comparison concern one prefix and run.
@@ -2819,6 +3033,7 @@ pub fn audit_with_runtime<'a, O: ReplayObserver, E, C: FnOnce(&'a [u8]) -> Resul
                 && run.start <= split
                 && rust@.subrange(run.start as int, split as int) == run.bytes@
                 && audited_native_entry(fs@, bytes@, rust@, split, nodes@, root.id, run, approve, project)
+                && audited_native_load_sites(rust@, split, run, approve, project)
             &&& bytes@.len() <= 524288 && budget == 500000000 ==>
                 audited_erasure(fs@, bytes@, rust@, split, nodes@, budget, root, seal)
         },
