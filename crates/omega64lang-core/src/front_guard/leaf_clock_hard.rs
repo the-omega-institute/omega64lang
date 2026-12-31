@@ -3345,7 +3345,7 @@ proof fn ordinary_slot_stack_edge(fs: Seq<Function>, bytes: Seq<u8>, a: RowPoint
 /// Preserve the original child input across the actual nested calls.
 /// The heap history stays equal when the observed interval has no buffer step.
 #[verifier::spinoff_prover]
-proof fn ordinary_slot_child_context(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+pub(super) proof fn ordinary_slot_child_context(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
     first: int, last: int)
     requires vm_prefix(fs, bytes, v), 0 <= first <= last < v.len(),
         forall |i: int| first <= i <= last ==> v[first].callers.len() <= (#[trigger] v[i]).callers.len(),
@@ -3829,7 +3829,7 @@ pub(super) proof fn ordinary_trial_short_dispatch(fs: Seq<Function>, bytes: Seq<
     (back, dispatch)
 }
 
-spec fn ordinary_proper_scalar_edge(fs: Seq<Function>, v: Seq<RowPoint>, first: int, id: usize,
+pub(super) open spec fn ordinary_proper_scalar_edge(fs: Seq<Function>, v: Seq<RowPoint>, first: int, id: usize,
     lo: int, pc: int) -> bool
 {
     let at = first + pc - lo;
@@ -3848,7 +3848,7 @@ spec fn ordinary_proper_scalar_edge(fs: Seq<Function>, v: Seq<RowPoint>, first: 
 /// Recover a straight sequence of scalar instructions before the
 /// terminal snapshot. Its points retain the original trace indices.
 #[verifier::spinoff_prover]
-proof fn ordinary_proper_scalar_run(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+pub(super) proof fn ordinary_proper_scalar_run(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
     first: int, limit: int, id: usize, lo: int, hi: int)
     requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
         0 <= first <= limit < path.v.len(), 0 <= lo <= hi < fs[id as int].code@.len(),
@@ -7453,7 +7453,7 @@ proof fn ordinary_short_shifted_code(fs: Seq<Function>, id: usize, neg: usize, u
 }
 
 #[verifier::spinoff_prover]
-proof fn ordinary_short_shifted_line(fs: Seq<Function>, v: Seq<RowPoint>, code: SumPart,
+pub(super) proof fn ordinary_short_shifted_line(fs: Seq<Function>, v: Seq<RowPoint>, code: SumPart,
     first: int, id: usize, lo: int, hi: int)
     requires 0 <= lo <= hi < code.at.len(), hi <= code.ready.len(),
         0 <= first && first+hi-lo < v.len(),
