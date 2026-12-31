@@ -83039,6 +83039,8 @@ pub use field_scan::{
     FieldLead, FieldInnerVisit, FieldBody, FieldAppend, FieldCount, FieldRound, FieldScan,
     FieldReturn, hash_steps, byte_steps, first_scan_cost,
 };
+#[cfg(verus_keep_ghost)]
+use field_scan::ordinary_field_byte_witness;
 
 // The field scanner derives byte locations, allocation failures and costs
 // independently of the arithmetic operations that consume its tokens.
@@ -83364,6 +83366,32 @@ pub closed spec fn byte_steps(fs: Seq<Function>, id: usize, point: RowPoint, v: 
         v[2].fuel, v[3].fuel, Ok(()))
     &&& step_result::<()>(fs, id as int, ready, v[3], Ok(ReplayProgress::Moved))
     &&& parse_local(fs, id, v[3], v[4], l, m)
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_field_byte_witness(
+    fs: Seq<Function>, id: usize, v: Seq<RowPoint>, i: int,
+) -> (read: Seq<ReplayState>)
+    requires 0 <= i && i+4 < v.len() && v[i].heaps.len() > 0,
+        string_local(fs, id, v[i], v[i+1]) && string_local(fs, id, v[i+1], v[i+2]),
+        string_local(fs, id, v[i+3], v[i+4]),
+        ({
+            let a = v[i+2];
+            let b = v[i+3];
+            let ready = a.dispatch_input(fs, b);
+            &&& a.active.id == id && a.active.kind(fs) == Kind::Op(14)
+            &&& a.moved(fs, seq![], b, ready)
+            &&& step_result::<()>(fs, id as int, ready, b.active.vm, Ok(ReplayProgress::Moved))
+            &&& a.heaps == v[i].heaps && b.heaps == a.heaps.push(a.heaps.last())
+            &&& v[i].active.slots == v[i+1].active.slots && v[i+1].active.slots == a.active.slots
+            &&& a.active.slots == b.active.slots
+        }),
+    ensures read == Seq::new(5, |j: int| v[i+j].active.vm),
+        byte_steps(fs, id, v[i], read, v[i+4].active.slots),
+{
+    reveal(string_local);
+    reveal(byte_steps);
+    Seq::new(5, |j: int| v[i+j].active.vm)
 }
 
 proof fn byte_value(fs: Seq<Function>, id: usize, point: RowPoint, v: Seq<ReplayState>,
@@ -87245,7 +87273,11 @@ pub(crate) use mode_launch::{
     ordinary_parse_advance_code, ordinary_parse_advance_path,
     ordinary_repeat_guard_path,
     ordinary_field_read_code, ordinary_field_read_start, ordinary_field_read_states, ordinary_field_read_path,
+    ordinary_field_byte_code_at, ordinary_field_byte_measured, ordinary_field_inner_byte_code,
+    ordinary_field_inner_byte_start, ordinary_field_inner_byte_path,
     ordinary_field_comment_code, ordinary_field_comment_path, ordinary_field_slice_edge,
+    ordinary_field_slice_arguments_code, ordinary_field_slice_arguments_start,
+    ordinary_field_slice_arguments_measured, ordinary_field_slice_arguments_path, ordinary_field_slice_project,
     ordinary_field_space_code, ordinary_field_space_id, OrdinarySpaceReceipt, ordinary_space_numeric, ordinary_space_round_start,
     ordinary_space_piece, ordinary_space_enter_path,
     ordinary_space_measured, ordinary_space_round_path, ordinary_space_visit_start,
