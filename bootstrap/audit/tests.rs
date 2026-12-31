@@ -407,19 +407,29 @@ fn audit_checks_nodes_after_a_matching_rust_output() {
     let changed = method.replacen("a^b", "a|b", 1);
     let numbers = bootstrap_numbers();
     let save = "`program.nodes` nodes save";
-    for (body, replacement, expected, wrong_run) in [
-        (&method, save, None, false),
-        (&method, "", Some("replay did not save program.nodes"), false),
-        (&method, "`program.nodes` buf save", Some("replay -> program.nodes: line 1, byte 0: expected EOF,"), false),
-        (&changed, save, Some("program.rs H::binary: line "), false),
-        (&method, save, Some("program.rs H::run: line "), true),
+    for (body, replacement, expected, tail_change) in [
+        (&method, save, None, None),
+        (&method, "", Some("replay did not save program.nodes"), None),
+        (&method, "`program.nodes` buf save", Some("replay -> program.nodes: line 1, byte 0: expected EOF,"), None),
+        (&changed, save, Some("program.rs H::binary: line "), None),
+        (&method, save, Some("program.rs H::run: line "),
+            Some(("files: Default::default(),", "files: Default::default();"))),
+        (&method, save, Some("program.rs H::launch: line "), Some(("entry(self);", "entry(&self)"))),
     ] {
         let state = super::STATE;
+        let mut prefix = format!("{numbers}{state}impl H{{\n{stack}{charge}{fresh}{text}{io}{read}{handle}{cells}{append}{formatting}{packing}{saving}{body}{arm}");
         let tail = runtime_tail();
-        let expected_files = "files: Default::default(),";
-        let wrong_files = "files: Default::default();";
-        let tail = if wrong_run { tail.replacen(expected_files, wrong_files, 1) } else { tail };
-        let prefix = format!("{numbers}{state}impl H{{\n{stack}{charge}{fresh}{text}{io}{read}{handle}{cells}{append}{formatting}{packing}{saving}{body}{arm}{tail}");
+        let mismatch = tail_change.map(|(from, to)| {
+            let offset = tail.find(from).unwrap();
+            let first = super::first_difference(from.as_bytes(), to.as_bytes()).unwrap();
+            assert_eq!(from.len(), to.len());
+            (prefix.len() + offset + first, from.as_bytes()[first], to.as_bytes()[first])
+        });
+        if let Some((from, to)) = tail_change {
+            prefix.push_str(&tail.replacen(from, to, 1));
+        } else {
+            prefix.push_str(&tail);
+        }
         let compiler = compiler.replacen("rust runtime drop", &format!("rust @{prefix}@ cat"), 1);
         let text = format!("{}fn main | : 1 compile_self ;\n", compiler.replacen(save, replacement, 1));
         let input = text.as_bytes();
@@ -427,7 +437,7 @@ fn audit_checks_nodes_after_a_matching_rust_output() {
         let (user, nodes) = source::render(&program, input, super::ARTIFACT_LIMIT).unwrap();
         let rust = [prefix.as_bytes(), &user].concat();
         let result = audit(input, &rust, &nodes);
-        if body == &changed || wrong_run {
+        if body == &changed || mismatch.is_some() {
             let mut bad_nodes = nodes.clone();
             bad_nodes[0] = b'9';
             let error = audit(input, &rust, &bad_nodes).err().unwrap();
@@ -444,10 +454,9 @@ fn audit_checks_nodes_after_a_matching_rust_output() {
         if let Some(subject) = expected {
             let err = result.err().unwrap();
             assert!(err.starts_with(subject), "{err}");
-            if wrong_run {
-                let byte = prefix.find(wrong_files).unwrap() + wrong_files.len() - 1;
+            if let Some((byte, old, new)) = mismatch {
                 let line = prefix.as_bytes()[..byte].iter().filter(|&&b| b == b'\n').count() + 1;
-                assert_eq!(err, format!("program.rs H::run: line {line}, byte {byte}: expected 0x2c, got 0x3b"));
+                assert_eq!(err, format!("{subject}{line}, byte {byte}: expected 0x{old:02x}, got 0x{new:02x}"));
             }
         } else {
             let run = result.unwrap();
