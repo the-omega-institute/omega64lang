@@ -7483,6 +7483,156 @@ pub(crate) proof fn ordinary_nonempty_fields_path(
     (turns, answers, extended)
 }
 
+pub(crate) open spec fn ordinary_fields_resume_start(
+    w: Seq<ModeMachine>, path: DrivePath, call: int, parse: usize, fields: usize, table: ReplayWord,
+) -> bool {
+    let a = w.last();
+    let caller = w[call];
+    &&& 120 <= call && call+4 < w.len() == path.v.len()
+    &&& caller.id == parse && caller.vm.frame == (crate::control::ReplayFrame { pc: 25, base: 0, depth: 3 })
+    &&& path.v[call+4].active.vm.frame.pc == 3
+    &&& path.v[call+4].active.slots[4] == table
+    &&& a.id == fields && a.vm.frame.pc == 83 && a.vm.frame.base == 0 && a.vm.stack.len() == 0
+    &&& a.slots.len() == 7 && a.slots[4] == table && a.heap.handle(table.value as int)
+    &&& a.callers == caller.callers.push(Waiting { id: parse, vm: caller.vm, slots: caller.slots })
+    &&& forall |i: int| call+1 <= i < w.len() ==> (#[trigger] w[i]).callers.len() > caller.callers.len()
+}
+
+// The first return to the original parse frame can follow nested field calls.
+#[verifier::spinoff_prover]
+proof fn ordinary_fields_resume_first(
+    fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, path: DrivePath,
+    call: int, parse: usize, fields: usize,
+)
+    requires mode_zero_parse_prefix(fs, bytes, w, path), path.v.len() == w.len(),
+        120 <= call && call+4 < w.len()-2,
+        parse < fs.len() && 26 < fs[parse as int].code@.len() <= usize::MAX,
+        fs[parse as int].code@[25].kind == Kind::Call(fields),
+        w[call].id == parse && w[call].vm.frame.pc == 25,
+        w.last().callers == w[call].callers,
+        forall |i: int| call+1 <= i < w.len()-1 ==> (#[trigger] w[i]).callers.len() > w[call].callers.len(),
+    ensures ({
+        let v = path.v;
+        let last = v.len()-1;
+        &&& v[call].call(fs, v[call+1])
+        &&& v[last-1].resume(fs, v[last])
+        &&& v[last-1].callers == v[call].callers.push(v[call].active)
+        &&& v.last().callers == v[call].callers && v.last().active.slots == v[call].active.slots
+        &&& RowTrace::ordinary_shallower(v, call+1).index_of_first(true) == Some(last-call-1)
+    }),
+{
+    reveal(mode_zero_parse_prefix);
+    reveal(projected_launch);
+    reveal(ModeMachine::launch_point);
+    let v = path.v;
+    let last = v.len()-1;
+    assert(v[call] == w[call].launch_point(v[call].heaps));
+    assert(v[call].active.kind(fs) == Kind::Call(fields));
+    assert(w[last] == w.last() && v[last] == v.last());
+    assert(v[last].callers =~= v[call].callers);
+    let back = RowTrace::ordinary_walk_call_return(fs, bytes, v, call, last);
+    assert(back == last) by {
+        if back < last {
+            assert(v[back] == w[back].launch_point(v[back].heaps));
+            assert(v[back].callers.len() == w[back].callers.len());
+            assert(v[call].callers.len() == w[call].callers.len());
+        }
+    }
+}
+
+// Consume the physical Get4 result. Finish changes the frame at the same fuel.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_fields_resume_path(
+    fs: Seq<Function>, bytes: Seq<u8>, parse: usize, line: usize, fields: usize, row: usize,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, call: int, table: ReplayWord,
+    measured: (Seq<u64>, u64),
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
+        fs[parse as int].code@.len() <= usize::MAX,
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
+        mode_zero_parse_prefix(fs, bytes, w, path),
+        ordinary_fields_resume_start(w, path, call, parse, fields, table),
+        measured.0 == seq![table.value] && measured.1 + 1 == w.last().vm.fuel,
+    ensures ({
+        let (turns, answers, extended) = out;
+        let j = w.len()-1;
+        let a = w.last();
+        let caller = w[call];
+        let b = turns.last();
+        let v = extended.v;
+        let s = extended.seg;
+        &&& turns.len() == w.len()+2 && answers.len() == o.len()+2
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
+        &&& extended.start == path.start && extended.budget == path.budget
+        &&& v.len() == turns.len() && s.len() == turns.len()
+        &&& v.take(w.len() as int) == path.v && s.take(w.len() as int) == path.seg
+        &&& turns[j+1] == (ModeMachine { vm: turns[j+1].vm, ..a })
+        &&& turns[j+1].vm.frame == (crate::control::ReplayFrame { pc: 84, ..a.vm.frame })
+        &&& turns[j+1].vm.stack == seq![table] && turns[j+1].vm.fuel == measured.1
+        &&& b == (ModeMachine { id: parse, slots: caller.slots, callers: caller.callers, vm: b.vm, ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 26, ..caller.vm.frame })
+        &&& b.vm.stack == seq![path.v[call+4].active.slots[4]] && b.vm.stack == seq![table] && b.vm.fuel == measured.1
+        &&& v[call].call(fs, v[call+1]) && v[j+1].resume(fs, v[j+2])
+        &&& v[j+1].callers == v[call].callers.push(v[call].active)
+        &&& v.last().callers == v[call].callers && v.last().active.slots == v[call].active.slots
+        &&& RowTrace::ordinary_shallower(v, call+1).index_of_first(true) == Some(j+1-call)
+        &&& v[j+1].heaps == path.v.last().heaps && v.last().heaps == path.v.last().heaps
+        &&& s[j+1] == a.segment && s.last() == a.segment
+    }),
+{
+    ordinary_zero_fields_code(fs, parse, line, fields, row);
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    let a = w.last();
+    let caller = w[call];
+    let heaps = path.v.last().heaps;
+    let (loaded, _) = ordinary_launch_tail_get(fs, bytes, a, heaps, 4, measured.1 as usize);
+    let (b, _) = ordinary_parse_resume(fs, bytes, loaded, heaps, caller);
+    let visit = seq![a, loaded, b];
+    assert forall |i: int| 0 <= i < 2 implies #[trigger] mode_turn(fs, bytes, visit[i], visit[i+1], moved()) by {
+        assert(visit[0] == a && visit[1] == loaded && visit[2] == b);
+    }
+    assert forall |i: int| 0 <= i < 2 implies ({
+        let x = #[trigger] visit[i];
+        &&& x.id < fs.len() && x.vm.frame.pc < fs[x.id as int].code@.len()
+        &&& projected_parse_kind(fs, bytes, x)
+        &&& projected_buffer_growth(fs[x.id as int].code@[x.vm.frame.pc as int].kind, x.vm.stack) == 0
+    }) by {
+        assert(visit[0] == a && visit[1] == loaded);
+    }
+    assert forall |i: int| 0 <= i < 2 implies (#[trigger] visit[i]).callers == visit[0].callers by {
+        assert(visit[0] == a && visit[1] == loaded);
+    }
+    let (turns, answers, extended) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
+    let j = w.len()-1;
+    assert(turns[j+1] == loaded && turns[j+2] == b && turns.last() == b);
+    assert forall |i: int| call+1 <= i < turns.len()-1 implies
+        (#[trigger] turns[i]).callers.len() > turns[call].callers.len() by {
+        assert(turns[call] == caller);
+        if i < w.len() { assert(turns[i] == w[i]); }
+        else { assert(i == j+1 && turns[i] == loaded); }
+    }
+    ordinary_fields_resume_first(fs, bytes, turns, extended, call, parse, fields);
+    reveal(mode_zero_parse_prefix);
+    reveal(projected_launch);
+    let v = extended.v;
+    assert(v[j] == path.v.last());
+    assert(v[j+1] == loaded.launch_point(v[j+1].heaps));
+    assert(v[j].active.kind(fs) == Kind::Local(Local::Get(4)));
+    assert(v[j+1].active.kind(fs) == Kind::Finish);
+    assert forall |i: int| j <= i < j+2 implies !buffer_kind((#[trigger] v[i]).active.kind(fs)) by {
+        assert(i == j || i == j+1);
+    }
+    ordinary_parse_count_history(fs, bytes, v, j, j+1);
+    ordinary_parse_count_history(fs, bytes, extended.v, j, j+2);
+    ordinary_line_project_record_at(fs, bytes, turns, extended, j+1);
+    ordinary_line_project_record_at(fs, bytes, turns, extended, j+2);
+    assert(extended.seg.last() == extended.seg[j+2]);
+    (turns, answers, extended)
+}
+
 // Consume the original two first returns. The byte sequence is bound
 // at the caller before either child, not recovered from a later table.
 #[verifier::spinoff_prover]

@@ -5791,6 +5791,73 @@ fn ordinary_nonempty_fields_model(
     Ok((table, eq, branch, Ghost(result)))
 }
 
+// Return the same table word to the waiting parse call without executing Set(6).
+#[verifier::spinoff_prover]
+fn ordinary_fields_resume_model(
+    h: &mut H, segment: &crate::scalar_closure::ReplaySegment, table: ReplayWord, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(q): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>,
+    Ghost(call): Ghost<int>, Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Ghost<OrdinaryLineTrace>)
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        fs[sites.parse as int].code@.len() <= usize::MAX,
+        p.located(fs, compiler@, sites.parse, files) && p.at[25].live
+            && q.located(fs, compiler@, sites.fields, files) && q.at[83].live,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& crate::front_guard::ordinary_fields_resume_start(w, path, call, sites.parse, sites.fields, table)
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.vm.fuel == old(h).fuel && a.segment == *segment
+        }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@.len() == 0 && old(h).fuel > 0,
+    ensures ({
+        let (w, o, path) = trace;
+        let (turns, answers, extended) = out@;
+        let j = w.len()-1;
+        let a = w.last();
+        let caller = w[call];
+        let b = turns.last();
+        let v = extended.v;
+        let s = extended.seg;
+        &&& ordinary_line_extends(trace, out@)
+        &&& turns.len() == w.len()+2 && answers.len() == o.len()+2
+        &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
+        &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, extended)
+        &&& v.len() == turns.len() && s.len() == turns.len()
+        &&& turns[j+1] == (ModeMachine { vm: turns[j+1].vm, ..a })
+        &&& turns[j+1].vm.frame == (crate::control::ReplayFrame { pc: 84, ..a.vm.frame })
+        &&& turns[j+1].vm.stack == seq![table] && turns[j+1].vm.fuel == final(h).fuel
+        &&& b == (ModeMachine { id: sites.parse, slots: caller.slots, callers: caller.callers, vm: b.vm, ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 26, ..caller.vm.frame })
+        &&& b.vm.stack == seq![path.v[call+4].active.slots[4]] && b.vm.stack == seq![table] && b.vm.fuel == final(h).fuel
+        &&& v[call].call(fs, v[call+1]) && v[j+1].resume(fs, v[j+2])
+        &&& v[j+1].callers == v[call].callers.push(v[call].active)
+        &&& v.last().callers == v[call].callers && v.last().active.slots == v[call].active.slots
+        &&& RowTrace::ordinary_shallower(v, call+1).index_of_first(true) == Some(j+1-call)
+        &&& v[j+1].heaps == path.v.last().heaps && v.last().heaps == path.v.last().heaps
+        &&& s[j+1] == *segment && s.last() == *segment
+        &&& final(h).stack@ == seq![table.value] && final(h).fuel + 1 == old(h).fuel && final(h).fault == 0
+        &&& old(h).env(final(h)) && final(h).heap == old(h).heap && final(h).heap@ == b.heap.words()
+        &&& p.at[26].live && q.at[84].live
+    }),
+{
+    proof {
+        crate::front_guard::ordinary_zero_fields_code(fs, sites.parse, sites.line, sites.fields, sites.row);
+    }
+    binary::ordinary_fields_final_get(h, table.value,
+        Ghost((fs, compiler@, files, sites.parse, sites.fields, p, q)));
+    let ghost (w, o, path) = trace;
+    let ghost receipt = crate::front_guard::ordinary_fields_resume_path(fs, compiler@,
+        sites.parse, sites.line, sites.fields, sites.row, w, o, path, call, table, (h.stack@, h.fuel));
+    Ghost(receipt)
+}
+
 #[verifier::spinoff_prover]
 fn ordinary_observed_zero_fields(
     h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment,
