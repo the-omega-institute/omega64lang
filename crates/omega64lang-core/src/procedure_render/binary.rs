@@ -2553,6 +2553,52 @@ pub(super) fn ordinary_field_inner_comment_read(
     (taken, Ghost(measured))
 }
 
+// The inner End is free; the following Loop is the only new tick.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_field_inner_skip_read(
+    h: &mut H, cursor: &mut u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+) -> (out: Ghost<Seq<H>>)
+    requires ({
+        let (fs, bytes, files, fields, p) = site;
+        &&& fields < fs.len() && procedure::valid_function(fs, PRIMITIVES@, fields as int)
+        &&& crate::front_guard::ordinary_field_inner_skip_code_at(fs[fields as int].code@)
+        &&& p.located(fs, bytes, fields, files) && p.at[61].live
+    }),
+    *old(cursor) < u64::MAX,
+    old(h).fault == 0 && old(h).stack@.len() == 0 && old(h).fuel >= 8,
+    ensures ({
+        let s = out@;
+        let start = old(h).fuel;
+        &&& s.len() == 4 && site.4.at[36].live
+        &&& s[0].stack@ == seq![*old(cursor)] && s[0].fuel + 1 == start
+        &&& s[1].stack@ == seq![*old(cursor), 1u64] && s[1].fuel + 2 == start
+        &&& s[2].stack@ == seq![*final(cursor)] && s[2].fuel + 6 == start
+        &&& s[3].stack@.len() == 0 && s[3].fuel + 7 == start
+        &&& *final(cursor) as int == *old(cursor) as int + 1
+        &&& final(h).fault == 0 && final(h).stack@.len() == 0 && final(h).fuel + 8 == start
+        &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@
+    }),
+{
+    proof {
+        let (fs, bytes, files, fields, p) = site;
+        render::flow::follow(p, fs, bytes, files, fields, 61, 62);
+        render::flow::follow(p, fs, bytes, files, fields, 62, 63);
+        render::flow::follow(p, fs, bytes, files, fields, 63, 64);
+        render::flow::follow(p, fs, bytes, files, fields, 64, 65);
+        render::flow::follow(p, fs, bytes, files, fields, 65, 35);
+        render::flow::follow(p, fs, bytes, files, fields, 35, 36);
+        assert forall |i: int| 61 <= i <= 65 || i == 35 implies #[trigger] p.emit[i] by {
+            assert(p.at[i].live);
+            render::flow::emitted(p, fs, bytes, files, fields, i);
+            ordinary_guard_statement(p, fs, bytes, files, fields, i);
+        }
+    }
+    let Ghost(increment) = ordinary_cursor_increment(h, cursor);
+    let _ = h.tick();
+    Ghost(increment)
+}
+
 // Save the cursor in the token-start slot before the first inner test.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_field_body_enter_read(
