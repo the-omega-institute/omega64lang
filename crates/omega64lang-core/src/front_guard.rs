@@ -85939,6 +85939,7 @@ impl FieldTrace {
         ensures ({
             let (ticks,cells,handles) = Self::ordinary_remaining(s,c,lf,n);
             &&& 0 <= ticks && 0 <= handles <= 5-n && 0 <= cells <= lf-c+handles
+            &&& ticks <= 86*(lf-c)+184*(5-n)+26
             &&& n == 5 ==> (ticks,cells,handles) == (0int,0int,0int)
         }),
         decreases 5-n,
@@ -85954,6 +85955,9 @@ impl FieldTrace {
             if q < r {
                 suffix_stop(s,c,r,s.len() as int,Scan::Line);
                 Self::ordinary_remaining_nonnegative(s,r,lf,n+1);
+                assert(Self::word_debit(c,q,r,lf,n) <= 86*(r-c)+184);
+            } else {
+                assert(Self::tail_debit(c,q,lf) <= 86*(lf-c)+26);
             }
         }
     }
