@@ -85356,6 +85356,48 @@ impl FieldTrace {
 }
 
 impl FieldRound {
+    /// Attach the original write and count to this body's final PC66.
+    #[verifier::spinoff_prover]
+    pub(crate) proof fn ordinary_field_round_witness(
+        fs: Seq<Function>, id: usize, start: RowPoint, lead: FieldLead, body: FieldBody,
+        raw_append: FieldAppend, raw_count: FieldCount, run: FieldTrace, j: int,
+    ) -> (round: FieldRound)
+        requires
+            id < fs.len(), 0 <= j,
+            lead.steps(fs, id, start), lead.heads.len() > 0,
+            lead.heads.last().active.vm.frame.pc == 33,
+            body.steps(fs, id, lead.heads.last()), body.heads.len() > 0,
+            body.heads.last().active.vm.frame.pc == 66,
+            raw_append.steps(fs, id), raw_count.steps(fs, id), raw_count.start == raw_append.next,
+            ({
+                let x = lead.heads.last();
+                let y = body.heads.last();
+                &&& y == (RowPoint { heaps: y.heaps, ..raw_append.start })
+                &&& y.heaps.len() > 0 && raw_append.start.heaps.len() > 0
+                &&& y.heaps.last() == raw_append.start.heaps.last()
+                &&& j < run.outer.len() && j < run.inner.len() && j < run.starts.len()
+                &&& j < run.log.len() && j < run.ids.len() && 2*j+2 < run.heap.len()
+                &&& run.outer[j] == lead.visits.len() && run.inner[j] == body.visits.len()
+                &&& run.starts[j] == crate::control::values(x.active.slots)
+                &&& run.log[j] == crate::control::values(y.active.slots)
+                &&& raw_append.states.len() == 9 && raw_append.states[7].stack.len() > 0
+                &&& raw_append.next.heaps.len() > 0
+                &&& run.ids[j] == raw_append.states[7].stack.last().value
+                &&& run.heap[2*j+1] == raw_append.copy && run.heap[2*j+2] == raw_append.next.heaps.last()
+            }),
+        ensures round.steps(fs, id, start, run, j),
+            round.lead == lead && round.body == body,
+            round.append.states == raw_append.states && round.append.copy == raw_append.copy,
+            round.count.next == (RowPoint {
+                heaps: body.heads.last().heaps.push(raw_append.copy).push(raw_append.next.heaps.last()),
+                ..raw_count.next
+            }),
+    {
+        let (append, count) = ordinary_field_commit_history(fs, id, body.heads.last(), raw_append, raw_count);
+        reveal(FieldRound::steps);
+        FieldRound { lead, body, append, count }
+    }
+
     #[verifier::opaque]
     pub closed spec fn steps(self, fs: Seq<Function>, id: usize, a: RowPoint,
         run: FieldTrace, j: int) -> bool {
