@@ -1636,6 +1636,7 @@ pub(super) fn ordinary_parse_line_count(
         &&& *final(count) as int == *old(count) as int + 1
         &&& stored.stack@.len() == 0 && stored.fuel + 7 == old(h).fuel
         &&& input.stack@ == seq![source] && input.fuel + 8 == old(h).fuel
+        &&& site.4.at[19].live
         &&& final(h).stack@ == seq![source, cursor] && final(h).fuel + 9 == old(h).fuel
         &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0
     }),
@@ -1647,6 +1648,7 @@ pub(super) fn ordinary_parse_line_count(
         render::flow::follow(p, fs, bytes, files, id, 15, 16);
         render::flow::follow(p, fs, bytes, files, id, 16, 17);
         render::flow::follow(p, fs, bytes, files, id, 17, 18);
+        render::flow::follow(p, fs, bytes, files, id, 18, 19);
         assert forall |pc: int| 13 <= pc <= 18 implies #[trigger] p.emit[pc] by {
             assert(p.at[pc].live);
             render::flow::emitted(p, fs, bytes, files, id, pc);

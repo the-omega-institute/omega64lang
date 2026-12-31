@@ -3483,9 +3483,9 @@ fn ordinary_parse_init_model(
 }
 
 type OrdinaryGuardRecords = (
-    crate::front_guard::OrdinaryGuardWrite,
-    crate::front_guard::OrdinaryGuardWrite,
-    crate::front_guard::OrdinaryGuardWrite,
+    crate::front_guard::OrdinaryRecordedWrite,
+    crate::front_guard::OrdinaryRecordedWrite,
+    crate::front_guard::OrdinaryRecordedWrite,
 );
 type OrdinaryGuardSegments = (crate::scalar_closure::ReplaySegment, crate::scalar_closure::ReplaySegment);
 
@@ -3636,7 +3636,8 @@ fn ordinary_parse_record_line_count(
     h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment,
     count: &mut u64, previous: ReplayWord, source: u64, cursor: u64,
     Ghost(site): Ghost<(Seq<procedure::Function>, Seq<u8>, render::Output, usize, render::Positions)>,
-) -> (out: (ReplayWord, Ghost<((H, H, H, H, H), expansion::Written)>))
+) -> (out: Result<(ReplayWord, Ghost<((H, H, H, H, H), crate::front_guard::OrdinaryRecordedWrite)>),
+    crate::scalar_closure::SealFault>)
     requires ({
         let (fs, bytes, files, id, p) = site;
         &&& id < fs.len() && procedure::valid_function(fs, procedure::PRIMITIVES@, id as int)
@@ -3651,22 +3652,28 @@ fn ordinary_parse_record_line_count(
     previous.value == *old(count) && *old(count) < u64::MAX,
     old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
     old(h).stack@.len() == 0 && old(h).fuel >= 9,
-    old(segment).shaped() && old(segment).nodes().len() + 1 <= crate::audit_rules::K5_ROWS,
+    old(segment).shaped(),
     expansion::sourced(old(segment), previous),
-    ensures ({
-        let (current, observation) = out;
-        let ((read, one, added, stored, input), written) = observation@;
+    ensures final(segment).shaped() && old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0,
+        final(h).stack@ == seq![source, cursor] && final(h).fuel + 9 == old(h).fuel,
+        *final(count) as int == previous.value as int + 1 && site.4.at[19].live,
+        forall |word: ReplayWord| #[trigger] expansion::sourced(old(segment), word)
+            ==> expansion::sourced(final(segment), word),
+        old(segment).nodes().len()+1 <= crate::audit_rules::K5_ROWS
+            ==> out.is_ok() && final(segment).nodes().len() == old(segment).nodes().len()+1,
+        out.is_ok() ==> ({
+        let (current, observation) = out.unwrap();
+        let ((read, one, added, stored, input), recorded) = observation@;
         &&& read.stack@ == seq![previous.value] && read.fuel + 1 == old(h).fuel
         &&& one.stack@ == seq![previous.value, 1u64] && one.fuel + 2 == old(h).fuel
         &&& added.stack@ == seq![*final(count)] && added.fuel + 6 == old(h).fuel
         &&& stored.stack@.len() == 0 && stored.fuel + 7 == old(h).fuel
         &&& input.stack@ == seq![source] && input.fuel + 8 == old(h).fuel
-        &&& final(h).stack@ == seq![source, cursor] && final(h).fuel + 9 == old(h).fuel
-        &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0
-        &&& final(segment).shaped() && final(segment).nodes().len() == old(segment).nodes().len() + 1
-        &&& expansion::emitted(old(segment), final(segment),
-            expansion::Expansion::Numeric(0, previous, expansion::lit(1)), written)
-        &&& current == written.0 && expansion::sourced(final(segment), current)
+        &&& expansion::transition(old(segment), final(segment),
+            expansion::Expansion::Numeric(0, previous, expansion::lit(1)),
+            Ok((recorded.0, Some(recorded.1))))
+        &&& current == recorded.1.0 && expansion::sourced(final(segment), current)
+        &&& current == expansion::tagged(final(segment).number(), final(segment).nodes().len()-1, *final(count))
         &&& current.value == *final(count) && current.value as int == previous.value as int + 1
     }),
 {
@@ -3674,10 +3681,15 @@ fn ordinary_parse_record_line_count(
     let ghost start = *segment;
     let add = expansion::Expansion::Numeric(0, previous, ReplayWord { value: 1, origin: None });
     let receipt = segment.expand(add);
-    proof { ordinary_guard_unsealed_rows(&start, segment, add, receipt); }
-    let written = receipt.unwrap().1.unwrap();
+    proof {
+        if start.nodes().len()+1 <= crate::audit_rules::K5_ROWS {
+            ordinary_guard_unsealed_rows(&start, segment, add, receipt);
+        }
+    }
+    let (seal, written) = receipt?;
+    let written = written.unwrap();
     proof { assert(expansion::sourced(segment, written.0)); }
-    (written.0, Ghost((observed, written)))
+    Ok((written.0, Ghost((observed, (seal, written)))))
 }
 
 // Consume the first guard on the receiver returned by parse initialization.
@@ -4030,8 +4042,7 @@ fn ordinary_parse_count_model(
     Ghost(p): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>,
     Ghost(w): Ghost<Seq<ModeMachine>>, Ghost(o): Ghost<Seq<crate::front_guard::ModeAnswer>>,
     Ghost(path): Ghost<crate::front_guard::DrivePath>,
-) -> (out: (ReplayWord, Ghost<(Seq<ModeMachine>, Seq<crate::front_guard::ModeAnswer>,
-    crate::front_guard::DrivePath)>))
+) -> (out: Result<(ReplayWord, Ghost<OrdinaryLineTrace>), crate::scalar_closure::SealFault>)
     requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
         procedure::valid_program(fs, procedure::PRIMITIVES@),
         fs[sites.parse as int].code@.len() <= usize::MAX,
@@ -4050,10 +4061,16 @@ fn ordinary_parse_count_model(
             &&& a.slots[0].value == source && a.slots[3].value == cursor && a.slots[4] == previous
             &&& a.heap.kind() == 0 && a.heap.valid() && a.heap.words() == old(h).heap@
             &&& a.heap.free() == old(h).memory && a.segment == *old(segment) && a.segment.shaped()
-            &&& a.segment.nodes().len() + 1 <= crate::audit_rules::K5_ROWS
         }),
-    ensures ({
-        let (current, observation) = out;
+    ensures final(segment).shaped() && old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0,
+        final(h).stack@ == seq![source, cursor] && final(h).fuel + 9 == old(h).fuel,
+        *final(count) as int == previous.value as int + 1 && p.at[19].live,
+        forall |word: ReplayWord| #[trigger] expansion::sourced(old(segment), word)
+            ==> expansion::sourced(final(segment), word),
+        old(segment).nodes().len()+1 <= crate::audit_rules::K5_ROWS
+            ==> out.is_ok() && final(segment).nodes().len() == old(segment).nodes().len()+1,
+        out.is_ok() ==> ({
+        let (current, observation) = out.unwrap();
         let (turns, answers, extended) = observation@;
         let a = w.last();
         let b = turns.last();
@@ -4080,8 +4097,6 @@ fn ordinary_parse_count_model(
         &&& b.vm.fuel == final(h).fuel && final(h).fuel + 9 == old(h).fuel
         &&& b.heap == a.heap && b.files == a.files && b.callers == a.callers
         &&& b.segment == *final(segment) && b.segment.shaped()
-        &&& final(segment).nodes().len() == old(segment).nodes().len() + 1
-        &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0
     }),
 {
     let ghost parse = sites.parse;
@@ -4090,8 +4105,8 @@ fn ordinary_parse_count_model(
         crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
     }
     let (current, Ghost(view)) = ordinary_parse_record_line_count(h, segment, count, previous, source, cursor,
-        Ghost((fs, compiler@, files, parse, p)));
-    let ghost ((read, one, added, stored, input), written) = view;
+        Ghost((fs, compiler@, files, parse, p)))?;
+    let ghost ((read, one, added, stored, input), recorded) = view;
     let ghost steps = seq![(read.stack@, read.fuel), (one.stack@, one.fuel), (added.stack@, added.fuel),
         (stored.stack@, stored.fuel), (input.stack@, input.fuel), (h.stack@, h.fuel)];
     proof {
@@ -4105,10 +4120,10 @@ fn ordinary_parse_count_model(
     }
     let ghost (turns, answers) = crate::front_guard::ordinary_parse_count_turns(
         fs, compiler@, parse, sites.line, sites.fields, sites.row, w, o, path.v.last().heaps,
-        steps, *segment, written);
+        steps, *segment, recorded);
     let ghost extended = crate::front_guard::ordinary_parse_count_path(
         fs, compiler@, parse, sites.line, sites.fields, sites.row, turns, answers, path);
-    (current, Ghost((turns, answers, extended)))
+    Ok((current, Ghost((turns, answers, extended))))
 }
 
 // The actual guard determines whether the original count statements run.
@@ -4184,7 +4199,7 @@ fn ordinary_next_counted_line(
     let ghost (head, receipts, guard_path) = guarded;
     let (counted, Ghost(result)) = ordinary_parse_count_model(h, segment, count, previous,
         1, current.value, compiler, Ghost(fs), Ghost(files), Ghost(p), Ghost(sites),
-        Ghost(head), Ghost(receipts), Ghost(guard_path));
+        Ghost(head), Ghost(receipts), Ghost(guard_path)).unwrap();
     proof {
         let (turns, answers, extended) = result;
         assert(turns.take(179) =~= w && answers.take(178) =~= o);
@@ -6241,6 +6256,100 @@ fn ordinary_empty_line_guard_model(
         assert(h.fuel + 78 == old(h).fuel && old(h).empty_added(h));
     }
     Ok((at_end, current, Ghost((finished, scan))))
+}
+
+// Count and consume one empty line on the original parse activation.
+#[verifier::spinoff_prover]
+fn ordinary_counted_empty_visit_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment,
+    count: &mut u64, previous: ReplayWord, cursor: &mut u64, start: ReplayWord,
+    compiler: &[u8], Ghost(input): Ghost<Seq<u8>>,
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(q): Ghost<render::Positions>,
+    Ghost(fields_at): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>,
+    Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<(bool, ReplayWord, ReplayWord, Ghost<(OrdinaryLineTrace, crate::front_guard::LineScan)>),
+    crate::scalar_closure::SealFault>)
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        fs[sites.parse as int].code@.len() <= usize::MAX && render::indexed(fs, compiler@, files),
+        p.located(fs, compiler@, sites.parse, files) && p.at[13].live,
+        q.located(fs, compiler@, sites.line, files) && fields_at.located(fs, compiler@, sites.fields, files),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0 && old(h).fuel >= 87,
+        old(h).stack@.len() == 0 && previous.value == *old(count) && previous.value < u64::MAX,
+        *old(cursor) == start.value && start.value < input.len() <= 524288 && input[start.value as int] == 10,
+        expansion::sourced(old(segment), previous) && expansion::sourced(old(segment), start),
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 137 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == sites.parse && a.vm.frame == (crate::control::ReplayFrame { pc: 13, base: 0, depth: 3 })
+            &&& a.vm.stack.len() == 0 && a.vm.fuel == old(h).fuel && a.slots.len() == 8
+            &&& a.slots[0].value == 1 && a.slots[3] == start && a.slots[4] == previous
+            &&& a.heap.kind() == 0 && a.heap.valid() && a.heap.balanced()
+            &&& a.heap.size() <= crate::buffer_rules::HANDLE_LIMIT
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.segment == *old(segment) && a.segment.shaped()
+            &&& path.v.last().heaps.len() > 0 && crate::front_guard::token_bytes(&path.v.last().heaps.last(), 1, input)
+        }),
+    ensures final(segment).shaped() && old(h).env(final(h)) && final(h).fault == 0,
+        *final(count) as int == previous.value as int+1,
+        forall |word: ReplayWord| #[trigger] expansion::sourced(old(segment), word)
+            ==> expansion::sourced(final(segment), word),
+        out.is_ok() ==> ({
+            let (at_end, current, counted, view) = out.unwrap();
+            let ((turns, answers, extended), scan) = view@;
+            let a = trace.0.last();
+            let b = turns.last();
+            let table = old(h).heap@.len() as u64;
+            &&& ordinary_line_extends(trace, (turns, answers, extended))
+            &&& turns.len() == answers.len()+1 && extended.v.len() == turns.len() && extended.seg.len() == turns.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, extended)
+            &&& scan.passes.len() == 1 && scan.end.slots[1].value == start.value
+            &&& at_end == (current.value == input.len())
+            &&& b.id == sites.parse && b.vm.frame == (crate::control::ReplayFrame { pc: if at_end { 43 } else { 13 }, ..a.vm.frame })
+            &&& b.vm.stack.len() == 0 && b.callers == a.callers && b.files == a.files
+            &&& b.slots == a.slots.update(4, counted).update(5, scan.end.slots[1]).update(6, expansion::lit(table)).update(3, current)
+            &&& b.segment == *final(segment) && extended.seg.last() == *final(segment)
+            &&& a.heap.text_effect(&b.heap, Seq::empty(), Ok(table as usize))
+            &&& b.heap.balanced() && b.heap.valid() && b.heap.kind() == 0
+            &&& b.heap.words() == final(h).heap@ && b.heap.free() == final(h).memory
+            &&& current.value == *final(cursor) && current.value as int == start.value as int+1
+            &&& counted.value == *final(count) && counted.value as int == previous.value as int+1
+            &&& expansion::sourced(final(segment), current) && expansion::sourced(final(segment), counted)
+            &&& b.vm.fuel == final(h).fuel && final(h).fuel + 87 == old(h).fuel
+            &&& final(h).stack@.len() == 0 && old(h).empty_added(final(h))
+            &&& if at_end { p.at[43].live } else { p.at[13].live }
+        }),
+{
+    let (counted, Ghost(ready)) = ordinary_parse_count_model(
+        h, segment, count, previous, 1, *cursor, compiler,
+        Ghost(fs), Ghost(files), Ghost(p), Ghost(sites), Ghost(trace.0), Ghost(trace.1), Ghost(trace.2))?;
+    let ghost intermediate = *segment;
+    let ghost after_count = *h;
+    proof {
+        assert(expansion::sourced(&intermediate, start));
+        assert(ordinary_line_extends(trace, ready));
+    }
+    let guarded = ordinary_empty_line_guard_model(h, segment, 1, start, cursor, compiler,
+        Ghost(input), Ghost(fs), Ghost(files), Ghost(p), Ghost(q), Ghost(sites), Ghost(fields_at), Ghost(ready));
+    proof {
+        assert(old(h).env(&after_count) && after_count.env(h));
+        assert forall |word: ReplayWord| #[trigger] expansion::sourced(old(segment), word)
+            implies expansion::sourced(segment, word) by {
+            assert(expansion::sourced(&intermediate, word));
+        }
+    }
+    let (at_end, current, Ghost(finished)) = guarded?;
+    proof {
+        ordinary_line_chain(trace, ready, finished.0);
+        assert(expansion::sourced(segment, counted));
+        assert(old(h).empty_added(h));
+    }
+    Ok((at_end, current, counted, Ghost(finished)))
 }
 
 // Continue after the empty-table branch with its receiver, segment and locals.

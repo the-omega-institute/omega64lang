@@ -3804,14 +3804,14 @@ proof fn ordinary_parse_recorded_if(
     b
 }
 
-pub(crate) type OrdinaryGuardWrite = (Option<crate::scalar_closure::Seal>, expansion::Written);
+pub(crate) type OrdinaryRecordedWrite = (Option<crate::scalar_closure::Seal>, expansion::Written);
 
 // The not call pays for one argument, reads the same tagged Lt result and
 // comes back without a second pop. Its Finish restores the saved parse frame.
 #[verifier::spinoff_prover]
 proof fn ordinary_parse_guard_not(
     fs: Seq<Function>, bytes: Seq<u8>, a: ModeMachine, heaps: Seq<ReplayHeap>, neg: usize,
-    steps: Seq<(Seq<u64>, u64)>, next: ReplaySegment, recorded: OrdinaryGuardWrite,
+    steps: Seq<(Seq<u64>, u64)>, next: ReplaySegment, recorded: OrdinaryRecordedWrite,
 ) -> (out: Seq<ModeMachine>)
     requires neg < a.id < fs.len(), valid_program(fs, PRIMITIVES@), neg_code(fs, neg),
         10 < fs[a.id as int].code@.len() <= usize::MAX,
@@ -3891,7 +3891,7 @@ pub(crate) proof fn ordinary_parse_guard_test(
     fs: Seq<Function>, bytes: Seq<u8>, parse: usize, line: usize, fields: usize, row: usize,
     w: Seq<ModeMachine>, o: Seq<ModeAnswer>, heaps: Seq<ReplayHeap>, steps: Seq<(Seq<u64>, u64)>,
     segments: (ReplaySegment, ReplaySegment, ReplaySegment),
-    written: (OrdinaryGuardWrite, OrdinaryGuardWrite, OrdinaryGuardWrite),
+    written: (OrdinaryRecordedWrite, OrdinaryRecordedWrite, OrdinaryRecordedWrite),
 ) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>))
     requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
         fs[parse as int].code@.len() <= usize::MAX,
@@ -4488,7 +4488,7 @@ pub(crate) proof fn ordinary_parse_count_code(
 pub(crate) proof fn ordinary_parse_count_turns(
     fs: Seq<Function>, bytes: Seq<u8>, parse: usize, line: usize, fields: usize, row: usize,
     w: Seq<ModeMachine>, o: Seq<ModeAnswer>, heaps: Seq<ReplayHeap>,
-    steps: Seq<(Seq<u64>, u64)>, segment: ReplaySegment, written: expansion::Written,
+    steps: Seq<(Seq<u64>, u64)>, segment: ReplaySegment, recorded: OrdinaryRecordedWrite,
 ) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>))
     requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
         fs[parse as int].code@.len() <= usize::MAX,
@@ -4502,9 +4502,9 @@ pub(crate) proof fn ordinary_parse_count_turns(
             &&& a.vm.stack.len() == 0 && a.slots.len() == 8 && n < u64::MAX && f >= 9
             &&& a.heap.kind() == 0 && a.heap.valid() && a.segment.shaped()
             &&& heaps.len() > 0 && heaps.last().valid() && heaps.last().words() == a.heap.words()
-            &&& a.segment.nodes().len() + 1 <= crate::audit_rules::K5_ROWS
-            &&& expansion::emitted(&a.segment, &segment,
-                expansion::Expansion::Numeric(0, a.slots[4], expansion::lit(1)), written)
+            &&& expansion::transition(&a.segment, &segment,
+                expansion::Expansion::Numeric(0, a.slots[4], expansion::lit(1)),
+                Ok((recorded.0, Some(recorded.1))))
             &&& steps == seq![(seq![n], (f-1) as u64), (seq![n, 1u64], (f-2) as u64),
                 (seq![(n+1) as u64], (f-6) as u64), (Seq::<u64>::empty(), (f-7) as u64),
                 (seq![a.slots[0].value], (f-8) as u64),
@@ -4525,7 +4525,7 @@ pub(crate) proof fn ordinary_parse_count_turns(
         &&& b == (ModeMachine { vm: ReplayState {
             frame: crate::control::ReplayFrame { pc: 19, ..a.vm.frame },
             stack: seq![a.slots[0], a.slots[3]], fuel: steps[5].1 as usize,
-        }, slots: a.slots.update(4, written.0), segment, ..a })
+        }, slots: a.slots.update(4, recorded.1.0), segment, ..a })
         &&& b.slots[4].value as int == a.slots[4].value as int + 1 && b.segment.shaped()
     }),
 {
@@ -4537,7 +4537,7 @@ pub(crate) proof fn ordinary_parse_count_turns(
     assert(one.vm.stack =~= seq![a.slots[4], expansion::lit(1)]);
     assert((n as int + 1) % 0x10000000000000000 == n as int + 1);
     assert(crate::audit_rules::word_result(0, n, 1, steps[2].0[0]));
-    let add = ordinary_parse_guard_numeric(fs, bytes, one, heaps, 0, steps[2], segment, written);
+    let add = ordinary_parse_recorded_numeric(fs, bytes, one, heaps, 0, steps[2], segment, recorded);
     let (count, _) = ordinary_parse_init_store(fs, bytes, add, heaps, 4, steps[3].1 as usize);
     let (input, _) = ordinary_launch_tail_get(fs, bytes, count, heaps, 0, steps[4].1 as usize);
     let (start, _) = ordinary_launch_tail_get(fs, bytes, input, heaps, 3, steps[5].1 as usize);
