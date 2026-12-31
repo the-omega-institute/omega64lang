@@ -10515,17 +10515,15 @@ pub(crate) open spec fn ordinary_fields_return_site(
 }
 
 #[verifier::spinoff_prover]
-pub(crate) proof fn ordinary_observed_fields_path(
-    fs: Seq<Function>, bytes: Seq<u8>, source: Seq<u8>, call: int,
-    parse: usize, line: usize, fields: usize, row: usize,
+proof fn ordinary_fields_argument_path(
+    fs: Seq<Function>, bytes: Seq<u8>, parse: usize, line: usize, fields: usize, row: usize,
     w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, fuel: Seq<u64>,
-) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath, LineScan))
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
     requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
         fs[parse as int].code@.len() <= usize::MAX,
         w.len() == o.len()+1 && path.v.len() == w.len(),
         ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
         mode_zero_parse_prefix(fs, bytes, w, path),
-        ordinary_fields_return_site(fs, path.v, call, parse, line, source),
         ({
             let a = w.last();
             &&& a.id == parse && a.vm.frame.pc == 20 && a.vm.frame.base == 0
@@ -10534,12 +10532,9 @@ pub(crate) proof fn ordinary_observed_fields_path(
                 (#[trigger] fuel[i]) as int + i + 1 == a.vm.fuel
         }),
     ensures ({
-        let (turns, answers, extended, scan) = out;
+        let (turns, answers, extended) = out;
         let a = w.last();
-        let b = turns.last();
-        let j = w.len()-1;
-        let stop = scan.end.slots[1];
-        let p = path.v[call].active.vm.stack[1].value as int;
+        let stop = a.vm.stack.last();
         &&& turns.len() == w.len()+5 && answers.len() == o.len()+5
         &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
         &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
@@ -10547,12 +10542,7 @@ pub(crate) proof fn ordinary_observed_fields_path(
         &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
         &&& extended.v.take(w.len() as int) == path.v && extended.seg.take(w.len() as int) == path.seg
         &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
-        &&& path.v[j-1].resume(fs, path.v[j]) && a.vm.stack.last() == stop
-        &&& scan.start == path.v[call+1].active && scan.end == path.v[j-2].active
-        &&& stop.value == line_limit(source, p) && scan.passes.len() == stop.value - p + 1
-        &&& path.v[j].active.vm.fuel + 30*(stop.value-p) + (if stop.value == source.len() {14int} else {26int})
-            == path.v[call].active.vm.fuel
-        &&& b == (ModeMachine { vm: ReplayState {
+        &&& turns.last() == (ModeMachine { vm: ReplayState {
             frame: crate::control::ReplayFrame { pc: 25, ..a.vm.frame },
             stack: seq![a.slots[0], a.slots[3], stop, expansion::lit(1)], fuel: fuel[4] as usize,
         }, slots: a.slots.update(5, stop), ..a })
@@ -10566,8 +10556,6 @@ pub(crate) proof fn ordinary_observed_fields_path(
     reveal(projected_launch);
     let j = w.len()-1;
     let a = w.last();
-    let scan = RowTrace::ordinary_observed_line_scan(fs, bytes, path.v, call, j, line, fields, row, source);
-    assert(a.vm.stack.last() == scan.end.slots[1]);
     let visit = ordinary_fields_argument_turns(fs, bytes, a, path.v.last().heaps,
         parse, line, fields, row, fuel);
     let (turns, answers) = ordinary_parse_append_visit(fs, bytes, w, o, visit);
@@ -10596,6 +10584,71 @@ pub(crate) proof fn ordinary_observed_fields_path(
         assert(v[i].active.kind(fs) is Local);
     }
     ordinary_parse_count_history(fs, bytes, v, j, j+5);
+    (turns, answers, extended)
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_observed_fields_path(
+    fs: Seq<Function>, bytes: Seq<u8>, source: Seq<u8>, call: int,
+    parse: usize, line: usize, fields: usize, row: usize,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, fuel: Seq<u64>,
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath, LineScan))
+    requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
+        fs[parse as int].code@.len() <= usize::MAX,
+        w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
+        mode_zero_parse_prefix(fs, bytes, w, path),
+        ordinary_fields_return_site(fs, path.v, call, parse, line, source),
+        ({
+            let a = w.last();
+            &&& a.id == parse && a.vm.frame.pc == 20 && a.vm.frame.base == 0
+            &&& a.vm.stack.len() == 1 && a.slots.len() == 8 && a.vm.fuel >= 5
+            &&& fuel.len() == 5 && forall |i: int| 0 <= i < 5 ==>
+                (#[trigger] fuel[i]) as int + i + 1 == a.vm.fuel
+        }),
+    ensures ({
+        let (turns, answers, extended, scan) = out;
+        let a = w.last();
+        let b = turns.last();
+        let j = w.len()-1;
+        let stop = scan.end.slots[1];
+        let from = path.v[call];
+        let p = from.active.vm.stack[1].value as int;
+        &&& turns.len() == w.len()+5 && answers.len() == o.len()+5
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& extended.start == path.start && extended.budget == path.budget
+        &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
+        &&& extended.v.take(w.len() as int) == path.v && extended.seg.take(w.len() as int) == path.seg
+        &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
+        &&& path.v[j-1].resume(fs, path.v[j]) && a.vm.stack.last() == stop
+        &&& scan.start == path.v[call+1].active && scan.end == path.v[j-2].active
+        &&& scan.end.slots.len() == 2
+        &&& scan.steps(fs, line, &from.heaps.last(), from.active.vm.stack[0].value,
+            p, scan.passes.len(), stop.value)
+        &&& stop.value == line_limit(source, p) && scan.passes.len() == stop.value - p + 1
+        &&& path.v[j].active.vm.fuel + 30*(stop.value-p) + (if stop.value == source.len() {14int} else {26int})
+            == path.v[call].active.vm.fuel
+        &&& b == (ModeMachine { vm: ReplayState {
+            frame: crate::control::ReplayFrame { pc: 25, ..a.vm.frame },
+            stack: seq![a.slots[0], a.slots[3], stop, expansion::lit(1)], fuel: fuel[4] as usize,
+        }, slots: a.slots.update(5, stop), ..a })
+        &&& extended.v.last().active.kind(fs) == Kind::Call(fields)
+        &&& extended.v.last().heaps == path.v.last().heaps && extended.seg.last() == a.segment
+        &&& extended.v.last().heaps.len() > 0 && extended.v.last().heaps.last() == from.heaps.last()
+    }),
+{
+    let (turns, answers, extended) =
+        ordinary_fields_argument_path(fs, bytes, parse, line, fields, row, w, o, path, fuel);
+    reveal(mode_zero_parse_prefix);
+    let j = w.len()-1;
+    let scan = RowTrace::ordinary_observed_line_scan(fs, bytes, path.v, call, j, line, fields, row, source);
+    assert(path.v[j-1].resume(fs, path.v[j]));
+    assert(path.v[j].heaps.last() == path.v[call].heaps.last());
+    assert(path.v[j] == path.v.last());
+    reveal(projected_launch);
+    assert(path.v[j] == w.last().launch_point(path.v[j].heaps));
+    assert(w.last().vm.stack.last() == scan.end.slots[1]);
     (turns, answers, extended, scan)
 }
 
