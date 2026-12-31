@@ -10323,10 +10323,21 @@ fn ordinary_first_counted_row_model(
         assert(a.heap.size()+1+handles <= crate::buffer_rules::HANDLE_LIMIT+1);
     }
     let ghost before = *h;
+    proof {
+        assert(ordinary_line_extends(trace, ready) && ready.0.len() >= 121);
+        assert(before.heap@ == old(h).heap@ && before.fuel == 499999768);
+        assert(ready.0.last().slots == trace.0.last().slots.update(4, counted));
+        assert(counted.value == *count == 1 && expansion::sourced(segment, counted));
+        assert(locals@ =~= seq![rows, names, index, counted.value]);
+    }
     let scan = ordinary_nonempty_line_scan_model(h, segment, source, zero,
         locals, compiler, Ghost(input), Ghost(fs), Ghost(files), Ghost(parse_at), Ghost(line_at), Ghost(fields_at),
         Ghost(space_at), Ghost(row_at), Ghost(sites), Ghost(ready))?;
-    proof { assert(expansion::sourced(segment, counted)); }
+    proof {
+        assert(expansion::sourced(segment, counted));
+        assert(ordinary_nonempty_line_scan_result(fs, compiler@, parse_at, row_at, sites, input,
+            ready, source, zero, seq![rows, names, index, counted.value], &before, h, segment, scan));
+    }
     Ok((counted, scan, Ghost((ready, before))))
 }
 
