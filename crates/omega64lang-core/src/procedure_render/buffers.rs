@@ -3226,6 +3226,103 @@ fn ordinary_parse_call_model(
     proof { assert(values(result.0[120].slots).take(2) =~= seq![1u64, 7u64]); }
     Ghost(result)
 }
+
+// Continue the same receiver at parse PC1. The index literal is read
+// from the audited compiler graph while the business source stays in slot 1.
+#[verifier::spinoff_prover]
+fn ordinary_parse_init_model(
+    h: &mut H, program: &[procedure::Function], compiler: &[u8], parse: usize,
+    Ghost(files): Ghost<render::Output>, Ghost(p): Ghost<render::Positions>,
+    Ghost(line): Ghost<usize>, Ghost(fields): Ghost<usize>, Ghost(row): Ghost<usize>,
+    Ghost(w): Ghost<Seq<ModeMachine>>, Ghost(o): Ghost<Seq<crate::front_guard::ModeAnswer>>,
+    Ghost(path): Ghost<crate::front_guard::DrivePath>,
+) -> (out: ([u64; 2], Ghost<(Seq<ModeMachine>, Seq<crate::front_guard::ModeAnswer>, crate::front_guard::DrivePath)>))
+    requires crate::front_guard::field_sites(program@, parse, line, fields, row),
+        crate::front_guard::lookup_index(program@, compiler@, parse),
+        procedure::valid_program(program@, procedure::PRIMITIVES@),
+        parse < program@.len() && 4 < program@[parse as int].code@.len() <= usize::MAX,
+        render::indexed(program@, compiler@, files),
+        p.located(program@, compiler@, parse, files),
+        w.len() == 121 && o.len() == 120,
+        crate::front_guard::ordinary_after_second_mode(program@, compiler@, w, o, 5, 120),
+        path.v.len() == 121 && path.seg.len() == 121,
+        crate::front_guard::mode_zero_parse_prefix(program@, compiler@, w, path),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@ == seq![42u64] && old(h).fuel == 499999798,
+        ({
+            let a = w[120];
+            let tail = path.v.last().heaps;
+            &&& a.id == parse && a.vm.frame == (crate::control::ReplayFrame { pc: 1, base: 0, depth: 3 })
+            &&& a.vm.stack == seq![expansion::lit(42)] && a.vm.fuel == old(h).fuel && a.slots.len() == 8
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.heap.kind() == 0 && a.heap.valid() && a.heap.balanced() && a.heap.size() == 43
+            &&& a.segment.shaped() && path.seg.last() == a.segment
+            &&& tail.len() > 0 && tail.last().valid() && tail.last().words() == a.heap.words()
+            &&& crate::mode_heap::covered(&tail.last(), &a.heap) && tail.last().used() + 64 <= 32_000_000
+            &&& a.heap.active() + 64 <= 32_000_000 && a.heap.free() >= 512
+        }),
+    ensures ({
+        let (handles, result) = out;
+        let (turns, answers, extended) = result@;
+        let a = turns[125];
+        &&& handles@ == seq![42u64, 43u64]
+        &&& turns.len() == 126 && answers.len() == 125 && turns.take(121) == w && answers.take(120) == o
+        &&& crate::front_guard::ordinary_after_second_mode(program@, compiler@, turns, answers, 5, 125)
+        &&& extended.start == path.start && extended.budget == path.budget
+        &&& extended.v.len() == 126 && extended.v.take(121) == path.v
+        &&& extended.seg.len() == 126 && extended.seg.take(121) == path.seg
+        &&& crate::front_guard::mode_zero_parse_prefix(program@, compiler@, turns, extended)
+        &&& RowTrace::ordinary_shallower(extended.v, 122).index_of_first(true) == Some(2)
+        &&& a.id == parse && a.vm.frame == (crate::control::ReplayFrame { pc: 4, base: 0, depth: 3 })
+        &&& a.slots[2].value == handles[0] && a.slots[7].value == handles[1]
+        &&& a.segment == w[120].segment && a.callers == w[120].callers
+        &&& a.heap.words() == final(h).heap@ && a.heap.free() == final(h).memory
+        &&& a.heap.kind() == 0 && a.heap.valid() && a.heap.balanced() && a.heap.size() == 44
+        &&& final(h).mode == 0 && final(h).table == 0
+        &&& a.vm.fuel == final(h).fuel && final(h).fuel == 499999795
+        &&& final(h).fault == 0 && final(h).stack@.len() == 0
+    }),
+{
+    proof { crate::front_guard::ordinary_parse_index_call(program@, compiler@, parse, line, fields, row); }
+    let function = match program[parse].code[2].kind {
+        Kind::Call(id) => id,
+        _ => { assert(false); 0 },
+    };
+    let ghost fs = program@;
+    proof {
+        crate::front_guard::ordinary_parse_init_code(fs, compiler@, parse, function, line, fields, row);
+        assert(render::has_positions(fs, compiler@, files, function));
+        render::flow::follow(p, fs, compiler@, files, parse, 0, 1);
+    }
+    let ghost child = choose |q: render::Positions| #[trigger] q.located(fs, compiler@, function, files);
+    let (start, end) = match program[function].code[0].kind {
+        Kind::Text { start, end } => (start, end),
+        _ => { assert(false); (0, 0) },
+    };
+    let mut output = 0u64;
+    let mut index = 0u64;
+    let ghost before = *h;
+    let Ghost(cuts) = binary::ordinary_parse_index(h, &mut output, &mut index, compiler, start, end,
+        Ghost((fs, files, parse, function, p, child)));
+    let ghost (stored, copied) = cuts;
+    let ghost literal = compiler@.subrange(start as int, end as int);
+    let ghost heap = {
+        let heap = w[120].heap;
+        crate::buffer_rules::byte_units();
+        assert(literal.len() == 64 && copied.memory + 512 == before.memory);
+        assert(copied.heap@.len() == 44);
+        assert forall |j: int| 0 <= j < 43 implies #[trigger] copied.heap@[j] == before.heap@[j] by {
+            assert(copied.heap@[j] == h.heap@[j]);
+        }
+        heap.ordinary_text_heap(copied.heap, copied.memory as usize, literal)
+    };
+    let ghost (turns, answers, point) = crate::front_guard::ordinary_parse_init(
+        fs, compiler@, parse, function, line, fields, row, w, o, path.v.last().heaps, start, end,
+        (stored.stack@, stored.fuel), (copied.stack@, copied.fuel), (h.stack@, h.fuel), output, index, heap);
+    proof { assert(turns.take(121) == w); }
+    let ghost extended = crate::front_guard::ordinary_parse_init_path(fs, compiler@, turns, path, point);
+    ([output, index], Ghost((turns, answers, extended)))
+}
 }
 
 // The host supplies the decoded second argument after a successful read.

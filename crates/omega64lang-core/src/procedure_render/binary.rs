@@ -1379,6 +1379,221 @@ pub(super) fn ordinary_parse_arguments(
     ([source, names], Ghost((one, two, entered)))
 }
 
+// Transfer the fresh parse handle into its local, run the zero-argument
+// literal helper, and store the returned word in the original frame.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_parse_index(
+    h: &mut H, output: &mut u64, index: &mut u64,
+    compiler: &[u8], start: usize, end: usize,
+    Ghost(site): Ghost<(Seq<Function>, Output, usize, usize, Positions, Positions)>,
+) -> (out: Ghost<(H, H)>)
+    requires ({
+        let (fs, files, parse, data, parent, child) = site;
+        &&& data < parse < fs.len() && procedure::valid_program(fs, PRIMITIVES@)
+        &&& 4 < fs[parse as int].code@.len() && fs[data as int].code@.len() == 2 && fs[data as int].args == 0
+        &&& parent.located(fs, compiler@, parse, files) && parent.at[1].live
+        &&& child.located(fs, compiler@, data, files) && child.at[0].live
+        &&& fs[parse as int].code@[1].kind == Kind::Local(crate::control::Local::Set(2))
+        &&& fs[parse as int].code@[2].kind == Kind::Call(data)
+        &&& fs[parse as int].code@[3].kind == Kind::Local(crate::control::Local::Set(7))
+        &&& fs[data as int].code@[0].kind == (Kind::Text { start, end })
+        &&& fs[data as int].code@[1].kind == Kind::Finish
+    }),
+    start <= end <= compiler@.len() && end - start <= 524288,
+    old(h).fault == 0 && old(h).mode == 0 && old(h).table == 0,
+    old(h).heap@.len() == 43 && 8 * (end - start) <= old(h).memory,
+    old(h).stack@ == seq![42u64] && old(h).fuel == 499999798,
+    *old(output) == 0 && *old(index) == 0,
+    ensures ({
+        let (stored, copied) = out@;
+        let literal = compiler@.subrange(start as int, end as int);
+        &&& *final(output) == 42 && *final(index) == 43
+        &&& stored.stack@.len() == 0 && stored.fuel == 499999797 && stored.fault == 0
+        &&& old(h).env(&stored) && stored.heap@ == old(h).heap@
+        &&& copied.stack@ == seq![43u64] && copied.fuel == 499999796 && copied.fault == 0
+        &&& copied.mode == stored.mode && copied.table == stored.table
+        &&& copied.memory + 8 * literal.len() == stored.memory
+        &&& copied.heap@.len() == 44 && copied.heap@[43]@ == Seq::new(literal.len(), |i: int| literal[i] as u64)
+        &&& final(h).stack@.len() == 0 && final(h).fuel == 499999795 && final(h).fault == 0
+        &&& copied.env(final(h)) && final(h).heap@ == copied.heap@
+        &&& final(h).memory + 8 * literal.len() == old(h).memory
+        &&& forall |i: int| 0 <= i < 43 ==> #[trigger] final(h).heap@[i] == old(h).heap@[i]
+    }),
+{
+    proof {
+        let (fs, files, parse, data, parent, child) = site;
+        render::flow::follow(parent, fs, compiler@, files, parse, 1, 2);
+        render::flow::follow(parent, fs, compiler@, files, parse, 2, 3);
+        render::flow::follow(child, fs, compiler@, files, data, 0, 1);
+        render::flow::emitted(parent, fs, compiler@, files, parse, 1);
+        render::flow::emitted(parent, fs, compiler@, files, parse, 2);
+        render::flow::emitted(parent, fs, compiler@, files, parse, 3);
+        render::flow::emitted(child, fs, compiler@, files, data, 0);
+        render::flow::emitted(child, fs, compiler@, files, data, 1);
+        ordinary_guard_statement(parent, fs, compiler@, files, parse, 1);
+        ordinary_guard_statement(parent, fs, compiler@, files, parse, 2);
+        ordinary_guard_statement(parent, fs, compiler@, files, parse, 3);
+        ordinary_guard_statement(child, fs, compiler@, files, data, 0);
+        ordinary_guard_statement(child, fs, compiler@, files, data, 1);
+    }
+    *output = h.take();
+    let ghost stored = *h;
+    proof { assert(h.admissible()); }
+    let _ = h.text(&compiler[start..end]);
+    let ghost copied = *h;
+    proof { assert(copied.stack@ =~= seq![43u64]); }
+    *index = h.take();
+    Ghost((stored, copied))
+}
+
+// The generated loop begins with the original host tick.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_parse_loop_tick(
+    h: &mut H,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+)
+    requires ({
+        let (fs, bytes, files, id, p) = site;
+        &&& id < fs.len() && procedure::valid_function(fs, PRIMITIVES@, id as int)
+        &&& 5 < fs[id as int].code@.len() && p.located(fs, bytes, id, files) && p.at[4].live
+        &&& fs[id as int].code@[4].kind == Kind::Loop
+    }),
+    old(h).fault == 0 && old(h).fuel > 0,
+    ensures old(h).env(final(h)) && final(h).heap@ == old(h).heap@,
+        final(h).fault == 0 && final(h).stack@ == old(h).stack@ && final(h).fuel + 1 == old(h).fuel,
+{
+    proof {
+        let (fs, bytes, files, id, p) = site;
+        render::flow::emitted(p, fs, bytes, files, id, 4);
+        ordinary_guard_statement(p, fs, bytes, files, id, 4);
+    }
+    let _ = h.tick();
+}
+
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_parse_first_len(
+    h: &mut H, source: u64, cursor: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+) -> (out: Ghost<(H, H)>)
+    requires ({
+        let (fs, bytes, files, id, p) = site;
+        &&& id < fs.len() && procedure::valid_function(fs, PRIMITIVES@, id as int)
+        &&& 8 < fs[id as int].code@.len() && p.located(fs, bytes, id, files) && p.at[5].live
+        &&& fs[id as int].code@[5].kind == Kind::Local(crate::control::Local::Get(3))
+        &&& fs[id as int].code@[6].kind == Kind::Local(crate::control::Local::Get(0))
+        &&& fs[id as int].code@[7].kind == Kind::Op(13)
+    }),
+    source == 1 && cursor == 0,
+    old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+    old(h).stack@.len() == 0 && old(h).heap@.len() == 44,
+    old(h).heap@[1]@.len() <= 524288 && old(h).fuel <= 499999795 && old(h).fuel >= 5,
+    ensures ({
+        let (cursor_read, len_input) = out@;
+        &&& old(h).env(&cursor_read) && cursor_read.heap@ == old(h).heap@
+        &&& cursor_read.stack@ == seq![cursor] && cursor_read.fuel + 1 == old(h).fuel
+        &&& cursor_read.env(&len_input) && len_input.heap@ == old(h).heap@
+        &&& len_input.stack@ == seq![cursor, source] && len_input.fuel + 1 == cursor_read.fuel
+        &&& len_input.mode == 0 && len_input.table == 0 && len_input.fault == 0
+        &&& len_input.ordinary_len_read(final(h))
+        &&& final(h).stack@ == seq![cursor, old(h).heap@[1]@.len() as u64]
+        &&& final(h).fuel + 5 == old(h).fuel
+    }),
+{
+    proof {
+        let (fs, bytes, files, id, p) = site;
+        render::flow::follow(p, fs, bytes, files, id, 5, 6);
+        render::flow::follow(p, fs, bytes, files, id, 6, 7);
+        render::flow::emitted(p, fs, bytes, files, id, 5);
+        render::flow::emitted(p, fs, bytes, files, id, 6);
+        render::flow::emitted(p, fs, bytes, files, id, 7);
+        ordinary_guard_statement(p, fs, bytes, files, id, 5);
+        ordinary_guard_statement(p, fs, bytes, files, id, 6);
+        ordinary_guard_statement(p, fs, bytes, files, id, 7);
+    }
+    let _ = h.p(cursor);
+    let ghost cursor_read = *h;
+    let _ = h.p(source);
+    let ghost next = *h;
+    proof {
+        assert(h.stack@ =~= seq![cursor, source]);
+        assert(h.ordinary_len_input());
+    }
+    let _ = h.op(13);
+    proof { assert(h.stack@ =~= seq![cursor, old(h).heap@[1]@.len() as u64]); }
+    Ghost((cursor_read, next))
+}
+
+// Bind the first loop guard to the real less-than, not call, and take.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_parse_test(
+    h: &mut H,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions)>,
+) -> (out: (bool, Ghost<(H, H, H, H, H)>))
+    requires ({
+        let (fs, bytes, files, id, neg, p, q) = site;
+        &&& id < fs.len() && crate::front_guard::neg_code(fs, neg) && procedure::valid_program(fs, PRIMITIVES@)
+        &&& 13 < fs[id as int].code@.len() && p.located(fs, bytes, id, files) && p.at[8].live
+        &&& q.located(fs, bytes, neg, files) && q.at[0].live
+        &&& fs[id as int].code@[8].kind == Kind::Op(11)
+        &&& fs[id as int].code@[9].kind == Kind::Call(neg)
+        &&& fs[id as int].code@[10].kind == Kind::If(13)
+    }),
+    old(h).fault == 0 && old(h).mode == 0 && old(h).table == 0,
+    old(h).stack@ == seq![0u64, old(h).heap@[1]@.len() as u64],
+    0 < old(h).heap@[1]@.len() <= 524288 && old(h).heap@.len() == 44,
+    old(h).fuel >= 12,
+    ensures ({
+        let (branch, view) = out;
+        let (lt, entered, read, zero, eq) = view@;
+        &&& !branch && lt.stack@ == seq![1u64] && lt.fuel + 4 == old(h).fuel
+        &&& entered.stack@.len() == 0 && entered.fuel + 1 == lt.fuel
+        &&& read.stack@ == seq![1u64] && read.fuel + 1 == entered.fuel
+        &&& zero.stack@ == seq![1u64, 0u64] && zero.fuel + 1 == read.fuel
+        &&& eq.stack@ == seq![0u64] && eq.fuel + 4 == zero.fuel
+        &&& final(h).stack@.len() == 0 && final(h).fuel + 1 == eq.fuel
+        &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0
+    }),
+{
+    proof {
+        let (fs, bytes, files, id, neg, p, q) = site;
+        render::flow::follow(p, fs, bytes, files, id, 8, 9);
+        render::flow::follow(p, fs, bytes, files, id, 9, 10);
+        render::flow::emitted(p, fs, bytes, files, id, 8);
+        render::flow::emitted(p, fs, bytes, files, id, 9);
+        render::flow::emitted(p, fs, bytes, files, id, 10);
+        ordinary_guard_statement(p, fs, bytes, files, id, 8);
+        ordinary_guard_statement(p, fs, bytes, files, id, 9);
+        ordinary_guard_statement(p, fs, bytes, files, id, 10);
+        render::flow::follow(q, fs, bytes, files, neg, 0, 1);
+        render::flow::follow(q, fs, bytes, files, neg, 1, 2);
+        render::flow::follow(q, fs, bytes, files, neg, 2, 3);
+        render::flow::emitted(q, fs, bytes, files, neg, 0);
+        render::flow::emitted(q, fs, bytes, files, neg, 1);
+        render::flow::emitted(q, fs, bytes, files, neg, 2);
+        render::flow::emitted(q, fs, bytes, files, neg, 3);
+        ordinary_guard_statement(q, fs, bytes, files, neg, 0);
+        ordinary_guard_statement(q, fs, bytes, files, neg, 1);
+        ordinary_guard_statement(q, fs, bytes, files, neg, 2);
+        ordinary_guard_statement(q, fs, bytes, files, neg, 3);
+        render::entry_step(q, fs, bytes, files, neg, seq![1u64], (h.fuel-4) as usize, 0);
+    }
+    let _ = h.op(11);
+    let ghost lt = *h;
+    proof { assert(lt.stack@ =~= seq![1u64]); }
+    let condition = h.take();
+    let ghost entered = *h;
+    let _ = h.p(condition);
+    let ghost read = *h;
+    let _ = h.p(0);
+    let ghost zero = *h;
+    proof { assert(zero.stack@ =~= seq![1u64, 0u64]); }
+    let _ = h.op(10);
+    let ghost eq = *h;
+    proof { assert(eq.stack@ =~= seq![0u64]); }
+    let branch = h.take();
+    (branch != 0, Ghost((lt, entered, read, zero, eq)))
+}
+
 // The local has already been selected by the decoded Get(0). The
 // native operations use that same handle and the exact literal bytes.
 #[verifier::spinoff_prover]
@@ -1765,7 +1980,7 @@ proof fn ordinary_parse_len_site(fs: Seq<Function>, bytes: Seq<u8>, files: Outpu
     let p = choose |p: Positions| #[trigger] p.located(fs, bytes, id, files) && p.at[7].live;
     assert(procedure::valid_function(fs, PRIMITIVES@, id as int));
     render::flow::emitted(p, fs, bytes, files, id, 7);
-    assert(interval(p.at[7], code[7], bytes, true, p.at[8], files));
+    ordinary_guard_statement(p, fs, bytes, files, id, 7);
     assert(render::statement::rust_line(code[7], bytes, true)
         == b"h.op("@ + decimal(13u64) + b");\n"@);
 }

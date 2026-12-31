@@ -80732,6 +80732,9 @@ pub(crate) use mode_launch::{
     ordinary_launch_tail_code, ordinary_launch_tail_render, ordinary_launch_tail_parse_code,
     ordinary_launch_tail_parse,
     ordinary_loaded_launch_path,
+    mode_zero_parse_prefix, ordinary_parse_init_code, ordinary_parse_init_set,
+    ordinary_parse_init, ordinary_parse_init_edges, ordinary_parse_init_path,
+    ordinary_parse_index_call,
 };
 #[cfg(verus_keep_ghost)]
 pub(crate) use replay_link::{ModeAnswer, ModeMachine};
