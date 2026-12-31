@@ -3461,6 +3461,7 @@ pub(super) fn ordinary_field_append(
         &&& final(h).mode == old(h).mode && final(h).table == old(h).table
         &&& next.valid() && next.balanced() && next.kind() == 0
         &&& next.words() == final(h).heap@ && next.free() == final(h).memory
+        &&& next.active() == heap.active() + 1
         &&& heap.appended(&next, table, seq![word], Ok(()))
         &&& site.4.at[74].live
     }),
