@@ -2301,6 +2301,30 @@ pub(crate) open spec fn ordinary_field_space_witness_sites(
     })
 }
 
+#[verifier::spinoff_prover]
+proof fn ordinary_outer_field_decision(
+    fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, path: DrivePath,
+    fields: usize, child: usize, j: int,
+) -> (blank: FieldBlank)
+    requires mode_zero_parse_prefix(fs, bytes, w, path), 0 <= j && j+23 < path.v.len(),
+        ordinary_field_space_witness_sites(fs, path.v, fields, child, j, 21),
+        ordinary_field_blank_edges(fs, fields, path.v, j+18),
+    ensures blank.steps(fs, fields), blank.start == path.v[j], blank.next == path.v[j+23],
+{
+    reveal(mode_zero_parse_prefix);
+    let v = path.v;
+    let prefix = ordinary_field_space_witness(fs, bytes, w, path, fields, child, j, 21);
+    assert forall |k: int| j+18 <= k < j+22 implies ({
+        let site = (#[trigger] v[k]).active.kind(fs);
+        matches!(site, Kind::Local(_) | Kind::Op(8 | 10))
+    }) by {
+        assert(k == j+18 || k == j+19 || k == j+20 || k == j+21);
+    }
+    ordinary_field_space_witness_context(fs, bytes, v, j+18, j+22);
+    reveal(FieldBlank::steps);
+    FieldBlank { start: v[j], prefix, next: v[j+23] }
+}
+
 /// Consume one actual outer visit through the nonblank decision at PC 33.
 #[verifier::spinoff_prover]
 pub(crate) proof fn ordinary_outer_field_lead(
@@ -2332,20 +2356,124 @@ pub(crate) proof fn ordinary_outer_field_lead(
 {
     reveal(mode_zero_parse_prefix);
     reveal(field_sites);
+    let blank = ordinary_outer_field_decision(fs, bytes, w, path, fields, child, i+14);
+    let (visit, end) = FieldLead::ordinary_outer_visit(fs, bytes, path, i, start, s, blank, None);
+    FieldLead::ordinary_terminal_visit(fs, fields, start, visit, end)
+}
+
+// Recover the original Add and the three dispatches back to the outer guard.
+#[verifier::spinoff_prover]
+proof fn ordinary_outer_field_skip(
+    fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    parse: usize, line: usize, fields: usize, row: usize, j: int,
+) -> (skip: FieldSkip)
+    requires
+        vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        field_sites(fs, parse, line, fields, row), 0 <= j && j+7 < path.v.len(),
+        path.v[j].active.id == fields && path.v[j].active.vm.frame.pc == 28,
+    ensures
+        skip.steps(fs, fields), skip.start == path.v[j], skip.next == path.v[j+7],
+        skip.store == path.v[j+3].active.vm, skip.next.active.vm.frame.pc == 3,
+        RowTrace::ordinary_operation(fs, bytes, path.v[j+2], path.v[j+3], path.seg[j+2], path.seg[j+3]),
+{
     let v = path.v;
-    let j = i+14;
-    let prefix = ordinary_field_space_witness(fs, bytes, w, path, fields, child, j, 21);
-    assert forall |k: int| j+18 <= k < j+22 implies ({
-        let site = (#[trigger] v[k]).active.kind(fs);
-        matches!(site, Kind::Local(_) | Kind::Op(8 | 10))
-    }) by {
-        assert(k == j+18 || k == j+19 || k == j+20 || k == j+21);
+    let end = j+7;
+    reveal(field_sites);
+    reveal(scan_steps);
+    reveal(table_sites);
+    reveal(string_local);
+    RowTrace::ordinary_recover_local_edge(fs, bytes, v, j, end);
+    assert(v[j+1].active.vm.frame.pc == 29);
+    RowTrace::ordinary_recover_local_edge(fs, bytes, v, j+1, end);
+    assert(v[j+2].active.kind(fs) == Kind::Op(0));
+    ordinary_parse_guard_edge(fs, bytes, v, j+2);
+    v[j+2].launch_vm_data(fs, bytes, v[j+3]);
+    RowTrace::ordinary_operation_on(fs, bytes, v, path.seg, j+2);
+    ordinary_field_space_witness_numeric_at(fs, bytes, path, j+2, 0);
+    assert(v[j+3].active.vm.frame.pc == 31 && !buffer_kind(v[j+2].active.kind(fs)));
+    RowTrace::ordinary_recover_local_edge(fs, bytes, v, j+3, end);
+    assert(v[j+4].active.vm.frame.pc == 32 && v[j+4].active.kind(fs) == Kind::Else(82));
+    ordinary_parse_guard_edge(fs, bytes, v, j+4);
+    assert(step_result::<()>(fs, fields as int, v[j+4].active.vm, v[j+5].active.vm, Ok(ReplayProgress::Moved)));
+    assert(v[j+5].active.vm.frame.pc == 82);
+    RowTrace::ordinary_recover_control_edge(fs, bytes, v, j+5, end);
+    assert(v[j+6].active.vm.frame.pc == 2);
+    RowTrace::ordinary_recover_control_edge(fs, bytes, v, j+6, end);
+    reveal(FieldSkip::steps);
+    FieldSkip {
+        start: v[j], one: v[j+1].active.vm, add: v[j+2].active.vm, store: v[j+3].active.vm,
+        jump: Some(v[j+4].active.vm), back: v[j+5].active.vm, head: v[j+6].active.vm, next: v[end],
     }
-    ordinary_field_space_witness_context(fs, bytes, v, j+18, j+22);
-    let blank = FieldBlank { start: v[j], prefix, next: v[j+23] };
-    reveal(FieldBlank::steps);
-    assert(blank.steps(fs, fields));
-    FieldLead::ordinary_nonblank_visit(fs, bytes, path, i, start, s, blank)
+}
+
+/// Stop at the actual next PC 3, before charging its guard.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_outer_field_blank_visit(
+    fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, path: DrivePath,
+    parse: usize, line: usize, fields: usize, row: usize, child: usize,
+    i: int, start: RowPoint, s: Seq<u8>,
+) -> (out: (FieldVisit, RowPoint))
+    requires
+        mode_zero_parse_prefix(fs, bytes, w, path), field_sites(fs, parse, line, fields, row),
+        ({
+            let v = path.v;
+            let p = start.active.slots[1].value as int;
+            let lf = start.active.slots[2].value as int;
+            &&& 0 <= i && i+44 < v.len()
+            &&& start == (RowPoint { heaps: start.heaps, ..v[i] })
+            &&& v[i].heaps.len() > 0 && start.heaps.last() == v[i].heaps.last()
+            &&& start.active.vm.frame.pc == 3 && FieldLead::ready_mode(start, fields, s, p, lf)
+            &&& p < lf && !(start.active.slots[3].value == 1 && s[p] == 35)
+            &&& ordinary_field_space_witness_sites(fs, v, fields, child, i+14, 21)
+            &&& ordinary_field_blank_edges(fs, fields, v, i+32)
+            &&& v[i+37].active.vm.frame.pc == 28
+        }),
+    ensures ({
+        let (visit, end) = out;
+        let v = path.v;
+        &&& visit.steps(fs, fields, start, end)
+        &&& end == (RowPoint { heaps: start.heaps, ..v[i+44] })
+        &&& v[i+44].heaps == v[i].heaps.push(start.heaps.last())
+        &&& end.active.vm.frame.pc == 3 && end.active.vm.fuel + 83 == start.active.vm.fuel
+        &&& FieldLead::ready_mode(end, fields, s, start.active.slots[1].value as int + 1,
+            start.active.slots[2].value as int)
+        &&& end.active.slots[0] == start.active.slots[0] && end.active.slots[2] == start.active.slots[2]
+        &&& end.active.slots[3] == start.active.slots[3]
+        &&& end.active.slots[1].value == start.active.slots[1].value + 1
+        &&& end.active.slots[1].origin.is_some() && visit.skip is Some
+        &&& end.active.slots[1] == v[i+40].active.vm.stack.last()
+        &&& visit.skip.unwrap().store == v[i+40].active.vm
+        &&& RowTrace::ordinary_operation(fs, bytes, v[i+39], v[i+40], path.seg[i+39], path.seg[i+40])
+    }),
+{
+    reveal(mode_zero_parse_prefix);
+    reveal(field_sites);
+    let blank = ordinary_outer_field_decision(fs, bytes, w, path, fields, child, i+14);
+    let skip = ordinary_outer_field_skip(fs, bytes, path, parse, line, fields, row, i+37);
+    FieldLead::ordinary_outer_visit(fs, bytes, path, i, start, s, blank, Some(skip))
+}
+
+pub(crate) proof fn ordinary_outer_field_limit_lead(
+    fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, path: DrivePath,
+    parse: usize, line: usize, fields: usize, row: usize, i: int, start: RowPoint,
+) -> (lead: FieldLead)
+    requires
+        mode_zero_parse_prefix(fs, bytes, w, path), field_sites(fs, parse, line, fields, row),
+        0 <= i && i+5 < path.v.len(), start.active.id == fields && start.active.vm.frame.pc == 3,
+        start == (RowPoint { heaps: start.heaps, ..path.v[i] }),
+        start.heaps.len() > 0 && path.v[i].heaps.len() > 0 && start.heaps.last() == path.v[i].heaps.last(),
+        start.active.vm.frame.base == start.active.vm.stack.len(),
+        start.active.slots.len() == 7 && start.active.slots[1].value == start.active.slots[2].value,
+    ensures
+        lead.steps(fs, fields, start), lead.visits.len() == 1,
+        lead.heads == seq![start, RowPoint { heaps: start.heaps, ..path.v[i+5] }],
+        lead.heads.last().active.vm.frame.pc == 83,
+        lead.heads.last().active.vm.fuel + 7 == start.active.vm.fuel,
+        path.v[i+5].heaps == path.v[i].heaps,
+{
+    reveal(mode_zero_parse_prefix);
+    reveal(field_sites);
+    FieldLead::ordinary_limit_visit(fs, bytes, path, i, start)
 }
 
 // Join the guard, At, f4, and decision from this visit's contiguous ordinary path.

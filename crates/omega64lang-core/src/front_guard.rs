@@ -84001,12 +84001,12 @@ pub struct FieldLead {
 }
 
 impl FieldLead {
-    /// Connect the observed nonblank byte to a single outer visit.
+    /// Combine the guarded byte, the space decision and its optional back edge.
     #[verifier::spinoff_prover]
-    pub(super) proof fn ordinary_nonblank_visit(
+    pub(super) proof fn ordinary_outer_visit(
         fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath, i: int,
-        start: RowPoint, s: Seq<u8>, raw: FieldBlank,
-    ) -> (lead: FieldLead)
+        start: RowPoint, s: Seq<u8>, raw: FieldBlank, skip: Option<FieldSkip>,
+    ) -> (out: (FieldVisit, RowPoint))
         requires
             vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
             0 <= i && i+37 < path.v.len(),
@@ -84021,12 +84021,30 @@ impl FieldLead {
                 &&& !(start.active.slots[3].value == 1 && s[p] == 35)
             }),
             raw.start == path.v[i+14] && raw.next == path.v[i+37],
-            raw.steps(fs, start.active.id), raw.next.active.vm.frame.pc == 33,
-        ensures
-            lead.steps(fs, start.active.id, start), lead.visits.len() == 1,
-            lead.heads == seq![start, RowPoint { heaps: start.heaps, ..path.v[i+37] }],
-            path.v[i+37].heaps == path.v[i].heaps.push(start.heaps.last()),
-            lead.heads.last().active.vm.fuel + 75 == start.active.vm.fuel,
+            raw.steps(fs, start.active.id),
+            if skip is Some {
+                &&& i+44 < path.v.len() && raw.next.active.vm.frame.pc == 28
+                &&& skip.unwrap().start == raw.next && skip.unwrap().next == path.v[i+44]
+                &&& skip.unwrap().steps(fs, start.active.id)
+            } else { raw.next.active.vm.frame.pc == 33 },
+        ensures ({
+            let (visit, end) = out;
+            let j = if skip is Some { i+44 } else { i+37 };
+            &&& visit.steps(fs, start.active.id, start, end)
+            &&& end == (RowPoint { heaps: start.heaps, ..path.v[j] })
+            &&& path.v[j].heaps == path.v[i].heaps.push(start.heaps.last())
+            &&& if skip is Some {
+                &&& end.active.vm.frame.pc == 3 && end.active.vm.fuel + 83 == start.active.vm.fuel
+                &&& Self::ready_mode(end, start.active.id, s, start.active.slots[1].value as int + 1,
+                    start.active.slots[2].value as int)
+                &&& end.active.slots[1].value == start.active.slots[1].value + 1
+                &&& end.active.slots[1].origin.is_some() && visit.skip is Some
+                &&& end.active.slots[0] == start.active.slots[0] && end.active.slots[2] == start.active.slots[2]
+                &&& end.active.slots[3] == start.active.slots[3]
+                &&& visit.skip.unwrap().store == skip.unwrap().store
+                &&& end.active.slots[1] == visit.skip.unwrap().store.stack.last()
+            } else { end.active.vm.frame.pc == 33 && end.active.vm.fuel + 75 == start.active.vm.fuel }
+        }),
     {
         let id = start.active.id;
         let heaps = start.heaps;
@@ -84037,8 +84055,8 @@ impl FieldLead {
             call: RowPoint { heaps, ..f.call }, entered: RowPoint { heaps, ..f.entered },
             exit: RowPoint { heaps, ..f.exit }, resumed: RowPoint { heaps, ..f.resumed }, ..f
         };
-        let b = RowPoint { heaps, ..raw.next };
-        let blank = FieldBlank { start: read.next, prefix, next: b };
+        let decision = RowPoint { heaps, ..raw.next };
+        let blank = FieldBlank { start: read.next, prefix, next: decision };
         reveal(FieldBlank::steps);
         reveal(FieldSpace::steps);
         reveal(FieldSpace::piece);
@@ -84046,13 +84064,109 @@ impl FieldLead {
         assert(prefix.piece(fs, 0) && prefix.piece(fs, 3) && prefix.piece(fs, 7) && prefix.piece(fs, 11));
         assert(prefix.steps(fs, id, read.next));
         assert(blank.steps(fs, id));
-        let visit = FieldVisit { guard, read: Some(read), blank: Some(blank), skip: None };
+        let (back, b) = if let Some(r) = skip {
+            let b = RowPoint { heaps, ..r.next };
+            let observed = FieldSkip { start: decision, next: b, ..r };
+            reveal(FieldSkip::steps);
+            assert(observed.steps(fs, id));
+            blank.advance(fs, id);
+            observed.advance(fs, id);
+            (Some(observed), b)
+        } else { (None, decision) };
+        let visit = FieldVisit { guard, read: Some(read), blank: Some(blank), skip: back };
         reveal(FieldVisit::steps);
         assert(visit.steps(fs, id, start, b));
-        let lead = FieldLead { heads: seq![start, b], visits: seq![visit] };
+        visit.advance(fs, id, start, b, s);
+        (visit, b)
+    }
+
+    pub(super) proof fn ordinary_terminal_visit(
+        fs: Seq<Function>, id: usize, start: RowPoint, visit: FieldVisit, end: RowPoint,
+    ) -> (lead: FieldLead)
+        requires start.active.vm.frame.pc == 3 && end.active.vm.frame.pc != 3,
+            visit.steps(fs, id, start, end),
+        ensures lead.steps(fs, id, start), lead.visits == seq![visit], lead.heads == seq![start, end],
+    {
+        let lead = FieldLead { heads: seq![start, end], visits: seq![visit] };
         reveal(FieldLead::steps);
         assert(lead.visit(fs, id, 0));
-        visit.advance(fs, id, start, b, s);
+        lead
+    }
+
+    /// Close the outer lead when the actual guard reaches the line limit.
+    #[verifier::spinoff_prover]
+    pub(super) proof fn ordinary_limit_visit(
+        fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath, i: int, start: RowPoint,
+    ) -> (lead: FieldLead)
+        requires
+            vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+            0 <= i && i+5 < path.v.len(), scan_steps(fs, start.active.id),
+            start == (RowPoint { heaps: start.heaps, ..path.v[i] }),
+            start.heaps.len() > 0 && path.v[i].heaps.len() > 0,
+            start.heaps.last() == path.v[i].heaps.last(),
+            start.active.vm.frame.pc == 3 && start.active.vm.frame.base == start.active.vm.stack.len(),
+            start.active.slots.len() == 7 && start.active.slots[1].value == start.active.slots[2].value,
+        ensures
+            lead.steps(fs, start.active.id, start), lead.visits.len() == 1,
+            lead.heads == seq![start, RowPoint { heaps: start.heaps, ..path.v[i+5] }],
+            lead.heads.last().active.vm.frame.pc == 83,
+            lead.heads.last().active.vm.fuel + 7 == start.active.vm.fuel,
+            path.v[i+5].heaps == path.v[i].heaps,
+    {
+        let id = start.active.id;
+        let guard = FieldGuard::recover_outer(fs, bytes, path, i, i+5, start);
+        let end = guard.next;
+        let visit = FieldVisit { guard, read: None, blank: None, skip: None };
+        reveal(FieldVisit::steps);
+        Self::ordinary_terminal_visit(fs, id, start, visit, end)
+    }
+
+    /// Fold an observed blank prefix into the existing terminal lead.
+    #[verifier::spinoff_prover]
+    pub(crate) proof fn prepend_blank_visits(
+        fs: Seq<Function>, id: usize, heads: Seq<RowPoint>, visits: Seq<FieldVisit>, tail: FieldLead,
+    ) -> (lead: FieldLead)
+        requires
+            heads.len() == visits.len()+1, tail.steps(fs, id, heads.last()),
+            forall |i: int| 0 <= i < visits.len() ==> ({
+                let visit = #[trigger] visits[i];
+                &&& heads[i].active.vm.frame.pc == 3 && heads[i+1].active.vm.frame.pc == 3
+                &&& visit.steps(fs, id, heads[i], heads[i+1])
+            }),
+        ensures
+            lead.steps(fs, id, heads[0]),
+            lead.heads == heads.drop_last() + tail.heads, lead.visits == visits + tail.visits,
+            lead.heads.last() == tail.heads.last(), lead.visits.len() == visits.len()+tail.visits.len(),
+    {
+        reveal(FieldLead::steps);
+        let lead = FieldLead { heads: heads.drop_last() + tail.heads, visits: visits + tail.visits };
+        let n = visits.len() as int;
+        assert(lead.heads[n] == tail.heads[0] && tail.heads[0] == heads[n]);
+        assert(lead.visits.len() > 0 && lead.heads.len() == lead.visits.len()+1);
+        if n > 0 {
+            assert(heads.drop_last()[0] == heads[0]);
+        }
+        assert(lead.heads[0] == heads[0]);
+        assert(lead.heads.last() == tail.heads.last() && lead.heads.last().active.vm.frame.pc != 3);
+        assert forall |i: int| 0 <= i < lead.visits.len() implies
+            (#[trigger] lead.heads[i]).active.vm.frame.pc == 3 by {
+            if i < n {
+                assert(visits[i].steps(fs, id, heads[i], heads[i+1]));
+            } else {
+                assert(tail.visit(fs, id, i-n));
+            }
+        }
+        assert forall |i: int| 0 <= i < lead.visits.len() implies #[trigger] lead.visit(fs, id, i) by {
+            if i < n {
+                assert(lead.heads[i] == heads[i] && lead.heads[i+1] == heads[i+1]);
+                assert(visits[i].steps(fs, id, heads[i], heads[i+1]));
+            } else {
+                assert(tail.visit(fs, id, i-n));
+            }
+        }
+        assert(forall |i:int| 0 <= i < lead.visits.len() ==> lead.heads[i].active.vm.frame.pc == 3
+            && #[trigger] lead.visit(fs, id, i));
+        assert(lead.steps(fs, id, heads[0]));
         lead
     }
 
@@ -87669,6 +87783,7 @@ pub(crate) use mode_launch::{
     ordinary_space_measured, ordinary_space_round_path, ordinary_space_visit_start,
     ordinary_space_prefix_state,
     ordinary_field_space_path, ordinary_field_space_witness_sites, ordinary_outer_field_lead,
+    ordinary_outer_field_blank_visit, ordinary_outer_field_limit_lead,
     ordinary_field_inner_visit_witness, ordinary_parse_row_frame,
     ordinary_field_blank_code, ordinary_field_blank_record, ordinary_field_blank_path, ordinary_field_blank_edges, ordinary_field_blank_mask,
     ordinary_field_blank_prefix_at, ordinary_field_blank_prefix_record, ordinary_field_blank_prefix_edges,
