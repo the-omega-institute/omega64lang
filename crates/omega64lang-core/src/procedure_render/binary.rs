@@ -1786,6 +1786,135 @@ pub(super) fn ordinary_first_lf_read(
     ((measured_length, measured_byte), Ghost(states))
 }
 
+// For the actual empty first line, fields_of allocates its table and
+// takes the first loop exit without reading a different byte.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_zero_fields_read(
+    h: &mut H,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions)>,
+) -> (out: ((u64, u64), Ghost<Seq<H>>))
+    requires ({
+        let (fs, bytes, files, parse, fields, caller, child) = site;
+        &&& parse < fs.len() && fields < parse && procedure::valid_program(fs, PRIMITIVES@)
+        &&& 26 < fs[parse as int].code@.len()
+        &&& fs[fields as int].args == 4 && fs[fields as int].slots == 7
+        &&& caller.located(fs, bytes, parse, files) && caller.at[20].live
+        &&& child.located(fs, bytes, fields, files)
+        &&& ({
+            let p = fs[parse as int].code@;
+            &&& p[20].kind == Kind::Local(crate::control::Local::Set(5))
+            &&& p[21].kind == Kind::Local(crate::control::Local::Get(0))
+            &&& p[22].kind == Kind::Local(crate::control::Local::Get(3))
+            &&& p[23].kind == Kind::Local(crate::control::Local::Get(5))
+            &&& p[24].kind == Kind::Local(crate::control::Local::Push(1))
+            &&& p[25].kind == Kind::Call(fields)
+        })
+        &&& ({
+            let c = fs[fields as int].code@;
+            &&& c.len() == 85 && c[0].kind == Kind::Op(12)
+            &&& c[1].kind == Kind::Local(crate::control::Local::Set(4))
+            &&& c[2].kind == Kind::Loop
+            &&& c[3].kind == Kind::Local(crate::control::Local::Get(1))
+            &&& c[4].kind == Kind::Local(crate::control::Local::Get(2))
+            &&& c[5].kind == Kind::Op(10) && c[6].kind == Kind::If(9) && c[7].kind == Kind::Break(83)
+            &&& c[83].kind == Kind::Local(crate::control::Local::Get(4)) && c[84].kind == Kind::Finish
+        })
+    }),
+    old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+    old(h).stack@ == seq![0u64] && old(h).fuel == 499999742 && old(h).heap@.len() == 44,
+    ensures ({
+        let (measured, view) = out;
+        let s = view@;
+        &&& measured == (0u64, 0u64) && s.len() == 15
+        &&& s[0].stack@.len() == 0 && s[0].fuel == 499999741
+        &&& s[1].stack@ == seq![1u64] && s[1].fuel == 499999740
+        &&& s[2].stack@ == seq![1u64, 0] && s[2].fuel == 499999739
+        &&& s[3].stack@ == seq![1u64, 0, 0] && s[3].fuel == 499999738
+        &&& s[4].stack@ == seq![1u64, 0, 0, 1] && s[4].fuel == 499999737
+        &&& s[5].stack@.len() == 0 && s[5].fuel == 499999733
+        &&& s[6].stack@ == seq![44u64] && s[6].fuel == 499999731
+        &&& s[7].stack@.len() == 0 && s[7].fuel == 499999730
+        &&& s[8].stack@.len() == 0 && s[8].fuel == 499999729
+        &&& s[9].stack@ == seq![0u64] && s[9].fuel == 499999728
+        &&& s[10].stack@ == seq![0u64, 0] && s[10].fuel == 499999727
+        &&& s[11].stack@ == seq![1u64] && s[11].fuel == 499999723
+        &&& s[12].stack@.len() == 0 && s[12].fuel == 499999722
+        &&& s[13] == s[12] && s[14] == *final(h)
+        &&& final(h).stack@ == seq![44u64] && final(h).fuel == 499999721 && final(h).fault == 0
+        &&& old(h).env(final(h)) && old(h).empty_added(final(h))
+        &&& old(h).env(&s[6]) && old(h).empty_added(&s[6]) && s[6].heap@ == final(h).heap@
+    }),
+{
+    proof {
+        let (fs, bytes, files, parse, fields, caller, child) = site;
+        render::flow::follow(caller, fs, bytes, files, parse, 20, 21);
+        render::flow::follow(caller, fs, bytes, files, parse, 21, 22);
+        render::flow::follow(caller, fs, bytes, files, parse, 22, 23);
+        render::flow::follow(caller, fs, bytes, files, parse, 23, 24);
+        render::flow::follow(caller, fs, bytes, files, parse, 24, 25);
+        assert forall |pc: int| 20 <= pc <= 25 implies #[trigger] caller.emit[pc] by {
+            assert(caller.at[pc].live);
+            render::flow::emitted(caller, fs, bytes, files, parse, pc);
+            ordinary_guard_statement(caller, fs, bytes, files, parse, pc);
+        }
+        let args = seq![1u64, 0, 0, 1];
+        render::entry_step(child, fs, bytes, files, fields, args, 499999737, 0);
+        render::entry_step(child, fs, bytes, files, fields, args, 499999737, 1);
+        render::entry_step(child, fs, bytes, files, fields, args, 499999737, 2);
+        render::entry_step(child, fs, bytes, files, fields, args, 499999737, 3);
+        assert(child.at[0].live);
+        render::flow::follow(child, fs, bytes, files, fields, 0, 1);
+        render::flow::follow(child, fs, bytes, files, fields, 1, 2);
+        render::flow::follow(child, fs, bytes, files, fields, 2, 3);
+        render::flow::follow(child, fs, bytes, files, fields, 3, 4);
+        render::flow::follow(child, fs, bytes, files, fields, 4, 5);
+        render::flow::follow(child, fs, bytes, files, fields, 5, 6);
+        render::flow::follow(child, fs, bytes, files, fields, 6, 7);
+        render::flow::follow(child, fs, bytes, files, fields, 7, 83);
+        render::flow::follow(child, fs, bytes, files, fields, 83, 84);
+        assert forall |pc: int| 0 <= pc <= 7 || 83 <= pc <= 84 implies #[trigger] child.emit[pc] by {
+            assert(child.at[pc].live);
+            render::flow::emitted(child, fs, bytes, files, fields, pc);
+            ordinary_guard_statement(child, fs, bytes, files, fields, pc);
+        }
+    }
+    let end = h.take();
+    let ghost stored = *h;
+    let _ = h.p(1);
+    let ghost source = *h;
+    let _ = h.p(0);
+    let ghost cursor = *h;
+    let _ = h.p(end);
+    let ghost limit = *h;
+    let _ = h.p(1);
+    let ghost args = *h;
+    let _comments = h.take();
+    let stop = h.take();
+    let start = h.take();
+    let _source = h.take();
+    let ghost entered = *h;
+    proof { assert(h.admissible()); }
+    let _ = h.op(12);
+    let ghost opened = *h;
+    let table = h.take();
+    let ghost saved = *h;
+    let _ = h.tick();
+    let ghost looped = *h;
+    let _ = h.p(start);
+    let ghost first = *h;
+    let _ = h.p(stop);
+    let ghost second = *h;
+    let _ = h.op(10);
+    let ghost equal = *h;
+    let done = h.take();
+    let ghost tested = *h;
+    proof { assert(done == 1); }
+    let _ = h.p(table);
+    let ghost states = seq![stored, source, cursor, limit, args, entered, opened, saved, looped,
+        first, second, equal, tested, tested, *h];
+    ((start, stop), Ghost(states))
+}
+
 // The local has already been selected by the decoded Get(0). The
 // native operations use that same handle and the exact literal bytes.
 #[verifier::spinoff_prover]
