@@ -10915,15 +10915,15 @@ spec fn ordinary_native_first_visit(
             &&& a.heap.words() == h.heap@ && a.heap.free() == h.memory
             &&& a.segment == segment && segment.shaped() && a.vm.fuel == h.fuel
             &&& h.mode == 0 && h.table == 0 && h.fault == 0
-            &&& h.fuel + 60 + (if short { 1int } else { 0 }) + ordinary_line_fields_cost(input, expansion::lit(0))
+            &&& h.fuel + 60 + (if short { 1int } else { 6 }) + ordinary_line_fields_cost(input, expansion::lit(0))
                 + ticks == 499999768
             &&& if short {
                 &&& a.id == sites.row && a.vm.frame.pc == 18 && row_at.at[18].live
                 &&& a.slots[4] == counted && h.stack@ == seq![0u64]
             } else {
-                &&& fs[sites.row as int].code@[17].kind == Kind::Call(a.id) && a.vm.frame.pc == 10
+                &&& fs[sites.row as int].code@[17].kind == Kind::Call(a.id) && a.vm.frame.pc == 13
                 &&& a.callers.last().slots[4] == counted && a.slots[2].value == field
-                &&& a.slots[3] == expansion::lit(length) && h.stack@.len() == 0
+                &&& a.slots[3] == expansion::lit(length) && h.stack@ == seq![first[0] as u64]
             }
         },
     }
@@ -11015,7 +11015,7 @@ fn ordinary_first_scanned_operation(
         ordinary_first_counted_row_arguments(ready.0.last(), 42, 7, 43, counted, locals);
         let limit = crate::front_guard::line_limit(input, 0);
         crate::front_guard::FieldTrace::ordinary_remaining_nonnegative(input, 0, limit, 0);
-        assert(31 <= h.fuel < 500_000_000 && table.value == 44);
+        assert(36 <= h.fuel < 500_000_000 && table.value == 44);
     }
     let (field, Ghost(selected)) = ordinary_first_row_operation_field(
         h, &mut segment, scan, compiler, Ghost(input), Ghost(fs), Ghost(files), Ghost(p), Ghost(row_at),
@@ -12008,7 +12008,7 @@ fn ordinary_lookup_first_branch_model(
     Ok(((length, short), Ghost(next)))
 }
 
-// Enter the lookup, returning the short result through its original caller.
+// Enter the lookup and use the first result of its actual branch.
 #[verifier::spinoff_prover]
 fn ordinary_operation_lookup_model(
     h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, compiler: &[u8],
@@ -12033,11 +12033,13 @@ fn ordinary_operation_lookup_model(
             &&& a.vm.fuel == old(h).fuel && a.segment == *old(segment) && a.segment.shaped()
             &&& old(h).stack@ == values(a.vm.stack)
         }),
-        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0 && 16 <= old(h).fuel <= usize::MAX,
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0 && 21 <= old(h).fuel <= usize::MAX,
     ensures old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0,
         final(segment).shaped(),
         if out.is_ok() && out.unwrap().0.1 {
             final(h).stack@ == seq![0u64] && final(h).fuel+16 == old(h).fuel
+        } else if out.is_ok() {
+            final(h).fuel+21 == old(h).fuel
         } else {
             final(h).stack@.len() == 0 && final(h).fuel+15 == old(h).fuel
         },
@@ -12047,23 +12049,27 @@ fn ordinary_operation_lookup_model(
             let a = trace.0.last();
             let b = w.last();
             let word = a.vm.stack[2].value;
+            let heaps = trace.2.v.last().heaps;
             &&& length == old(h).heap@[word as int]@.len() && short == (length < 2)
-            &&& ordinary_line_extends(trace, view@) && w.len() == trace.0.len()+(if short { 10nat } else { 8nat })
+            &&& ordinary_line_extends(trace, view@) && w.len() == trace.0.len()+(if short { 10nat } else { 11nat })
             &&& w.len() == o.len()+1 && path.v.len() == w.len()
             &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
             &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
             &&& b.heap == a.heap && b.segment == *final(segment) && b.vm.fuel == final(h).fuel
-            &&& path.v.last().heaps == trace.2.v.last().heaps.push(trace.2.v.last().heaps.last())
             &&& if short {
                 &&& b.id == row && b.vm.frame == (crate::control::ReplayFrame { pc: 18, ..a.vm.frame })
                 &&& b.vm.stack == seq![expansion::lit(0)] && b.slots == a.slots && b.callers == a.callers
                 &&& p.at[18].live
+                &&& path.v.last().heaps == heaps.push(heaps.last())
             } else {
                 &&& fs[row as int].code@[17].kind == Kind::Call(b.id)
-                &&& b.vm.frame.pc == 10
+                &&& b.vm.frame.pc == 13
                 &&& b.slots.len() == 6
                 &&& b.slots.take(3) == a.vm.stack && b.slots[3] == expansion::lit(length)
                 &&& b.callers == a.callers.push(crate::front_guard::Waiting { id: row, vm: a.vm, slots: a.slots })
+                &&& final(h).stack@ == seq![old(h).heap@[word as int]@[0]]
+                &&& b.vm.stack == seq![expansion::lit(old(h).heap@[word as int]@[0])]
+                &&& path.v.last().heaps == heaps.push(heaps.last()).push(heaps.last())
             }
         }),
 {
@@ -12102,7 +12108,15 @@ fn ordinary_operation_lookup_model(
         proof { ordinary_line_chain(trace, next, returned); }
         return Ok(((length, short), Ghost(returned)));
     }
-    Ok(((length, short), Ghost(next)))
+    proof {
+        let start = next.0.last();
+        assert(start.slots[2].value == arguments[2]);
+        assert(crate::front_guard::ordinary_lookup_long_first_start(start, lookup));
+    }
+    let (_, Ghost(read)) = ordinary_lookup_long_first_model(h, segment, arguments[2], compiler,
+        Ghost(fs), Ghost(files), Ghost(q), Ghost(row), Ghost(lookup), Ghost(next));
+    proof { ordinary_line_chain(trace, next, read); }
+    Ok(((length, short), Ghost(read)))
 }
 
 // The physical push and the proof of return use the same existing receiver.
