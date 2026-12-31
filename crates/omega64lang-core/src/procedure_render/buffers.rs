@@ -10823,8 +10823,12 @@ fn ordinary_first_lf_from_native_guard(
 enum NativeOrdinaryFirstVisit {
     End(NativeOrdinaryGuarded),
     Lf(NativeOrdinaryFirstLf),
+    NoFields(NativeOrdinaryNoFields),
     Line(NativeOrdinaryFirstLine, Ghost<render::Positions>),
 }
+
+type NativeOrdinaryNoFields = (crate::scalar_closure::ReplaySegment, bool, ReplayWord, ReplayWord,
+    Ghost<(OrdinaryLineTrace, render::Positions)>);
 
 #[verifier::opaque]
 spec fn ordinary_native_first_visit(
@@ -10858,9 +10862,32 @@ spec fn ordinary_native_first_visit(
             &&& h.mode == 0 && h.table == 0 && h.fault == 0 && h.stack@.len() == 0
             &&& (if at_end { parse_at.at[43].live } else { parse_at.at[13].live })
         },
+        NativeOrdinaryFirstVisit::NoFields((segment, at_end, current, counted, view)) => {
+            let (resumed, parse_at) = view@;
+            let (w, o, path) = resumed;
+            let a = w.last();
+            let limit = crate::front_guard::line_limit(input, 0);
+            let (ticks, _, _) = crate::front_guard::FieldTrace::ordinary_remaining(input, 0, limit, 0);
+            &&& 0 < limit <= input.len() <= 524288 && current.value == limit+1 && counted.value == 1
+            &&& at_end == (current.value >= input.len())
+            &&& parse_at.located(fs, bytes, sites.parse, files)
+            &&& path.start == root && path.budget == 500_000_000
+            &&& w.len() == o.len()+1 && path.v.len() == w.len() && path.seg.len() == w.len()
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, bytes, w, path)
+            &&& crate::front_guard::ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int)
+            &&& a.id == sites.parse && a.vm.frame == (crate::control::ReplayFrame {
+                pc: if at_end { 43 } else { 13 }, base: 0, depth: 3 })
+            &&& a.slots[3] == current && a.slots[4] == counted && a.slots[5].value == limit
+            &&& a.segment == segment && segment.shaped()
+            &&& expansion::sourced(&segment, current) && expansion::sourced(&segment, counted)
+            &&& a.heap.words() == h.heap@ && a.heap.free() == h.memory
+            &&& a.vm.fuel == h.fuel && h.mode == 0 && h.table == 0 && h.fault == 0 && h.stack@.len() == 0
+            &&& h.fuel + 40 + ordinary_line_fields_cost(input, expansion::lit(0)) + ticks == 499999768
+            &&& (if at_end { parse_at.at[43].live } else { parse_at.at[13].live })
+        },
         NativeOrdinaryFirstVisit::Line((segment, counted, scan, view), parse_at) => {
             let (ready, before, row_at) = view@;
-            &&& 0 < crate::front_guard::line_limit(input, 0) <= input.len() <= 524288
+            &&& scan.1 > 0 && 0 < crate::front_guard::line_limit(input, 0) <= input.len() <= 524288
             &&& parse_at@.located(fs, bytes, sites.parse, files) && row_at.located(fs, bytes, sites.row, files)
             &&& ready.0.len() >= 121 && ready.0.last().slots.len() == 8
             &&& before.heap@.len() == 44 && before.heap@[42]@.len() == 0 && before.fuel == 499999768
@@ -10874,6 +10901,51 @@ spec fn ordinary_native_first_visit(
                 &before, h, &segment, scan)
         },
     }
+}
+
+// Continue a scanned first line whose actual field table is empty.
+#[verifier::spinoff_prover]
+fn ordinary_first_scanned_no_fields(
+    h: &mut H, visit: NativeOrdinaryFirstLine, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(root): Ghost<crate::procedure::ReplayStart>, Ghost(sites): Ghost<OrdinaryParseSites>,
+    Ghost(p): Ghost<render::Positions>, Ghost(input): Ghost<Seq<u8>>,
+) -> (out: Result<NativeOrdinaryFirstVisit, crate::scalar_closure::SealFault>)
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        fs[sites.parse as int].code@.len() <= usize::MAX && render::indexed(fs, compiler@, files),
+        p.located(fs, compiler@, sites.parse, files),
+        0 < crate::front_guard::line_limit(input, 0) <= input.len() <= 524288,
+        ({
+            let (segment, counted, scan, view) = visit;
+            let (ready, before, row_at) = view@;
+            &&& ready.2.start == root && ready.2.budget == 500_000_000
+            &&& ready.0.len() >= 121 && ready.0.last().slots[4] == counted
+            &&& counted.value == 1 && expansion::sourced(&segment, counted) && segment.shaped()
+            &&& before.fuel == 499999768 && scan.1 == 0
+            &&& ordinary_nonempty_line_scan_result(fs, compiler@, p, row_at, sites, input,
+                ready, expansion::lit(1), expansion::lit(0), seq![42u64, 7u64, 43u64, counted.value],
+                &before, old(h), &segment, scan)
+        }),
+    ensures out.is_ok() ==> ordinary_native_first_visit(fs, compiler@, files, root, sites, input, final(h), out.unwrap()),
+{
+    let (mut segment, counted, scan, Ghost(view)) = visit;
+    let ghost (ready, before, row_at) = view;
+    let ghost gated = scan.3@.0.0;
+    proof {
+        reveal(ordinary_nonempty_line_scan_result);
+        reveal(ordinary_empty_scan_words);
+    }
+    let mut cursor = 0;
+    let ghost locals = seq![42u64, 7u64, 43u64, counted.value];
+    let (at_end, current, Ghost(resumed)) = ordinary_first_empty_scan_guard_model(
+        h, &mut segment, scan, &mut cursor, compiler, Ghost(input), Ghost(fs), Ghost(files),
+        Ghost(p), Ghost(row_at), Ghost(sites), Ghost(ready), Ghost(before), Ghost(locals))?;
+    proof {
+        reveal(ordinary_native_first_visit);
+        ordinary_line_chain(ready, gated, resumed);
+    }
+    Ok(NativeOrdinaryFirstVisit::NoFields((segment, at_end, current, counted, Ghost((resumed, p)))))
 }
 
 // Select a verified first visit using the bytes from the original read.
@@ -10906,7 +10978,12 @@ fn ordinary_first_visit_from_native_guard(
     } else {
         let visit = ordinary_first_line_from_native_guard(h, entered, compiler, Ghost(fs), Ghost(files),
             Ghost(root), Ghost(sites), Ghost(input@))?;
-        Ok(NativeOrdinaryFirstVisit::Line(visit, Ghost(at)))
+        if visit.2.1 == 0 {
+            ordinary_first_scanned_no_fields(h, visit, compiler, Ghost(fs), Ghost(files),
+                Ghost(root), Ghost(sites), Ghost(at), Ghost(input@))
+        } else {
+            Ok(NativeOrdinaryFirstVisit::Line(visit, Ghost(at)))
+        }
     }
 }
 
