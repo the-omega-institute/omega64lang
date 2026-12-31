@@ -4303,6 +4303,7 @@ fn ordinary_line_length_model(
             &&& extended.start == path.start && extended.budget == path.budget
             &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
             &&& extended.v.take(w.len() as int) == path.v && extended.seg.take(w.len() as int) == path.seg
+            &&& forall |i: int| w.len()-1 <= i < turns.len() ==> (#[trigger] turns[i]).callers == a.callers
             &&& b == (ModeMachine { vm: b.vm, segment: *final(segment), ..a })
             &&& b.vm.frame == (crate::control::ReplayFrame { pc: if at_end { 6 } else { 8 }, ..a.vm.frame })
             &&& b.vm.stack.len() == 0 && b.vm.fuel == final(h).fuel
@@ -4385,6 +4386,7 @@ fn ordinary_line_byte_model(
             &&& extended.start == path.start && extended.budget == path.budget
             &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
             &&& extended.v.take(w.len() as int) == path.v && extended.seg.take(w.len() as int) == path.seg
+            &&& forall |i: int| w.len()-1 <= i < turns.len() ==> (#[trigger] turns[i]).callers == a.callers
             &&& b == (ModeMachine { vm: b.vm, segment: *final(segment), ..a })
             &&& b.vm.frame == (crate::control::ReplayFrame { pc: if is_lf { 14 } else { 16 }, ..a.vm.frame })
             &&& b.vm.stack.len() == 0 && b.vm.fuel == final(h).fuel && extended.seg.last() == *final(segment)
@@ -4513,6 +4515,7 @@ fn ordinary_line_advance_model(
             &&& extended.start == path.start && extended.budget == path.budget
             &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
             &&& extended.v.take(w.len() as int) == path.v && extended.seg.take(w.len() as int) == path.seg
+            &&& forall |i: int| w.len()-1 <= i < turns.len() ==> (#[trigger] turns[i]).callers == a.callers
             &&& b == (ModeMachine { vm: b.vm, segment: *final(segment),
                 slots: a.slots.update(1, *final(cursor)), ..a })
             &&& b.vm.frame == (crate::control::ReplayFrame { pc: 0, ..a.vm.frame })
@@ -4575,6 +4578,7 @@ fn ordinary_line_return_model(
         &&& extended.start == path.start && extended.budget == path.budget
         &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
         &&& extended.v.take(w.len() as int) == path.v && extended.seg.take(w.len() as int) == path.seg
+        &&& forall |i: int| w.len()-1 <= i < turns.len()-1 ==> (#[trigger] turns[i]).callers == a.callers
         &&& b == (ModeMachine { id: sites.parse, vm: b.vm, callers: caller.callers, slots: caller.slots, ..a })
         &&& b.vm.frame == (crate::control::ReplayFrame { pc: 20, ..caller.vm.frame })
         &&& b.vm.stack == seq![cursor] && b.vm.fuel == final(h).fuel && extended.seg.last() == a.segment
@@ -4591,6 +4595,441 @@ fn ordinary_line_return_model(
     let ghost result = crate::front_guard::ordinary_line_return_path(
         fs, compiler@, sites.parse, sites.line, sites.fields, sites.row, w, o, path, call, h.fuel as usize);
     Ghost(result)
+}
+
+type OrdinaryLineTrace = (Seq<ModeMachine>, Seq<crate::front_guard::ModeAnswer>, crate::front_guard::DrivePath);
+
+spec fn ordinary_line_extends(start: OrdinaryLineTrace, next: OrdinaryLineTrace) -> bool {
+    let (w, o, path) = start;
+    let (turns, answers, extended) = next;
+    &&& turns.len() >= w.len() && answers.len() >= o.len()
+    &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+    &&& extended.v.len() >= path.v.len() && extended.seg.len() >= path.seg.len()
+    &&& extended.v.take(path.v.len() as int) == path.v && extended.seg.take(path.seg.len() as int) == path.seg
+    &&& extended.start == path.start && extended.budget == path.budget
+}
+
+spec fn ordinary_line_keeps_frame(
+    start: OrdinaryLineTrace, next: OrdinaryLineTrace, returned: bool,
+) -> bool {
+    forall |i: int| start.0.len()-1 <= i < next.0.len() - (if returned { 1int } else { 0int })
+        ==> (#[trigger] next.0[i]).callers == start.0.last().callers
+}
+
+proof fn ordinary_line_chain(
+    start: OrdinaryLineTrace, mid: OrdinaryLineTrace, end: OrdinaryLineTrace,
+)
+    requires ordinary_line_extends(start, mid), ordinary_line_extends(mid, end),
+    ensures ordinary_line_extends(start, end),
+{
+    assert(end.0.take(start.0.len() as int) =~= end.0.take(mid.0.len() as int).take(start.0.len() as int));
+    assert(end.1.take(start.1.len() as int) =~= end.1.take(mid.1.len() as int).take(start.1.len() as int));
+    assert(end.2.v.take(start.2.v.len() as int) =~= end.2.v.take(mid.2.v.len() as int).take(start.2.v.len() as int));
+    assert(end.2.seg.take(start.2.seg.len() as int) =~= end.2.seg.take(mid.2.seg.len() as int).take(start.2.seg.len() as int));
+}
+
+// Only the last state of a returning visit is in the caller.
+#[verifier::spinoff_prover]
+proof fn ordinary_line_join(
+    start: OrdinaryLineTrace, mid: OrdinaryLineTrace, end: OrdinaryLineTrace, returned: bool,
+)
+    requires start.0.len() > 0, ordinary_line_extends(start, mid), ordinary_line_extends(mid, end),
+        ordinary_line_keeps_frame(start, mid, false), ordinary_line_keeps_frame(mid, end, returned),
+    ensures ordinary_line_extends(start, end), ordinary_line_keeps_frame(start, end, returned),
+{
+    ordinary_line_chain(start, mid, end);
+    assert(mid.0[mid.0.len()-1] == mid.0.last());
+    assert forall |i: int| start.0.len()-1 <= i < end.0.len() - (if returned { 1int } else { 0int })
+        implies (#[trigger] end.0[i]).callers == start.0.last().callers by {
+        if i < mid.0.len()-1 {
+            assert(end.0[i] == mid.0[i]);
+        }
+    }
+}
+
+// One visit of the real line loop, including its taken branch or return.
+#[verifier::spinoff_prover]
+fn ordinary_line_visit_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, source: u64,
+    cursor: &mut ReplayWord, compiler: &[u8], Ghost(call): Ghost<int>,
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>,
+    Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<(bool, Ghost<OrdinaryLineTrace>), crate::scalar_closure::SealFault>)
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        fs[sites.parse as int].code@.len() <= usize::MAX,
+        p.located(fs, compiler@, sites.line, files) && p.at[0].live,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            let caller = w[call];
+            let cells = old(h).view_cells(source);
+            let pos = old(cursor).value as int;
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len() && 120 <= call < w.len()-1
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& caller.id == sites.parse
+            &&& caller.vm.frame == (crate::control::ReplayFrame { pc: 19, base: 0, depth: 3 })
+            &&& crate::front_guard::ordinary_line_waiting_caller(a, caller)
+            &&& a.id == sites.line && a.vm.frame.pc == 0 && a.vm.frame.base == 0 && a.vm.stack.len() == 0
+            &&& a.slots.len() == 2 && a.slots[0].value == source && a.slots[1] == *old(cursor)
+            &&& a.heap.valid() && a.heap.kind() == 0 && a.heap.words() == old(h).heap@
+            &&& a.heap.free() == old(h).memory && a.vm.fuel == old(h).fuel
+            &&& a.segment == *old(segment) && a.segment.shaped()
+            &&& a.heap.handle(source as int) && !crate::buffer_rules::is_stream_spec(0, source)
+            &&& cells == a.heap.words()[source as int]@ && 0 <= pos <= cells.len() <= 524288
+            &&& old(h).fuel >= if pos == cells.len() { 12int } else if cells[pos] == 10 { 24int } else { 30int }
+        }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0 && old(h).stack@.len() == 0,
+    ensures final(h).fault == 0 && old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(segment).shaped(),
+        forall |word: ReplayWord| #[trigger] expansion::sourced(old(segment), word)
+            ==> expansion::sourced(final(segment), word),
+        out.is_ok() ==> ({
+            let (done, view) = out.unwrap();
+            let (turns, answers, extended) = view@;
+            let a = trace.0.last();
+            let caller = trace.0[call];
+            let b = turns.last();
+            let cells = old(h).view_cells(source);
+            let pos = old(cursor).value as int;
+            &&& done == (pos == cells.len() || cells[pos] == 10)
+            &&& ordinary_line_extends(trace, view@) && ordinary_line_keeps_frame(trace, view@, done)
+            &&& turns.len() == trace.0.len() + (if pos == cells.len() { 9int } else if done { 15int } else { 17int })
+            &&& turns.len() == answers.len()+1 && extended.v.len() == turns.len() && extended.seg.len() == turns.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, extended)
+            &&& final(h).fuel + (if pos == cells.len() { 12int } else if done { 24int } else { 30int }) == old(h).fuel
+            &&& b.vm.fuel == final(h).fuel && b.heap == a.heap && b.segment == *final(segment) && b.files == a.files
+            &&& extended.seg.last() == *final(segment)
+            &&& if done {
+                &&& b.id == sites.parse && b.callers == caller.callers && b.slots == caller.slots
+                &&& b.vm.frame == (crate::control::ReplayFrame { pc: 20, ..caller.vm.frame })
+                &&& *final(cursor) == *old(cursor)
+                &&& b.vm.stack == seq![*final(cursor)] && final(h).stack@ == seq![final(cursor).value]
+            } else {
+                &&& b.id == sites.line && b.callers == a.callers && b.vm.frame == a.vm.frame
+                &&& b.vm.stack.len() == 0 && final(h).stack@.len() == 0
+                &&& b.slots == a.slots.update(1, *final(cursor)) && final(cursor).value as int == pos+1
+                &&& expansion::sourced(final(segment), *final(cursor)) && p.at[0].live
+            }
+        }),
+{
+    let ghost (w, o, path) = trace;
+    let before = *cursor;
+    let (eof, Ghost(head)) = ordinary_line_length_model(h, segment, source, before, compiler,
+        Ghost(fs), Ghost(files), Ghost(p), Ghost(sites), Ghost(w), Ghost(o), Ghost(path))?;
+    let ghost after_length = *segment;
+    let (done, Ghost(guarded)): (bool, Ghost<OrdinaryLineTrace>) = if eof {
+        (true, Ghost(head))
+    } else {
+        let (is_lf, Ghost(tail)) = ordinary_line_byte_model(h, segment, source, before, compiler,
+            Ghost(fs), Ghost(files), Ghost(p), Ghost(sites), Ghost(head.0), Ghost(head.1), Ghost(head.2))?;
+        proof { ordinary_line_join(trace, head, tail, false); }
+        (is_lf, Ghost(tail))
+    };
+    let ghost (turns, answers, extended) = guarded;
+    let ghost after_test = *segment;
+    proof {
+        assert(ordinary_line_extends(trace, guarded));
+        assert(ordinary_line_keeps_frame(trace, guarded, false));
+        assert(turns[call] == w[call]);
+        crate::front_guard::ordinary_line_keep_waiting(w.last(), turns.last(), turns[call]);
+    }
+    let Ghost(result): Ghost<OrdinaryLineTrace> = if done {
+        ordinary_line_return_model(h, before, compiler, Ghost(call), Ghost(fs), Ghost(files), Ghost(p), Ghost(sites),
+            Ghost(turns), Ghost(answers), Ghost(extended))
+    } else {
+        ordinary_line_advance_model(h, segment, cursor, compiler, Ghost(fs), Ghost(files), Ghost(p), Ghost(sites),
+            Ghost(turns), Ghost(answers), Ghost(extended))?
+    };
+    proof {
+        ordinary_line_join(trace, guarded, result, done);
+        assert forall |word: ReplayWord| #[trigger] expansion::sourced(old(segment), word)
+            implies expansion::sourced(segment, word) by {
+            assert(expansion::sourced(&after_length, word));
+            assert(expansion::sourced(&after_test, word));
+        }
+    }
+    Ok((done, Ghost(result)))
+}
+
+// Scan with the original receiver. The ghost path grows only when the
+// corresponding native visit returns its original recording receipts.
+#[verifier::spinoff_prover]
+fn ordinary_line_scan_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, start: ReplayWord,
+    compiler: &[u8], Ghost(input): Ghost<Seq<u8>>,
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(q): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>,
+    Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<(ReplayWord, Ghost<OrdinaryLineTrace>), crate::scalar_closure::SealFault>)
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        fs[sites.parse as int].code@.len() <= usize::MAX,
+        p.located(fs, compiler@, sites.parse, files) && p.at[19].live
+            && q.located(fs, compiler@, sites.line, files),
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            let source = a.vm.stack[0].value;
+            let end = crate::front_guard::line_limit(input, start.value as int);
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == sites.parse && a.vm.frame == (crate::control::ReplayFrame { pc: 19, base: 0, depth: 3 })
+            &&& a.vm.stack.len() == 2 && a.vm.stack[1] == start && values(a.vm.stack) == old(h).stack@
+            &&& a.segment == *old(segment) && a.segment.shaped() && a.heap.valid() && a.heap.kind() == 0
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory && a.vm.fuel == old(h).fuel
+            &&& path.v.last().heaps.len() > 0
+            &&& crate::front_guard::token_bytes(&path.v.last().heaps.last(), source, input)
+            &&& !crate::buffer_rules::is_stream_spec(0, source) && start.value <= input.len() <= 524288
+            &&& old(h).fuel >= 30*(end-start.value) + (if end == input.len() { 14int } else { 26int })
+        }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        expansion::sourced(old(segment), start),
+    ensures final(segment).shaped() && old(h).env(final(h)) && old(h).heap@ == final(h).heap@ && final(h).fault == 0,
+        forall |word: ReplayWord| #[trigger] expansion::sourced(old(segment), word)
+            ==> expansion::sourced(final(segment), word),
+        out.is_ok() ==> ({
+            let (stop, view) = out.unwrap();
+            let (turns, answers, extended) = view@;
+            let a = trace.0.last();
+            let b = turns.last();
+            let call = trace.0.len()-1;
+            let end = crate::front_guard::line_limit(input, start.value as int);
+            &&& ordinary_line_extends(trace, view@)
+            &&& turns.len() == answers.len()+1 && extended.v.len() == turns.len() && extended.seg.len() == turns.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, extended)
+            &&& crate::front_guard::ordinary_fields_return_site(fs, extended.v, call, sites.parse, sites.line, input)
+            &&& extended.v[call].active.vm == a.vm
+            &&& p.at[20].live && stop.value == end && expansion::sourced(final(segment), stop)
+            &&& b.id == sites.parse && b.vm.frame == (crate::control::ReplayFrame { pc: 20, ..a.vm.frame })
+            &&& b.vm.stack == seq![stop] && final(h).stack@ == seq![stop.value] && b.vm.fuel == final(h).fuel
+            &&& b.callers == a.callers && b.slots == a.slots && b.files == a.files && b.heap == a.heap
+            &&& b.segment == *final(segment) && extended.seg.last() == *final(segment)
+            &&& final(h).fuel + 30*(end-start.value) + (if end == input.len() { 14int } else { 26int }) == old(h).fuel
+        }),
+{
+    let ghost (w, o, path) = trace;
+    let ghost before = *h;
+    let ghost first_record = *segment;
+    let ghost begin = start.value as int;
+    let ghost end = crate::front_guard::line_limit(input, begin);
+    let ghost call = w.len()-1;
+    proof {
+        crate::front_guard::ordinary_line_lf_code(fs, sites.parse, sites.line, sites.fields, sites.row);
+        crate::front_guard::ordinary_zero_fields_code(fs, sites.parse, sites.line, sites.fields, sites.row);
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+        crate::front_guard::ordinary_line_limit_step(input, begin);
+        render::flow::follow(p, fs, compiler@, files, sites.parse, 19, 20);
+    }
+    let (source, Ghost(entered)) = ordinary_line_enter_model(h, start, compiler, Ghost(fs), Ghost(files),
+        Ghost(p), Ghost(q), Ghost(sites), Ghost(w), Ghost(o), Ghost(path));
+    let ghost initial = entered.0.last();
+    let ghost cells = Seq::new(input.len(), |i: int| input[i] as u64);
+    proof {
+        assert(initial.heap.words()[source as int]@ =~= cells);
+        assert(initial.heap.handle(source as int));
+        assert(ordinary_line_extends(trace, entered));
+        assert(entered.0.take(entered.0.len() as int) =~= entered.0);
+        assert(entered.1.take(entered.1.len() as int) =~= entered.1);
+        assert(entered.2.v.take(entered.2.v.len() as int) =~= entered.2.v);
+        assert(entered.2.seg.take(entered.2.seg.len() as int) =~= entered.2.seg);
+        assert(ordinary_line_extends(entered, entered));
+        assert(ordinary_line_keeps_frame(entered, entered, false));
+    }
+    let ghost mut current = entered;
+    let mut cursor = start;
+    loop
+        invariant
+            crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+            sites.parse < fs.len() && 26 < fs[sites.parse as int].code@.len() <= usize::MAX,
+            fs[sites.parse as int].code@[19].kind == Kind::Call(sites.line),
+            procedure::valid_program(fs, procedure::PRIMITIVES@),
+            q.located(fs, compiler@, sites.line, files) && q.at[0].live && p.at[20].live,
+            120 <= call && call+1 < current.0.len(), call == trace.0.len()-1,
+            entered.0.len() == call+2,
+            trace.2.v.len() == trace.0.len(),
+            current.0.last().heap == trace.0.last().heap && current.0.last().files == trace.0.last().files,
+            ordinary_line_extends(trace, entered) && ordinary_line_extends(entered, current),
+            ordinary_line_keeps_frame(entered, current, false),
+            current.0.len() == current.1.len()+1 && current.2.v.len() == current.0.len()
+                && current.2.seg.len() == current.0.len(),
+            expansion::sourced(segment, cursor),
+            crate::front_guard::ordinary_after_second_mode(fs, compiler@, current.0, current.1,
+                5, current.1.len() as int),
+            crate::front_guard::mode_zero_parse_prefix(fs, compiler@, current.0, current.2),
+            0 <= begin <= cursor.value <= end <= input.len() <= 524288, begin == start.value as int,
+            end == crate::front_guard::line_limit(input, cursor.value as int)
+                && end == crate::front_guard::line_limit(input, begin),
+            h.mode == 0 && h.table == 0 && h.fault == 0 && h.stack@.len() == 0,
+            before == *old(h) && first_record == *old(segment),
+            before.env(h) && h.heap@ == before.heap@ && segment.shaped(),
+            h.fuel + 2 + 30*(cursor.value-begin) == before.fuel,
+            before.fuel >= 30*(end-begin) + (if end == input.len() { 14int } else { 26int }),
+            cells == Seq::new(input.len(), |i: int| input[i] as u64),
+            !crate::buffer_rules::is_stream_spec(0, source) && h.view_cells(source) == cells,
+            source == trace.0[call].vm.stack[0].value,
+            trace.0[call].vm.stack.len() == 2 && trace.0[call].vm.stack[1] == start,
+            trace.0[call].id == sites.parse && trace.0[call].vm.frame == (crate::control::ReplayFrame { pc: 19, base: 0, depth: 3 }),
+            crate::front_guard::token_bytes(&trace.2.v[call].heaps.last(), source, input) && trace.2.v[call].heaps.len() > 0,
+            forall |word: ReplayWord| #[trigger] expansion::sourced(&first_record, word)
+                ==> expansion::sourced(segment, word),
+            ({
+                let a = current.0.last();
+                &&& current.0[call] == trace.0[call]
+                &&& a.id == sites.line && a.vm.frame == initial.vm.frame
+                &&& initial.vm.frame == (crate::control::ReplayFrame { pc: 0, base: 0, depth: 4 })
+                &&& a.vm.stack.len() == 0 && a.slots.len() == 2 && a.slots[0].value == source && a.slots[1] == cursor
+                &&& crate::front_guard::ordinary_line_waiting_caller(a, current.0[call])
+                &&& a.heap.valid() && a.heap.kind() == 0 && a.heap.handle(source as int)
+                &&& a.heap.words() == h.heap@ && a.heap.words()[source as int]@ == cells
+                &&& a.heap.free() == h.memory && a.vm.fuel == h.fuel && a.segment == *segment
+            }),
+        decreases end - cursor.value,
+    {
+        let prior = cursor;
+        let ghost previous_record = *segment;
+        let ghost previous_h = *h;
+        proof {
+            crate::front_guard::ordinary_line_limit_step(input, prior.value as int);
+            assert(expansion::sourced(&previous_record, prior));
+            assert(previous_h.fuel + 2 + 30*(prior.value-begin) == before.fuel);
+            assert(h.fuel >= if prior.value == input.len() { 12int } else if input[prior.value as int] == 10 { 24int } else { 30int });
+        }
+        let receipt = ordinary_line_visit_model(h, segment, source, &mut cursor, compiler,
+            Ghost(call), Ghost(fs), Ghost(files), Ghost(q), Ghost(sites), Ghost(current));
+        proof {
+            assert(before.env(h));
+            assert(h.heap@ == before.heap@);
+            assert(segment.shaped());
+            assert forall |word: ReplayWord| #[trigger] expansion::sourced(&first_record, word)
+                implies expansion::sourced(segment, word) by {
+                assert(expansion::sourced(&previous_record, word));
+            }
+        }
+        let (done, Ghost(next)) = receipt?;
+        proof {
+            ordinary_line_join(entered, current, next, done);
+        }
+        if done {
+            proof {
+                assert(prior.value == end && cursor == prior);
+                ordinary_line_chain(trace, entered, next);
+                assert(expansion::sourced(segment, prior));
+                assert(next.0.take(trace.0.len() as int)[call] == next.0[call]);
+                assert(next.2.v.take(trace.2.v.len() as int)[call] == next.2.v[call]);
+                assert(next.0[call] == trace.0.last() && next.2.v[call] == trace.2.v[call]);
+                assert(entered.0.len() == call+2 && next.0[call+1] == entered.0.last());
+                assert(h.fuel + (if end == input.len() { 12int } else { 24int }) == previous_h.fuel);
+                assert(h.fuel + 30*(end-start.value) + (if end == input.len() { 14int } else { 26int }) == old(h).fuel);
+                crate::front_guard::ordinary_line_bind_return(
+                    fs, compiler@, next.0, next.2, call, sites.parse, sites.line, input);
+            }
+            return Ok((cursor, Ghost(next)));
+        }
+        proof {
+            assert(prior.value < end && cursor.value as int == prior.value as int + 1);
+            crate::front_guard::ordinary_line_keep_waiting(current.0.last(), next.0.last(), next.0[call]);
+        }
+        proof { current = next; }
+    }
+}
+
+// Supply the original fields_of call with the actual line_end return.
+#[verifier::spinoff_prover]
+fn ordinary_line_fields_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, source: u64, start: ReplayWord,
+    compiler: &[u8], Ghost(input): Ghost<Seq<u8>>,
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(q): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>,
+    Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<(ReplayWord, Ghost<(OrdinaryLineTrace, crate::front_guard::LineScan)>),
+    crate::scalar_closure::SealFault>)
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        fs[sites.parse as int].code@.len() <= usize::MAX,
+        p.located(fs, compiler@, sites.parse, files) && p.at[19].live
+            && q.located(fs, compiler@, sites.line, files),
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            let end = crate::front_guard::line_limit(input, start.value as int);
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == sites.parse && a.vm.frame == (crate::control::ReplayFrame { pc: 19, base: 0, depth: 3 })
+            &&& a.vm.stack.len() == 2 && a.vm.stack[1] == start && values(a.vm.stack) == old(h).stack@
+            &&& a.slots.len() == 8 && a.slots[0] == a.vm.stack[0] && a.slots[0].value == source && a.slots[3] == start
+            &&& a.segment == *old(segment) && a.segment.shaped() && a.heap.valid() && a.heap.kind() == 0
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory && a.vm.fuel == old(h).fuel
+            &&& path.v.last().heaps.len() > 0
+            &&& crate::front_guard::token_bytes(&path.v.last().heaps.last(), source, input)
+            &&& !crate::buffer_rules::is_stream_spec(0, source) && start.value <= input.len() <= 524288
+            &&& old(h).fuel >= 5 + 30*(end-start.value) + (if end == input.len() { 14int } else { 26int })
+        }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        expansion::sourced(old(segment), start),
+    ensures final(segment).shaped() && old(h).env(final(h)) && old(h).heap@ == final(h).heap@ && final(h).fault == 0,
+        forall |word: ReplayWord| #[trigger] expansion::sourced(old(segment), word)
+            ==> expansion::sourced(final(segment), word),
+        out.is_ok() ==> ({
+            let (stop, view) = out.unwrap();
+            let ((turns, answers, extended), scan) = view@;
+            let a = trace.0.last();
+            let b = turns.last();
+            let end = crate::front_guard::line_limit(input, start.value as int);
+            &&& ordinary_line_extends(trace, (turns, answers, extended))
+            &&& turns.len() == answers.len()+1 && extended.v.len() == turns.len() && extended.seg.len() == turns.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, extended)
+            &&& p.at[25].live && p.emit[25] && extended.v.last().active.kind(fs) == Kind::Call(sites.fields)
+            &&& stop == scan.end.slots[1] && stop.value == end && expansion::sourced(final(segment), stop)
+            &&& scan.passes.len() == end-start.value+1
+            &&& b.id == sites.parse && b.vm.frame == (crate::control::ReplayFrame { pc: 25, ..a.vm.frame })
+            &&& b.vm.stack == seq![a.slots[0], start, stop, expansion::lit(1)]
+            &&& b.slots == a.slots.update(5, stop) && b.callers == a.callers && b.heap == a.heap && b.files == a.files
+            &&& b.segment == *final(segment) && extended.seg.last() == *final(segment)
+            &&& final(h).stack@ == seq![source, start.value, stop.value, 1u64] && b.vm.fuel == final(h).fuel
+            &&& final(h).fuel + 5 + 30*(end-start.value) + (if end == input.len() { 14int } else { 26int }) == old(h).fuel
+        }),
+{
+    let ghost call = trace.0.len()-1;
+    let (stop, Ghost(scanned)) = ordinary_line_scan_model(h, segment, start, compiler, Ghost(input),
+        Ghost(fs), Ghost(files), Ghost(p), Ghost(q), Ghost(sites), Ghost(trace))?;
+    proof {
+        let a = trace.0.last();
+        let b = scanned.0.last();
+        assert(values(b.vm.stack) =~= seq![stop.value]);
+        assert(b.slots == a.slots && b.slots[0].value == source && b.slots[3] == start);
+        assert(b.heap == a.heap && b.heap.free() == h.memory);
+    }
+    let ghost returned = *h;
+    let (actual, Ghost(view)) = ordinary_observed_fields_arguments(
+        h, source, start.value, compiler, Ghost(input), Ghost(call), Ghost(fs), Ghost(files), Ghost(p),
+        Ghost(sites), Ghost(scanned.0), Ghost(scanned.1), Ghost(scanned.2));
+    let ghost (turns, answers, extended, scan) = view;
+    let ghost result = (turns, answers, extended);
+    proof {
+        ordinary_line_chain(trace, scanned, result);
+        assert(actual == stop.value);
+        let a = trace.0.last();
+        assert(turns.last().vm.stack == seq![a.slots[0], start, stop, expansion::lit(1)]);
+        assert(turns.last().slots == a.slots.update(5, stop));
+        let b = turns.last();
+        let end = crate::front_guard::line_limit(input, start.value as int);
+        assert(scanned.0.last().vm.stack.last() == stop);
+        assert(stop == scan.end.slots[1] && stop.value == end);
+        assert(scanned.2.v[call].active.vm.stack == a.vm.stack);
+        assert(scan.passes.len() == end-start.value+1);
+        assert(b.callers == a.callers && b.heap == a.heap && b.files == a.files);
+        assert(b.segment == *segment && extended.seg.last() == *segment);
+        assert(h.fuel + 5 == returned.fuel);
+        assert(h.fuel + 5 + 30*(end-start.value) + (if end == input.len() { 14int } else { 26int }) == old(h).fuel);
+    }
+    Ok((stop, Ghost((result, scan))))
 }
 
 // The same receiver supplies the measurements and the original recorder

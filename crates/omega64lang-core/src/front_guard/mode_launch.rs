@@ -4683,6 +4683,15 @@ pub(crate) closed spec fn ordinary_line_waiting_caller(line: ModeMachine, caller
     line.callers == caller.callers.push(Waiting { id: caller.id, vm: caller.vm, slots: caller.slots })
 }
 
+pub(crate) proof fn ordinary_line_keep_waiting(
+    before: ModeMachine, after: ModeMachine, caller: ModeMachine,
+)
+    requires ordinary_line_waiting_caller(before, caller), after.callers == before.callers,
+    ensures ordinary_line_waiting_caller(after, caller),
+{
+    reveal(ordinary_line_waiting_caller);
+}
+
 // Consume an ordinary call's actual two pops at any position in the parse.
 #[verifier::spinoff_prover]
 pub(crate) proof fn ordinary_parse_line_enter_at(
@@ -4843,6 +4852,7 @@ proof fn ordinary_line_head_turns(
             &&& steps.len() == 6 && steps[0].1 + 1 == a.vm.fuel && steps[1].1 + 2 == a.vm.fuel
             &&& steps[2].1 + 3 == a.vm.fuel && steps[3].1 + 6 == a.vm.fuel
             &&& steps[4].1 + 10 == a.vm.fuel && steps[5].1 + 11 == a.vm.fuel
+            &&& steps[2].0 == seq![cursor.value, source]
             &&& steps[4].0 == seq![if cursor.value == length { 1u64 } else { 0u64 }]
             &&& expansion::transition(&a.segment, &middle, e, Ok((equal.0, Some(equal.1))))
             &&& after.shaped()
@@ -4914,6 +4924,7 @@ proof fn ordinary_lf_before_read(
             &&& 0 < a.heap.words()[1]@.len() <= 524288
             &&& steps.len() == 14 && segments.len() == 4 && receipt.len() == 4
             &&& steps[1].1 == 499999765 && steps[2].1 == 499999764 && steps[3].1 == 499999763
+            &&& steps[3].0 == seq![0u64, 1u64]
             &&& steps[4].1 == 499999760 && steps[5] == (seq![0u64], 499999756u64)
             &&& steps[6].1 == 499999755 && steps[7].1 == 499999754 && steps[8].1 == 499999753
             &&& a.segment.nodes().len() + 16 <= crate::audit_rules::K5_ROWS
@@ -5220,6 +5231,7 @@ proof fn ordinary_line_project_visit(
         ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
         mode_zero_parse_prefix(fs, bytes, w, path), visit.len() > 0 && visit[0] == w.last(),
         forall |i: int| 0 <= i < visit.len()-1 ==> #[trigger] mode_turn(fs, bytes, visit[i], visit[i+1], moved()),
+        forall |i: int| 0 <= i < visit.len()-1 ==> (#[trigger] visit[i]).callers == visit[0].callers,
         forall |i: int| 0 <= i < visit.len()-1 ==> ({
             let a = #[trigger] visit[i];
             &&& a.id < fs.len() && a.vm.frame.pc < fs[a.id as int].code@.len()
@@ -5232,6 +5244,7 @@ proof fn ordinary_line_project_visit(
         &&& turns.len() == j+visit.len() && answers.len()+1 == turns.len()
         &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
         &&& turns.subrange(j, turns.len() as int) == visit
+        &&& forall |i: int| j <= i < turns.len()-1 ==> (#[trigger] turns[i]).callers == w.last().callers
         &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
         &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
         &&& extended.follows(path) && extended.v.len() == turns.len() && extended.seg.len() == turns.len()
@@ -5243,6 +5256,9 @@ proof fn ordinary_line_project_visit(
     ordinary_line_visit_sites(fs, bytes, turns, answers, visit, j);
     let extended = mode_zero_parse_project_guard(fs, bytes, turns, answers, path, (visit.len()-1) as nat);
     ordinary_line_project_record_at(fs, bytes, turns, extended, j);
+    assert forall |i: int| j <= i < turns.len()-1 implies (#[trigger] turns[i]).callers == w.last().callers by {
+        assert(turns[i] == visit[i-j]);
+    }
     (turns, answers, extended)
 }
 
@@ -5313,6 +5329,7 @@ pub(crate) proof fn ordinary_line_head_path(
             &&& steps.len() == 6 && steps[0].1 + 1 == a.vm.fuel && steps[1].1 + 2 == a.vm.fuel
             &&& steps[2].1 + 3 == a.vm.fuel && steps[3].1 + 6 == a.vm.fuel
             &&& steps[4].1 + 10 == a.vm.fuel && steps[5].1 + 11 == a.vm.fuel
+            &&& steps[2].0 == seq![cursor.value, source]
             &&& steps[4].0 == seq![if cursor.value == length { 1u64 } else { 0u64 }]
             &&& expansion::transition(&a.segment, &middle, e, Ok((equal.0, Some(equal.1))))
             &&& after.shaped()
@@ -5331,6 +5348,7 @@ pub(crate) proof fn ordinary_line_head_path(
         &&& extended.start == path.start && extended.budget == path.budget
         &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
         &&& extended.v.take(w.len() as int) == path.v && extended.seg.take(w.len() as int) == path.seg
+        &&& forall |i: int| w.len()-1 <= i < turns.len() ==> (#[trigger] turns[i]).callers == a.callers
         &&& b == (ModeMachine { vm: b.vm, segment: after, ..a })
         &&& b.vm.frame == (crate::control::ReplayFrame {
             pc: if equal.1.0.value != 0 { 6 } else { 8 }, ..a.vm.frame })
@@ -5353,6 +5371,9 @@ pub(crate) proof fn ordinary_line_head_path(
         &&& projected_buffer_growth(fs[a.id as int].code@[a.vm.frame.pc as int].kind, a.vm.stack) == 0
     }) by {
         assert(visit[i].id == line && visit[i].vm.frame.pc == i);
+    }
+    assert forall |i: int| 0 <= i < 6 implies (#[trigger] visit[i]).callers == visit[0].callers by {
+        assert(visit[i].callers == w.last().callers);
     }
     let (turns, answers, extended) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
     assert(turns.subrange(j, j+7) == visit);
@@ -5394,6 +5415,7 @@ pub(crate) proof fn ordinary_line_byte_path(
             &&& steps.len() == 6 && steps[0].1 + 1 == a.vm.fuel && steps[1].1 + 2 == a.vm.fuel
             &&& steps[2].1 + 6 == a.vm.fuel && steps[3].1 + 7 == a.vm.fuel
             &&& steps[4].1 + 11 == a.vm.fuel && steps[5].1 + 12 == a.vm.fuel
+            &&& steps[1].0 == seq![source, cursor]
             &&& steps[4].0 == seq![if byte == 10 { 1u64 } else { 0u64 }]
             &&& expansion::transition(&a.segment, &middle, e, Ok((equal.0, Some(equal.1))))
             &&& after.shaped()
@@ -5412,6 +5434,7 @@ pub(crate) proof fn ordinary_line_byte_path(
         &&& extended.start == path.start && extended.budget == path.budget
         &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
         &&& extended.v.take(w.len() as int) == path.v && extended.seg.take(w.len() as int) == path.seg
+        &&& forall |i: int| w.len()-1 <= i < turns.len() ==> (#[trigger] turns[i]).callers == a.callers
         &&& b == (ModeMachine { vm: b.vm, segment: after, ..a })
         &&& b.vm.frame == (crate::control::ReplayFrame {
             pc: if equal.1.0.value != 0 { 14 } else { 16 }, ..a.vm.frame })
@@ -5449,6 +5472,9 @@ pub(crate) proof fn ordinary_line_byte_path(
         assert(visit[i].id == line && visit[i].vm.frame.pc == 8+i);
     }
     let j = w.len()-1;
+    assert forall |i: int| 0 <= i < 6 implies (#[trigger] visit[i]).callers == visit[0].callers by {
+        assert(visit[0] == a && visit[1] == x && visit[2] == y && visit[3] == n && visit[4] == p && visit[5] == e);
+    }
     let (turns, answers, extended) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
     assert(turns[j+5] == e && turns[j+6] == b && turns.last() == b);
     ordinary_line_project_record_at(fs, bytes, turns, extended, j+5);
@@ -5479,6 +5505,7 @@ pub(crate) proof fn ordinary_line_advance_path(
             &&& cursor.value < u64::MAX
             &&& steps.len() == 4 && steps[0].1 + 1 == a.vm.fuel && steps[1].1 + 2 == a.vm.fuel
             &&& steps[2].1 + 6 == a.vm.fuel && steps[3].1 + 7 == a.vm.fuel
+            &&& steps[1].0 == seq![cursor.value, 1u64]
             &&& steps[2].0 == seq![(cursor.value+1) as u64]
             &&& expansion::transition(&a.segment, &after, e, Ok((recorded.0, Some(recorded.1))))
         }),
@@ -5493,6 +5520,7 @@ pub(crate) proof fn ordinary_line_advance_path(
         &&& extended.start == path.start && extended.budget == path.budget
         &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
         &&& extended.v.take(w.len() as int) == path.v && extended.seg.take(w.len() as int) == path.seg
+        &&& forall |i: int| w.len()-1 <= i < turns.len() ==> (#[trigger] turns[i]).callers == a.callers
         &&& b == (ModeMachine { vm: b.vm, segment: after, slots: a.slots.update(1, recorded.1.0), ..a })
         &&& b.vm.frame == (crate::control::ReplayFrame { pc: 0, ..a.vm.frame })
         &&& b.vm.stack.len() == 0 && b.vm.fuel + 7 == a.vm.fuel && extended.seg.last() == after
@@ -5530,6 +5558,9 @@ pub(crate) proof fn ordinary_line_advance_path(
         assert(visit[i].id == line && visit[i].vm.frame.pc == 16+i);
     }
     let j = w.len()-1;
+    assert forall |i: int| 0 <= i < 5 implies (#[trigger] visit[i]).callers == visit[0].callers by {
+        assert(visit[0] == a && visit[1] == x && visit[2] == y && visit[3] == added && visit[4] == stored);
+    }
     let (turns, answers, extended) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
     assert(turns[j+5] == back && turns.last() == back);
     ordinary_line_project_record_at(fs, bytes, turns, extended, j+5);
@@ -5570,6 +5601,7 @@ pub(crate) proof fn ordinary_line_return_path(
         &&& extended.start == path.start && extended.budget == path.budget
         &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
         &&& extended.v.take(w.len() as int) == path.v && extended.seg.take(w.len() as int) == path.seg
+        &&& forall |i: int| w.len()-1 <= i < turns.len()-1 ==> (#[trigger] turns[i]).callers == a.callers
         &&& b == (ModeMachine { id: parse, vm: b.vm, callers: caller.callers, slots: caller.slots, ..a })
         &&& b.vm.frame == (crate::control::ReplayFrame { pc: 20, ..caller.vm.frame })
         &&& b.vm.stack == seq![a.slots[1]] && b.vm.fuel == fuel && extended.seg.last() == a.segment
@@ -5601,6 +5633,9 @@ pub(crate) proof fn ordinary_line_return_path(
         assert(visit[0] == a && visit[1] == stopped && visit[2] == loaded);
     }
     let j = w.len()-1;
+    assert forall |i: int| 0 <= i < 3 implies (#[trigger] visit[i]).callers == visit[0].callers by {
+        assert(visit[0] == a && visit[1] == stopped && visit[2] == loaded);
+    }
     let (turns, answers, extended) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
     assert(turns[j+1] == stopped && turns[j+2] == loaded && turns[j+3] == b && turns.last() == b);
     reveal(mode_zero_parse_prefix);
@@ -5641,6 +5676,7 @@ pub(crate) proof fn ordinary_line_lf_finish(
             &&& 0 < a.heap.words()[1]@.len() <= 524288 && a.heap.words()[1]@[0] == 10
             &&& steps.len() == 14 && segments.len() == 4 && receipt.len() == 4
             &&& steps[1].1 == 499999765 && steps[2].1 == 499999764 && steps[3].1 == 499999763
+            &&& steps[3].0 == seq![0u64, 1u64]
             &&& steps[4].1 == 499999760 && steps[5] == (seq![0u64], 499999756u64)
             &&& steps[6].1 == 499999755 && steps[7].1 == 499999754 && steps[8].1 == 499999753
             &&& steps[9].1 == 499999749 && steps[10].1 == 499999748 && steps[11] == (seq![1u64], 499999744u64)
@@ -5772,6 +5808,64 @@ pub(crate) proof fn ordinary_zero_fields_code(
 }
 
 // The boundary names the already recorded first return of this call.
+// The original line limit is unchanged by a successful non-terminating visit.
+pub(crate) proof fn ordinary_line_limit_step(source: Seq<u8>, p: int)
+    requires 0 <= p <= source.len(),
+    ensures ({
+        let end = line_limit(source, p);
+        &&& p <= end <= source.len()
+        &&& end < source.len() ==> source[end] == 10
+        &&& (p == source.len() || source[p] == 10) == (p == end)
+        &&& p < end ==> line_limit(source, p+1) == end
+    }),
+{
+    reveal(line_limit);
+    extent(source, p, source.len() as int, Scan::Line);
+    if p < source.len() && source[p] != 10 {
+        extent(source, p+1, source.len() as int, Scan::Line);
+    }
+}
+
+// Bind the first shallow state to the exact source and original parse call.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_line_bind_return(
+    fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, path: DrivePath,
+    call: int, parse: usize, line: usize, source: Seq<u8>,
+)
+    requires mode_zero_parse_prefix(fs, bytes, w, path), 120 <= call && call+2 < path.v.len()-1,
+        w.len() == path.v.len(), parse < fs.len() && 19 < fs[parse as int].code@.len() <= usize::MAX,
+        fs[parse as int].code@[19].kind == Kind::Call(line),
+        w[call].id == parse && w[call].vm.frame.pc == 19 && w[call].vm.stack.len() == 2,
+        w[call].vm.stack[1].value <= source.len() <= 524288,
+        path.v[call].heaps.len() > 0 && token_bytes(&path.v[call].heaps.last(), w[call].vm.stack[0].value, source),
+        w.last().callers == w[call].callers,
+        forall |i: int| call+1 <= i < w.len()-1 ==> (#[trigger] w[i]).callers == w[call+1].callers,
+    ensures ordinary_fields_return_site(fs, path.v, call, parse, line, source),
+        path.v[call].active.vm == w[call].vm,
+{
+    reveal(mode_zero_parse_prefix);
+    reveal(projected_launch);
+    reveal(ModeMachine::launch_point);
+    let v = path.v;
+    let last = v.len()-1;
+    let a = v[call];
+    assert(a.active.id == parse && a.active.vm == w[call].vm);
+    assert(v[last] == v.last() && w[last] == w.last());
+    assert(v[last].callers =~= a.callers);
+    let back = RowTrace::ordinary_walk_call_return(fs, bytes, v, call, last);
+    assert(a.call(fs, v[call+1]));
+    assert(v[call+1].callers.len() == a.callers.len()+1);
+    assert(back == last) by {
+        if back < last {
+            assert(w[back].callers == w[call+1].callers);
+            assert(v[back].callers =~= v[call+1].callers);
+            assert(v[back].callers == a.callers);
+        }
+    }
+    reveal(ParseLineCalls::at);
+    assert(ParseLineCalls::at(v, call).line_back == last);
+}
+
 pub(crate) open spec fn ordinary_fields_return_site(
     fs: Seq<Function>, v: Seq<RowPoint>, call: int, parse: usize, line: usize, source: Seq<u8>,
 ) -> bool {
