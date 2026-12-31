@@ -881,31 +881,31 @@ impl ModeHeap {
         ensures self.store()@ == self.words(),
     {}
 
-    // Reconstruct the proof counters for the append already made by the
-    // native receiver. The table is an ordinary word buffer, never a stream.
-    pub(crate) proof fn ordinary_name_append_heap(&self, buffers: Vec<Vec<u64>>,
-        free: usize, handle: u64) -> (next: ModeHeap)
-        requires self.valid(), self.balanced(), self.kind() == 0, self.handle(7),
+    // Reconstruct the counters from the receiver after a successful word append.
+    pub(crate) proof fn ordinary_word_append_heap(&self, buffers: Vec<Vec<u64>>,
+        free: usize, destination: int, word: u64) -> (next: ModeHeap)
+        requires self.valid(), self.balanced(), self.kind() == 0, self.handle(destination),
+            !streamed(self.kind(), destination),
             self.active() + 1 <= 32_000_000,
             buffers@.len() == self.size(), free + 8 == self.free(),
-            buffers@[7]@ == self.words()[7]@.push(handle),
-            forall |i: int| 0 <= i < self.size() && i != 7 ==> #[trigger] buffers@[i] == self.words()[i],
+            buffers@[destination]@ == self.words()[destination]@.push(word),
+            forall |i: int| 0 <= i < self.size() && i != destination ==> #[trigger] buffers@[i] == self.words()[i],
         ensures next.valid(), next.balanced(), next.kind() == 0,
             next.words() == buffers@ && next.free() == free,
             next.active() == self.active() + 1,
-            self.appended(&next, 7, seq![handle], Ok(())),
+            self.appended(&next, destination, seq![word], Ok(())),
     {
         byte_units();
         let live = (self.active() + 1) as usize;
         let peak = if live > self.high() { live } else { self.high() };
         let next = ModeHeap { mode: 0, buffers, left: free, live, peak };
-        let cells = seq![handle];
-        assert(self.stopped(7, cells, 1, Ok(())));
-        assert(self.paid(&next, 7, 1));
-        assert(self.words()[7]@ + cells.take(1) =~= self.words()[7]@.push(handle));
-        assert(self.edited(&next, 7, self.words()[7]@ + cells.take(1)));
-        assert(self.appended(&next, 7, cells, Ok(())));
-        self.preserve_append(&next, 7, cells, Ok(()));
+        let cells = seq![word];
+        assert(self.stopped(destination, cells, 1, Ok(())));
+        assert(self.paid(&next, destination, 1));
+        assert(self.words()[destination]@ + cells.take(1) =~= self.words()[destination]@.push(word));
+        assert(self.edited(&next, destination, self.words()[destination]@ + cells.take(1)));
+        assert(self.appended(&next, destination, cells, Ok(())));
+        self.preserve_append(&next, destination, cells, Ok(()));
         next
     }
 

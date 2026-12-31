@@ -80,7 +80,7 @@ spec fn ordinary_at_input(&self) -> bool {
     &&& !crate::buffer_rules::is_stream_spec(self.mode, handle)
     &&& index < self.view_cells(handle).len() && self.fuel >= 4
 }
-spec fn ordinary_word_append_input(&self)->bool {
+pub(super) open spec fn ordinary_word_append_input(&self)->bool {
     let s=self.stack@;
     let dst=s[s.len()-2];
     &&& self.mode==0 && self.table==0 && self.fault==0
@@ -2275,40 +2275,40 @@ pub(super) fn ordinary_field_comment_read(
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_field_space_enter(
     h: &mut H, byte: u64,
-    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions)>,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions, int)>,
 ) -> (out: (u64, Ghost<u64>))
     requires ({
-        let (fs, bytes, files, fields, space, p, q) = site;
+        let (fs, bytes, files, fields, space, p, q, pc) = site;
         &&& space < fields < fs.len() && procedure::valid_program(fs, PRIMITIVES@)
         &&& crate::front_guard::space_code(fs, space)
-        &&& 23 < fs[fields as int].code@.len()
-        &&& fs[fields as int].code@[21].kind == Kind::Local(crate::control::Local::Get(5))
-        &&& fs[fields as int].code@[22].kind == Kind::Call(space)
-        &&& p.located(fs, bytes, fields, files) && p.at[21].live
+        &&& 0 <= pc && pc+2 < fs[fields as int].code@.len()
+        &&& fs[fields as int].code@[pc].kind == Kind::Local(crate::control::Local::Get(5))
+        &&& fs[fields as int].code@[pc+1].kind == Kind::Call(space)
+        &&& p.located(fs, bytes, fields, files) && p.at[pc].live
         &&& q.located(fs, bytes, space, files)
     }),
     old(h).fault == 0 && old(h).stack@.len() == 0 && old(h).fuel >= 2,
     ensures ({
-        let (fs, bytes, files, fields, space, p, q) = site;
+        let (fs, bytes, files, fields, space, p, q, pc) = site;
         &&& out.0 == byte && out.1@ + 1 == old(h).fuel && final(h).fuel + 2 == old(h).fuel
         &&& final(h).fault == 0 && final(h).stack@.len() == 0
         &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@
-        &&& p.at[23].live && q.at[0].live
+        &&& p.at[pc+2].live && q.at[0].live
     }),
 {
     proof {
-        let (fs, bytes, files, fields, space, p, q) = site;
-        render::flow::follow(p, fs, bytes, files, fields, 21, 22);
-        render::flow::follow(p, fs, bytes, files, fields, 22, 23);
-        render::flow::emitted(p, fs, bytes, files, fields, 21);
-        render::flow::emitted(p, fs, bytes, files, fields, 22);
-        ordinary_guard_statement(p, fs, bytes, files, fields, 21);
-        ordinary_guard_statement(p, fs, bytes, files, fields, 22);
+        let (fs, bytes, files, fields, space, p, q, pc) = site;
+        render::flow::follow(p, fs, bytes, files, fields, pc, pc+1);
+        render::flow::follow(p, fs, bytes, files, fields, pc+1, pc+2);
+        render::flow::emitted(p, fs, bytes, files, fields, pc);
+        render::flow::emitted(p, fs, bytes, files, fields, pc+1);
+        ordinary_guard_statement(p, fs, bytes, files, fields, pc);
+        ordinary_guard_statement(p, fs, bytes, files, fields, pc+1);
     }
     let _ = h.p(byte);
     let ghost fuel = h.fuel;
     proof {
-        let (fs, bytes, files, fields, space, p, q) = site;
+        let (fs, bytes, files, fields, space, p, q, _) = site;
         render::entry_step(q, fs, bytes, files, space, h.stack@, 1, 0);
     }
     let entered = h.take();
@@ -3091,6 +3091,62 @@ pub(super) fn ordinary_field_slice_arguments(
     Ghost(states)
 }
 
+// Append the already allocated Slice handle on the same receiver.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_field_append(
+    h: &mut H,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+    Ghost(heap): Ghost<crate::mode_heap::ModeHeap>,
+) -> (out: Ghost<crate::mode_heap::ModeHeap>)
+    requires ({
+        let (fs, bytes, files, fields, p) = site;
+        &&& fields < fs.len() && 74 < fs[fields as int].code@.len()
+        &&& procedure::valid_function(fs, PRIMITIVES@, fields as int)
+        &&& p.located(fs, bytes, fields, files) && p.at[73].live
+        &&& fs[fields as int].code@[73].kind == Kind::Op(16)
+    }),
+    ({
+        let table = old(h).stack@[0] as int;
+        &&& old(h).ordinary_word_append_input() && old(h).fault == 0
+        &&& old(h).stack@.len() == 2 && old(h).memory >= 8 && old(h).fuel >= 3
+        &&& heap.valid() && heap.balanced() && heap.kind() == 0 && heap.handle(table)
+        &&& heap.words() == old(h).heap@ && heap.free() == old(h).memory
+        &&& heap.active() + 1 <= 32_000_000
+    }),
+    ensures ({
+        let next = out@;
+        let table = old(h).stack@[0] as int;
+        let word = old(h).stack@[1];
+        &&& final(h).fault == 0 && final(h).stack@.len() == 0
+        &&& final(h).fuel + 3 == old(h).fuel && final(h).memory + 8 == old(h).memory
+        &&& final(h).mode == old(h).mode && final(h).table == old(h).table
+        &&& next.valid() && next.balanced() && next.kind() == 0
+        &&& next.words() == final(h).heap@ && next.free() == final(h).memory
+        &&& heap.appended(&next, table, seq![word], Ok(()))
+        &&& site.4.at[74].live
+    }),
+{
+    proof {
+        let (fs, bytes, files, fields, p) = site;
+        render::flow::follow(p, fs, bytes, files, fields, 73, 74);
+        render::flow::emitted(p, fs, bytes, files, fields, 73);
+        ordinary_guard_statement(p, fs, bytes, files, fields, 73);
+    }
+    let ghost table = old(h).stack@[0] as int;
+    let ghost word = old(h).stack@[1];
+    let _ = h.op(16);
+    proof {
+        assert(!crate::mode_heap::streamed(heap.kind(), table));
+        assert(old(h).after_args(h).frame(h, table as u64));
+        assert forall |i: int| 0 <= i < heap.size() && i != table implies
+            #[trigger] h.heap@[i] == heap.words()[i] by {
+            assert(h.heap@[i] == old(h).heap@[i]);
+        }
+    }
+    let ghost next = heap.ordinary_word_append_heap(h.heap, h.memory as usize, table, word);
+    Ghost(next)
+}
+
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_field_slice(
     h: &mut H,
@@ -3248,7 +3304,7 @@ pub(super) fn ordinary_name_cell_read(
             assert(h.heap@[i] == text.heap@[i]);
         }
     }
-    let ghost next = added.ordinary_name_append_heap(h.heap, h.memory as usize, handle as u64);
+    let ghost next = added.ordinary_word_append_heap(h.heap, h.memory as usize, 7, handle as u64);
     Ghost((get, text, added, next))
 }
 
