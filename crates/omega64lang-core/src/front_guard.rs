@@ -87114,7 +87114,7 @@ pub(crate) use mode_launch::{
     ordinary_field_comment_code, ordinary_field_comment_path, ordinary_field_slice_edge,
 };
 #[cfg(verus_keep_ghost)]
-pub(crate) use replay_link::{ModeAnswer, ModeMachine};
+pub(crate) use replay_link::{ModeAnswer, ModeMachine, Waiting};
 
 #[cfg(verus_keep_ghost)]
 verus! {

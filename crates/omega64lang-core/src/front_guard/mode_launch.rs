@@ -5558,6 +5558,7 @@ pub(crate) proof fn ordinary_field_read_path(
         &&& v.take(w.len() as int) == path.v && extended.seg.take(w.len() as int) == path.seg
         &&& b == (ModeMachine { vm: b.vm, slots: a.slots.update(5, expansion::lit(byte)), segment: after, ..a })
         &&& b.vm.frame == (crate::control::ReplayFrame { pc: 17, ..a.vm.frame })
+        &&& forall |i: int| j <= i < turns.len() ==> (#[trigger] turns[i]).callers == a.callers
         &&& b.vm.stack == seq![eq.1.0, a.slots[3]] && b.vm.fuel == s[7].1
         &&& forall |i: int| 1 <= i <= 8 ==> ({
             let x = #[trigger] turns[j+i];
@@ -5647,6 +5648,7 @@ pub(crate) proof fn ordinary_field_comment_path(
         &&& v.take(w.len() as int) == path.v && extended.seg.take(w.len() as int) == path.seg
         &&& b == (ModeMachine { vm: b.vm, segment: after, ..a })
         &&& b.vm.frame == (crate::control::ReplayFrame { pc: if taken { 83 } else { 21 }, ..a.vm.frame })
+        &&& forall |i: int| j <= i < turns.len() ==> (#[trigger] turns[i]).callers == a.callers
         &&& b.vm.stack.len() == 0 && b.vm.fuel == left
         &&& turns[j+1].vm.frame.pc == 18 && turns[j+1].vm.stack == seq![meet.1.0]
         &&& turns[j+1].vm.fuel == measured.1
@@ -7400,6 +7402,22 @@ proof fn ordinary_nonempty_fields_project(
     assert(RowTrace::ordinary_operation(fs, bytes, v[k], v[k+1], s[k], s[k+1]));
 }
 
+#[verifier::spinoff_prover]
+proof fn ordinary_nonempty_fields_callers(
+    turns: Seq<ModeMachine>, visit: Seq<ModeMachine>, j: int, saved: Seq<Waiting>,
+)
+    requires 0 <= j && j+9 == turns.len(), visit.len() == 9,
+        turns.subrange(j, turns.len() as int) == visit,
+        forall |i: int| 1 <= i <= 8 ==> (#[trigger] visit[i]).callers == saved,
+    ensures turns.last().callers == saved,
+        forall |i: int| j < i < turns.len() ==> (#[trigger] turns[i]).callers == saved,
+{
+    assert(turns.last() == turns[j+8] && turns[j+8] == visit[8]);
+    assert forall |i: int| j < i < turns.len() implies (#[trigger] turns[i]).callers == saved by {
+        assert(turns[i] == visit[i-j]);
+    }
+}
+
 // Add the fields call and its first nonempty guard to the same ordinary prefix.
 #[verifier::spinoff_prover]
 pub(crate) proof fn ordinary_nonempty_fields_path(
@@ -7443,6 +7461,8 @@ pub(crate) proof fn ordinary_nonempty_fields_path(
         &&& s[j+6] == a.segment && s[j+7] == compared && s.last() == next
         &&& RowTrace::ordinary_operation(fs, bytes, v[j+6], v[j+7], s[j+6], s[j+7])
         &&& RowTrace::ordinary_operation(fs, bytes, v[j+7], v[j+8], s[j+7], s[j+8])
+        &&& b.callers == a.callers.push(Waiting { id: a.id, vm: a.vm, slots: a.slots })
+        &&& forall |i: int| j < i < turns.len() ==> (#[trigger] turns[i]).callers == b.callers
         &&& ordinary_field_read_start(b, fields)
         &&& b.vm.frame == (crate::control::ReplayFrame { pc: 9, base: 0, depth: 4 })
         &&& b.vm.fuel == steps[7].1 && b.vm.fuel + 15 == a.vm.fuel && b.vm.stack.len() == 0
@@ -7472,6 +7492,8 @@ pub(crate) proof fn ordinary_nonempty_fields_path(
     assert(extended.v[j] == path.v.last());
     ordinary_nonempty_fields_project(fs, bytes, parse, fields, turns, extended, j, visit);
     assert(turns.last() == visit[8]);
+    let saved = a.callers.push(Waiting { id: a.id, vm: a.vm, slots: a.slots });
+    ordinary_nonempty_fields_callers(turns, visit, j, saved);
     let b = turns.last();
     assert(b.slots[0] == a.vm.stack[0] && b.slots[1] == a.vm.stack[1]
         && b.slots[2] == a.vm.stack[2] && b.slots[3] == a.vm.stack[3]);
@@ -9237,6 +9259,7 @@ pub(super) proof fn ordinary_render_selector_handoff(fs: Seq<Function>, bytes: S
         &&& out.trace.points[0] == v[start] && out.trace.points.last() == entry
         &&& out.parse == parse && out.render == render && out.advances == advances
         &&& out.call+start == args+5 && out.rows() == word.value
+        &&& out.call+1 == out.trace.ready.len()
         &&& out.cells() == stored.v.last().heaps.last().words()[out.rows() as int]@
         &&& entry.active.slots[0] == word && entry.active.slots[5] == arg(0)
         &&& entry.active.slots[6] == arg(0)
@@ -9268,6 +9291,290 @@ pub(super) proof fn ordinary_render_selector_handoff(fs: Seq<Function>, bytes: S
     trace.table_prefix(fs, bytes, t, t as nat+1, 3);
     out.delivered(fs, bytes, selector, v[entry]);
     out
+}
+
+// The three zero-argument helpers in the decoded selector prologue.
+// ColumnBuffers starts with the allocation immediately after these pairs.
+pub(super) open spec fn ordinary_selector_prefix_code(fs: Seq<Function>, selector: usize,
+    views: usize, defs: usize, hyp: usize) -> bool {
+    let c = fs[selector as int].code@;
+    &&& column_buffers_code(fs, selector)
+    &&& views < selector && defs < selector && hyp < selector
+    &&& fs[views as int].args == 0 && fs[defs as int].args == 0 && fs[hyp as int].args == 0
+    &&& c[0].kind == Kind::Call(views) && c[1].kind == Kind::Local(Local::Set(35))
+    &&& c[2].kind == Kind::Call(defs) && c[3].kind == Kind::Local(Local::Set(34))
+    &&& c[4].kind == Kind::Call(hyp) && c[5].kind == Kind::Local(Local::Set(22))
+}
+
+// Recover the first return on this drive and its actual word at Set.
+#[verifier::spinoff_prover]
+proof fn ordinary_selector_prefix_pair(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    call: int, limit: int, selector: usize, child: usize, slot: usize) -> (back: int)
+    requires vm_prefix(fs, bytes, v), 0 <= call < limit < v.len(), selector < fs.len(),
+        child < selector && fs[child as int].args == 0, ({
+            let a = v[call].active;
+            let c = fs[selector as int].code@;
+            let pc = a.vm.frame.pc;
+            &&& a.id == selector && pc+2 < c.len() && slot < a.slots.len()
+            &&& c[pc as int].kind == Kind::Call(child)
+            &&& c[pc+1].kind == Kind::Local(Local::Set(slot))
+            &&& v[limit].callers.len() <= v[call].callers.len()
+            &&& v[limit].callers.len() == v[call].callers.len() ==>
+                v[limit].active.id == selector && pc+1 < v[limit].active.vm.frame.pc
+        }),
+    ensures call+1 < back < limit, ({
+        let a = v[call];
+        let b = v[back];
+        let z = v[back+1];
+        &&& a.call(fs,v[call+1]) && v[call+1].active.id == child
+        &&& v[back-1].resume(fs,b) && b.callers == a.callers
+        &&& RowTrace::ordinary_shallower(v,call+1).index_of_first(true) == Some(back-call-1)
+        &&& b.active.vm.stack == v[back-1].active.vm.stack
+        &&& b.active.vm.fuel == v[back-1].active.vm.fuel
+        &&& forall |j: int| call+1 <= j < back ==> (#[trigger] v[j]).callers.len() > a.callers.len()
+        &&& b.active.vm.stack.len() > 0
+        &&& b.active.kind(fs) == Kind::Local(Local::Set(slot)) && b.active.slots == a.active.slots
+        &&& z.active.id == selector && z.active.vm.frame.pc == a.active.vm.frame.pc+2
+        &&& z.callers == a.callers && z.heaps == b.heaps
+        &&& z.active.slots == a.active.slots.update(slot as int,b.active.vm.stack.last())
+        &&& z.active.vm.fuel+1 == b.active.vm.fuel
+    }),
+{
+    let back = RowTrace::ordinary_walk_call_return(fs, bytes, v, call, limit);
+    assert(back < limit);
+    let b = v[back];
+    let z = v[back+1];
+    RowTrace::launch_vm_step(fs, bytes, v, back);
+    b.launch_vm_data(fs, bytes, z);
+    reveal(string_local);
+    back
+}
+
+// Project only the observed selector tail. The kept-path relation
+// already defines how the table is protected across nested calls.
+#[verifier::spinoff_prover]
+proof fn ordinary_selector_prefix_slice(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    first: int, end: int, table: u64) -> (trace: RowTrace)
+    requires vm_prefix(fs, bytes, v), 0 <= first <= end < v.len(),
+        v[first].heaps.len() > 0 && v[first].heaps.last().valid(),
+        0 < table < v[first].heaps.last().words().len(),
+        forall |i: int| first <= i < end ==> ({
+            let a = #[trigger] v[i];
+            outside_fields(a.active.kind(fs),a.active.vm.stack,a.active.vm.frame.base,table,table as nat+1)
+        }),
+    ensures trace.points == v.subrange(first,end+1), trace.points[0] == v[first],
+        trace.points.last() == v[end], trace.kept_path(fs,bytes,table,table as nat+1),
+        v[end].heaps.len() > 0 && v[end].heaps.last().valid(),
+        retains(&v[first].heaps.last(),&v[end].heaps.last(),table,table as nat+1),
+{
+    vm_project(fs, bytes, v, end as nat);
+    let full = vm_trace(fs, v, end as nat);
+    let trace = RowTrace {
+        points: v.subrange(first,end+1),
+        ready: full.ready.subrange(first,end),
+    };
+    assert forall |i: int| 0 <= i < end-first implies ({
+        let a = #[trigger] trace.points[i];
+        &&& trace.edge(fs,bytes,i)
+        &&& outside_fields(a.active.kind(fs),a.active.vm.stack,a.active.vm.frame.base,table,table as nat+1)
+    }) by {
+        let j = first+i;
+        assert(trace.points[i] == full.points[j] && trace.points[i+1] == full.points[j+1]);
+        assert(full.edge(fs,bytes,j) && trace.ready[i] == full.ready[j]);
+    }
+    trace.table_prefix(fs, bytes, table, table as nat+1, (end-first) as nat);
+    trace
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_selector_prefix_kept_join(fs: Seq<Function>, bytes: Seq<u8>, t: u64,
+    p: RowTrace, suffix: RowTrace, trace: RowTrace)
+    requires p.kept_path(fs,bytes,t,t as nat+1), suffix.kept_path(fs,bytes,t,t as nat+1),
+        p.points.last() == suffix.points[0],
+        trace.points == p.points.drop_last()+suffix.points, trace.ready == p.ready+suffix.ready,
+    ensures trace.kept_path(fs,bytes,t,t as nat+1),
+{
+    let n = p.ready.len();
+    assert forall |i: int| 0 <= i < trace.ready.len() implies ({
+        let a = #[trigger] trace.points[i];
+        &&& trace.edge(fs,bytes,i)
+        &&& outside_fields(a.active.kind(fs),a.active.vm.stack,a.active.vm.frame.base,t,t as nat+1)
+    }) by {
+        if i < n {
+            if i+1 == n { assert(trace.points[i+1] == p.points[i+1]); }
+            assert(p.edge(fs,bytes,i));
+        } else {
+            assert(suffix.edge(fs,bytes,i-n));
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_selector_prefix_live_join(fs: Seq<Function>, p: RowTrace, suffix: RowTrace,
+    trace: RowTrace, d: nat, k: usize)
+    requires p.points.len() == p.ready.len()+1, suffix.points.len() == suffix.ready.len()+1,
+        trace.points == p.points.drop_last()+suffix.points, trace.ready == p.ready+suffix.ready,
+        suffix.live_slot(fs,0,suffix.ready.len() as int,d,k),
+    ensures trace.live_slot(fs,p.ready.len() as int,trace.ready.len() as int,d,k),
+{
+    let n = p.ready.len();
+    assert forall |i: int| n <= i < trace.ready.len() implies ({
+        let a = #[trigger] trace.points[i];
+        &&& d <= a.callers.len()
+        &&& a.callers.len() == d ==> ({
+            let op = a.active.kind(fs);
+            &&& !matches!(op, Kind::Return | Kind::Finish)
+            &&& if let Kind::Local(Local::Set(s)) = op { s != k && s < a.active.slots.len() } else { true }
+        })
+    }) by {
+        assert(trace.points[i] == suffix.points[i-n]);
+    }
+}
+
+// Extend the original receipt from exactly the selector entry.
+#[verifier::spinoff_prover]
+proof fn ordinary_selector_prefix_transfer(fs: Seq<Function>, bytes: Seq<u8>, selector: usize,
+    parsed: ParsedColumns, suffix: RowTrace) -> (out: ParsedColumns)
+    requires parsed.transfer(fs,bytes,selector,suffix.points[0]),
+        parsed.call+1 == parsed.trace.ready.len(),
+        suffix.kept_path(fs,bytes,parsed.rows(),parsed.rows() as nat+1),
+        suffix.points.last().callers.len() == suffix.points[0].callers.len(),
+        suffix.live_slot(fs,0,suffix.ready.len() as int,suffix.points[0].callers.len(),0),
+        suffix.live_slot(fs,0,suffix.ready.len() as int,suffix.points[0].callers.len(),5),
+        suffix.live_slot(fs,0,suffix.ready.len() as int,suffix.points[0].callers.len(),6),
+    ensures out.transfer(fs,bytes,selector,suffix.points.last()),
+        out.trace.points == parsed.trace.points.drop_last()+suffix.points,
+        out.trace.ready == parsed.trace.ready+suffix.ready,
+        out.trace.points[0] == parsed.trace.points[0] && out.trace.points.last() == suffix.points.last(),
+        out.rows() == parsed.rows() && out.cells() == parsed.cells(),
+        out.parse == parsed.parse && out.render == parsed.render && out.call == parsed.call
+            && out.advances == parsed.advances,
+{
+    reveal(ParsedColumns::transfer);
+    let p = parsed.trace;
+    let trace = RowTrace { points: p.points.drop_last()+suffix.points, ready: p.ready+suffix.ready };
+    let d = suffix.points[0].callers.len();
+    ordinary_selector_prefix_kept_join(fs,bytes,parsed.rows(),p,suffix,trace);
+    ordinary_selector_prefix_live_join(fs,p,suffix,trace,d,0);
+    ordinary_selector_prefix_live_join(fs,p,suffix,trace,d,5);
+    ordinary_selector_prefix_live_join(fs,p,suffix,trace,d,6);
+    assert(trace.points[parsed.call+1] == p.points[parsed.call+1]);
+    ParsedColumns { trace, ..parsed }
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_selector_prefix_height(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    end: int, selector: usize, views: usize, defs: usize, hyp: usize)
+    requires vm_prefix(fs,bytes,v), 0 <= end < v.len(),
+        ordinary_selector_prefix_code(fs,selector,views,defs,hyp),
+        v[end].active.id == selector && v[end].active.vm.frame.pc == 6,
+    ensures v[end].active.vm.stack.len() == v[end].active.vm.frame.base,
+{
+    use crate::procedure::next_depth;
+    let code = fs[selector as int].code@;
+    assert(crate::procedure::valid_function(fs,PRIMITIVES@,selector as int));
+    assert(code[0].depth == 0);
+    next_depth(fs,PRIMITIVES@,selector as int,0,false,0,1);
+    next_depth(fs,PRIMITIVES@,selector as int,1,false,1,0);
+    next_depth(fs,PRIMITIVES@,selector as int,2,false,0,1);
+    next_depth(fs,PRIMITIVES@,selector as int,3,false,1,0);
+    next_depth(fs,PRIMITIVES@,selector as int,4,false,0,1);
+    next_depth(fs,PRIMITIVES@,selector as int,5,false,1,0);
+    assert(code[6].depth == 0);
+    vm_project(fs,bytes,v,end as nat);
+    let full = vm_trace(fs,v,end as nat);
+    full.nested_progress(fs,bytes,end as nat);
+    assert(full.points[end] == v[end]);
+    let a = v[end];
+    assert(a.active.linked(fs,a.callers,v[0].active));
+    assert(crate::procedure::arrived(fs,PRIMITIVES@,selector as int,point(a.active.vm)));
+    assert(a.active.vm.frame.base <= a.active.vm.stack.len());
+}
+
+/// Extend the render handoff to the real ColumnBuffers start at PC6.
+/// The outer row counters stay at zero. Selection happens after this cut.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_selector_prefix_handoff(fs: Seq<Function>, bytes: Seq<u8>,
+    drive: DrivePath, entry: int, limit: int, parsed: ParsedColumns, selector: usize,
+    views: usize, defs: usize, hyp: usize) -> (out: (int, ParsedColumns))
+    requires vm_prefix(fs,bytes,drive.v), ordinary_selector_prefix_code(fs,selector,views,defs,hyp),
+        0 <= entry < limit < drive.v.len(), ({
+            let v = drive.v;
+            let a = v[entry];
+            let z = v[limit];
+            let t = parsed.rows();
+            &&& parsed.transfer(fs,bytes,selector,a) && parsed.call+1 == parsed.trace.ready.len()
+            &&& parsed.trace.ready.len() <= entry
+            &&& parsed.trace.points == v.subrange(entry-parsed.trace.ready.len(),entry+1)
+            &&& a.active.id == selector && a.active.vm.frame.pc == 0 && a.active.slots.len() == 36
+            &&& a.active.slots[0].value == t && a.active.slots[5] == arg(0) && a.active.slots[6] == arg(0)
+            &&& a.heaps.len() > 0 && a.heaps.last().valid() && 0 < t < a.heaps.last().words().len()
+            &&& z.active.id == selector && 6 <= z.active.vm.frame.pc && z.callers.len() == a.callers.len()
+            &&& forall |i: int| entry <= i < limit ==> ({
+                let b = #[trigger] v[i];
+                outside_fields(b.active.kind(fs),b.active.vm.stack,b.active.vm.frame.base,t,t as nat+1)
+            })
+        }),
+    ensures ({
+        let (end, cols) = out;
+        let v = drive.v;
+        let a = v[entry];
+        let z = v[end];
+        &&& entry < end <= limit && z.active.id == selector && z.active.vm.frame.pc == 6
+        &&& z.callers == a.callers && z.active.slots.len() == 36
+        &&& z.active.vm.stack.len() == z.active.vm.frame.base
+        &&& cols.transfer(fs,bytes,selector,z) && cols.trace.points.last() == z
+        &&& cols.trace.points[0] == parsed.trace.points[0]
+        &&& cols.trace.points == v.subrange(entry-parsed.trace.ready.len(),end+1)
+        &&& cols.rows() == parsed.rows() && cols.cells() == parsed.cells() && cols.advances == parsed.advances
+        &&& z.active.slots[0] == a.active.slots[0] && z.active.slots[5] == arg(0) && z.active.slots[6] == arg(0)
+        &&& z.heaps.len() > 0 && z.heaps.last().valid()
+        &&& z.heaps.last().words()[cols.rows() as int]@ == cols.cells()
+    }),
+{
+    let v = drive.v;
+    let a = v[entry];
+    let r1 = ordinary_selector_prefix_pair(fs,bytes,v,entry,limit,selector,views,35);
+    let r2 = ordinary_selector_prefix_pair(fs,bytes,v,r1+1,limit,selector,defs,34);
+    let r3 = ordinary_selector_prefix_pair(fs,bytes,v,r2+1,limit,selector,hyp,22);
+    let end = r3+1;
+    let trace = ordinary_selector_prefix_slice(fs,bytes,v,entry,end,parsed.rows());
+    let d = a.callers.len();
+    assert forall |i: int| 0 <= i < trace.ready.len() implies ({
+        let b = #[trigger] trace.points[i];
+        &&& d <= b.callers.len()
+        &&& b.callers.len() == d ==> ({
+            let op = b.active.kind(fs);
+            &&& !matches!(op, Kind::Return | Kind::Finish)
+            &&& if let Kind::Local(Local::Set(k)) = op {
+                k != 0 && k != 5 && k != 6 && k < b.active.slots.len()
+            } else { true }
+        })
+    }) by {
+        let j = entry+i;
+        assert(trace.points[i] == v[j]);
+        if entry < j < r1 { assert(d < v[j].callers.len()); }
+        else if r1+1 < j < r2 { assert(d < v[j].callers.len()); }
+        else if r2+1 < j < r3 { assert(d < v[j].callers.len()); }
+        else { assert(j == entry || j == r1 || j == r1+1 || j == r2 || j == r2+1 || j == r3); }
+    }
+    assert(trace.live_slot(fs,0,trace.ready.len() as int,d,0));
+    assert(trace.live_slot(fs,0,trace.ready.len() as int,d,5));
+    assert(trace.live_slot(fs,0,trace.ready.len() as int,d,6));
+    let cols = ordinary_selector_prefix_transfer(fs,bytes,selector,parsed,trace);
+    trace.saved_slot(fs,bytes,parsed.rows(),0,trace.ready.len() as int,d,0,trace.ready.len() as int);
+    cols.delivered(fs,bytes,selector,v[end]);
+    ordinary_selector_prefix_height(fs,bytes,v,end,selector,views,defs,hyp);
+    assert(cols.trace.points =~= v.subrange(entry-parsed.trace.ready.len(),end+1)) by {
+        let n = parsed.trace.ready.len();
+        assert(parsed.trace.points.len() == n+1);
+        assert forall |k: int| 0 <= k < cols.trace.points.len() implies
+            (#[trigger] cols.trace.points[k]) == v[entry-n+k] by {
+            if k < n { assert(cols.trace.points[k] == parsed.trace.points[k]); }
+            else { assert(cols.trace.points[k] == trace.points[k-n]); }
+        }
+    }
+    (end,cols)
 }
 
 // PC26 allocates; the next three local instructions determine the two
