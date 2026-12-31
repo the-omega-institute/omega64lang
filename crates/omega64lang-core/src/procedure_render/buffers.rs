@@ -5688,6 +5688,109 @@ fn ordinary_observed_fields_arguments(
     (end, Ghost(result))
 }
 
+// Enter the original nonempty fields arm from the actual PC25 operands.
+#[verifier::spinoff_prover]
+fn ordinary_nonempty_fields_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment,
+    source: u64, cursor: ReplayWord, stop: ReplayWord, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(q): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>,
+    Ghost(w): Ghost<Seq<ModeMachine>>, Ghost(o): Ghost<Seq<crate::front_guard::ModeAnswer>>,
+    Ghost(path): Ghost<crate::front_guard::DrivePath>,
+) -> (out: Result<(u64, (Option<crate::scalar_closure::Seal>, expansion::Written),
+    (Option<crate::scalar_closure::Seal>, expansion::Written), Ghost<OrdinaryLineTrace>),
+    crate::scalar_closure::SealFault>)
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        fs[sites.parse as int].code@.len() <= usize::MAX,
+        p.located(fs, compiler@, sites.parse, files) && p.at[25].live
+            && q.located(fs, compiler@, sites.fields, files),
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int),
+        crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path),
+        crate::front_guard::ordinary_nonempty_fields_machine(w.last(), sites.parse),
+        ({
+            let a = w.last();
+            &&& a.vm.stack[0].value == source && a.vm.stack[1] == cursor && a.vm.stack[2] == stop
+            &&& a.vm.fuel == old(h).fuel && a.heap.words() == old(h).heap@
+            &&& a.heap.free() == old(h).memory && a.heap.balanced()
+            &&& a.segment == *old(segment)
+            &&& expansion::sourced(old(segment), cursor) && expansion::sourced(old(segment), stop)
+        }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0 && old(h).fuel >= 15,
+        old(h).stack@ == seq![source, cursor.value, stop.value, 1u64],
+    ensures old(h).env(final(h)) && old(h).empty_added(final(h)) && final(segment).shaped(),
+        final(h).stack@.len() == 0 && final(h).fault == 0 && final(h).fuel + 15 == old(h).fuel,
+        forall |word: ReplayWord| #[trigger] expansion::sourced(old(segment), word)
+            ==> expansion::sourced(final(segment), word),
+        out.is_ok() ==> ({
+            let (table, eq, branch, view) = out.unwrap();
+            let (turns, answers, extended) = view@;
+            let a = w.last();
+            let b = turns.last();
+            let j = w.len()-1;
+            let v = extended.v;
+            let s = extended.seg;
+            &&& table == old(h).heap@.len()
+            &&& turns.len() == w.len()+8 && answers.len() == o.len()+8
+            &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, extended)
+            &&& extended.start == path.start && extended.budget == path.budget
+            &&& v.len() == turns.len() && s.len() == turns.len()
+            &&& v.take(w.len() as int) == path.v && s.take(w.len() as int) == path.seg
+            &&& v[j].call(fs, v[j+1]) && v[j+1].active.slots.take(4) == a.vm.stack
+            &&& v[j+2].heaps == path.v.last().heaps.push(v[j+2].heaps.last())
+            &&& path.v.last().heaps.last().added(&v[j+2].heaps.last(), Seq::empty())
+            &&& v.last().heaps == v[j+2].heaps && v.last().callers == v[j].callers.push(v[j].active)
+            &&& v[j+4].active.vm.frame.pc == 3 && v[j+4].active.slots[4] == expansion::lit(table)
+            &&& b.vm.fuel + 7 == v[j+4].active.vm.fuel && v[j+6].active.vm.stack == seq![cursor, stop]
+            &&& s[j+6] == *old(segment) && s.last() == *final(segment) && eq.1.0.value == 0
+            &&& crate::front_guard::ordinary_fields_head_record(a, s[j+7], *final(segment), eq, branch)
+            &&& RowTrace::ordinary_operation(fs, compiler@, v[j+6], v[j+7], s[j+6], s[j+7])
+            &&& RowTrace::ordinary_operation(fs, compiler@, v[j+7], v[j+8], s[j+7], s[j+8])
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: 9, base: 0, depth: 4 })
+            &&& b.slots.take(4) == a.vm.stack && b.slots[4] == expansion::lit(table)
+            &&& b.vm.fuel == final(h).fuel && b.files == a.files
+            &&& b.heap.balanced() && a.heap.text_effect(&b.heap, Seq::empty(), Ok(table as usize))
+            &&& crate::front_guard::ordinary_field_read_start(b, sites.fields)
+            &&& ordinary_field_read_receiver(final(h), final(segment), b, source, cursor, expansion::lit(1))
+            &&& p.at[26].live && q.at[9].live
+        }),
+{
+    let ghost a = w.last();
+    proof {
+        crate::front_guard::ordinary_zero_fields_code(fs, sites.parse, sites.line, sites.fields, sites.row);
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+        let before = path.v.last().heaps.last();
+        assert(before.active() == a.heap.active() && before.active() <= before.used() <= 32_000_000);
+    }
+    let (args, table, done, Ghost(states)) = binary::ordinary_fields_head_read(h,
+        Ghost((fs, compiler@, files, sites.parse, sites.fields, p, q)));
+    let ghost heap = {
+        let opened = states[1];
+        let bytes = Seq::<u8>::empty();
+        crate::buffer_rules::byte_units();
+        assert(opened.heap@[table as int]@ =~= Seq::new(bytes.len(), |i: int| bytes[i] as u64));
+        a.heap.ordinary_text_heap(opened.heap, opened.memory as usize, bytes)
+    };
+    let (Ghost(compared), equal, condition) = ordinary_record_line_compare(segment, cursor, stop);
+    let (seal, equal) = equal?;
+    let (branch_seal, branch_word) = condition.unwrap()?;
+    let eq = (seal, equal.unwrap());
+    let branch = (branch_seal, branch_word.unwrap());
+    let ghost steps = Seq::new(states.len(), |i: int| (states[i].stack@, states[i].fuel));
+    proof {
+        assert(args@ =~= values(a.vm.stack));
+        assert(!done && eq.1.0.value == 0 && steps[6].0 == seq![0u64]);
+        assert(crate::front_guard::ordinary_nonempty_fields_steps(a, steps));
+    }
+    let ghost result = crate::front_guard::ordinary_nonempty_fields_path(fs, compiler@,
+        sites.parse, sites.line, sites.fields, sites.row, w, o, path, args@, steps,
+        heap, compared, *segment, eq, branch);
+    Ok((table, eq, branch, Ghost(result)))
+}
+
 #[verifier::spinoff_prover]
 fn ordinary_observed_zero_fields(
     h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment,

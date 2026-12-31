@@ -87105,6 +87105,7 @@ pub(crate) use mode_launch::{
     ordinary_line_lf_code, ordinary_line_lf_finish, ordinary_line_head_path, ordinary_line_byte_path, ordinary_line_advance_path, ordinary_line_return_path, ordinary_line_bind_return, ordinary_line_limit_step, ordinary_line_waiting_caller, ordinary_line_keep_waiting, ordinary_zero_fields_code, ordinary_zero_fields_finish,
     ordinary_fields_return_site, ordinary_observed_fields_path,
     ordinary_zero_fields_machine, ordinary_zero_fields_observation, ordinary_zero_fields_path,
+    ordinary_nonempty_fields_machine, ordinary_nonempty_fields_steps, ordinary_fields_head_record, ordinary_nonempty_fields_path,
     ordinary_zero_fields_scan, ordinary_zero_fields_scan_at, ordinary_empty_skip_code, ordinary_empty_skip_path,
     ordinary_parse_advance_code, ordinary_parse_advance_path,
     ordinary_repeat_guard_path,

@@ -2209,7 +2209,108 @@ pub(super) fn ordinary_field_comment_read(
     (taken, Ghost(test))
 }
 
-// Consume the four already loaded arguments at parse PC25 on the same H.
+pub(super) open spec fn ordinary_fields_head_site(
+    site: (Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions),
+) -> bool {
+    let (fs, bytes, files, parse, fields, caller, child) = site;
+    &&& parse < fs.len() && fields < parse && procedure::valid_program(fs, PRIMITIVES@)
+    &&& 26 < fs[parse as int].code@.len() && fs[parse as int].code@[25].kind == Kind::Call(fields)
+    &&& fs[fields as int].args == 4 && fs[fields as int].slots == 7
+    &&& caller.located(fs, bytes, parse, files) && caller.at[25].live
+    &&& child.located(fs, bytes, fields, files)
+    &&& ({
+        let c = fs[fields as int].code@;
+        &&& c.len() == 85 && c[0].kind == Kind::Op(12)
+        &&& c[1].kind == Kind::Local(crate::control::Local::Set(4)) && c[2].kind == Kind::Loop
+        &&& c[3].kind == Kind::Local(crate::control::Local::Get(1))
+        &&& c[4].kind == Kind::Local(crate::control::Local::Get(2))
+        &&& c[5].kind == Kind::Op(10) && c[6].kind == Kind::If(9)
+    })
+}
+
+// Run the common fields prologue and first comparison on the caller's H.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_fields_head_read(
+    h: &mut H,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions)>,
+) -> (out: ([u64; 4], u64, bool, Ghost<Seq<H>>))
+    requires ordinary_fields_head_site(site),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@.len() == 4 && old(h).fuel >= 15,
+        1 <= old(h).heap@.len() <= crate::buffer_rules::HANDLE_LIMIT,
+    ensures ({
+        let (args, table, done, view) = out;
+        let s = view@;
+        let fuel = old(h).fuel;
+        let equal = if args@[1] == args@[2] { 1u64 } else { 0u64 };
+        &&& args@ == old(h).stack@ && table == old(h).heap@.len() && done == (args@[1] == args@[2])
+        &&& s.len() == 8 && s[7] == *final(h)
+        &&& s[0].stack@.len() == 0 && s[0].fuel + 4 == fuel
+        &&& s[1].stack@ == seq![table] && s[1].fuel + 6 == fuel
+        &&& s[2].stack@.len() == 0 && s[2].fuel + 7 == fuel
+        &&& s[3].stack@.len() == 0 && s[3].fuel + 8 == fuel
+        &&& s[4].stack@ == seq![args@[1]] && s[4].fuel + 9 == fuel
+        &&& s[5].stack@ == seq![args@[1], args@[2]] && s[5].fuel + 10 == fuel
+        &&& s[6].stack@ == seq![equal] && s[6].fuel + 14 == fuel
+        &&& physical_binary(10, s[5].stack@, s[5].fuel, s[6].stack@, s[6].fuel, s[6].fault)
+        &&& final(h).stack@.len() == 0 && final(h).fuel + 15 == fuel && final(h).fault == 0
+        &&& old(h).env(final(h)) && old(h).empty_added(final(h))
+        &&& old(h).env(&s[1]) && old(h).empty_added(&s[1]) && s[1].heap@ == final(h).heap@
+        &&& site.5.at[26].live && site.5.emit[25] && site.6.at[0].live
+        &&& site.6.at[7].live && site.6.at[9].live
+    }),
+{
+    proof {
+        let (fs, bytes, files, parse, fields, caller, child) = site;
+        render::flow::follow(caller, fs, bytes, files, parse, 25, 26);
+        render::flow::emitted(caller, fs, bytes, files, parse, 25);
+        ordinary_guard_statement(caller, fs, bytes, files, parse, 25);
+        render::entry_step(child, fs, bytes, files, fields, h.stack@, 4, 0);
+        render::entry_step(child, fs, bytes, files, fields, h.stack@, 4, 1);
+        render::entry_step(child, fs, bytes, files, fields, h.stack@, 4, 2);
+        render::entry_step(child, fs, bytes, files, fields, h.stack@, 4, 3);
+        assert(child.at[0].live);
+        render::flow::follow(child, fs, bytes, files, fields, 0, 1);
+        render::flow::follow(child, fs, bytes, files, fields, 1, 2);
+        render::flow::follow(child, fs, bytes, files, fields, 2, 3);
+        render::flow::follow(child, fs, bytes, files, fields, 3, 4);
+        render::flow::follow(child, fs, bytes, files, fields, 4, 5);
+        render::flow::follow(child, fs, bytes, files, fields, 5, 6);
+        render::flow::follow(child, fs, bytes, files, fields, 6, 7);
+        render::flow::follow(child, fs, bytes, files, fields, 6, 9);
+        assert forall |pc: int| 0 <= pc <= 6 implies #[trigger] child.emit[pc] by {
+            assert(child.at[pc].live);
+            render::flow::emitted(child, fs, bytes, files, fields, pc);
+            ordinary_guard_statement(child, fs, bytes, files, fields, pc);
+        }
+    }
+    let comments = h.take();
+    let stop = h.take();
+    let start = h.take();
+    let source = h.take();
+    let ghost entered = *h;
+    proof {
+        crate::buffer_rules::replay_limits();
+        assert(h.admissible());
+    }
+    let _ = h.op(12);
+    let ghost opened = *h;
+    let table = h.take();
+    let ghost saved = *h;
+    let _ = h.tick();
+    let ghost looped = *h;
+    let _ = h.p(start);
+    let ghost first = *h;
+    let _ = h.p(stop);
+    let ghost second = *h;
+    let _ = h.op(10);
+    let ghost equal = *h;
+    let done = h.take() != 0;
+    let ghost states = seq![entered, opened, saved, looped, first, second, equal, *h];
+    ([source, start, stop, comments], table, done, Ghost(states))
+}
+
+// The empty field call continues from the same guard through its original return.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_zero_fields_read_at(
     h: &mut H, source: u64, cursor: u64, end: u64,
@@ -2255,57 +2356,20 @@ pub(super) fn ordinary_zero_fields_read_at(
         &&& site.5.at[26].live && site.5.emit[25] && site.6.at[0].live
     }),
 {
+    let (_, table, done, Ghost(head)) = ordinary_fields_head_read(h, Ghost(site));
     proof {
         let (fs, bytes, files, parse, fields, caller, child) = site;
-        render::flow::follow(caller, fs, bytes, files, parse, 25, 26);
-        render::flow::emitted(caller, fs, bytes, files, parse, 25);
-        ordinary_guard_statement(caller, fs, bytes, files, parse, 25);
-        render::entry_step(child, fs, bytes, files, fields, h.stack@, 4, 0);
-        render::entry_step(child, fs, bytes, files, fields, h.stack@, 4, 1);
-        render::entry_step(child, fs, bytes, files, fields, h.stack@, 4, 2);
-        render::entry_step(child, fs, bytes, files, fields, h.stack@, 4, 3);
-        assert(child.at[0].live);
-        render::flow::follow(child, fs, bytes, files, fields, 0, 1);
-        render::flow::follow(child, fs, bytes, files, fields, 1, 2);
-        render::flow::follow(child, fs, bytes, files, fields, 2, 3);
-        render::flow::follow(child, fs, bytes, files, fields, 3, 4);
-        render::flow::follow(child, fs, bytes, files, fields, 4, 5);
-        render::flow::follow(child, fs, bytes, files, fields, 5, 6);
-        render::flow::follow(child, fs, bytes, files, fields, 6, 7);
+        assert(done);
         render::flow::follow(child, fs, bytes, files, fields, 7, 83);
         render::flow::follow(child, fs, bytes, files, fields, 83, 84);
-        assert forall |pc: int| 0 <= pc <= 7 || 83 <= pc <= 84 implies #[trigger] child.emit[pc] by {
+        assert forall |pc: int| pc == 7 || 83 <= pc <= 84 implies #[trigger] child.emit[pc] by {
             assert(child.at[pc].live);
             render::flow::emitted(child, fs, bytes, files, fields, pc);
             ordinary_guard_statement(child, fs, bytes, files, fields, pc);
         }
     }
-    let _comments = h.take();
-    let stop = h.take();
-    let start = h.take();
-    let _source = h.take();
-    let ghost entered = *h;
-    proof {
-        crate::buffer_rules::replay_limits();
-        assert(h.admissible());
-    }
-    let _ = h.op(12);
-    let ghost opened = *h;
-    let table = h.take();
-    let ghost saved = *h;
-    let _ = h.tick();
-    let ghost looped = *h;
-    let _ = h.p(start);
-    let ghost first = *h;
-    let _ = h.p(stop);
-    let ghost second = *h;
-    let _ = h.op(10);
-    let ghost equal = *h;
-    let done = h.take();
-    let ghost tested = *h;
-    proof { assert(done == 1); }
     let _ = h.p(table);
-    let ghost states = seq![entered, opened, saved, looped, first, second, equal, tested, tested, *h];
+    let ghost states = head.push(head[7]).push(*h);
     (table, Ghost(states))
 }
 
