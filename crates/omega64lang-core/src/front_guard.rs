@@ -45710,15 +45710,15 @@ impl RowTrace {
         assert(self.points[0] == v[120]);
     }
 
-    // From the last block's start through eval, parse_row consists only
-    // of data instructions. Establish the function and PC before using
-    // the global operation at that offset, including when two rows agree.
+    // The last write block consists only of data instructions. Establish
+    // the function and PC on the observed edge, even if two rows agree.
     #[verifier::spinoff_prover]
     proof fn ordinary_store_pc(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,row:usize,i:int,h:int)
         requires vm_prefix(fs,bytes,v), parse_write_code(fs,row),
-            0 <= i && 0 <= h <= 20 && i+h < v.len(),
+            0 <= i && 0 <= h < 28 && i+h < v.len(),
             v[i].active.id == row, v[i].active.vm.frame.pc == 228,
         ensures v[i+h].active.id == row, v[i+h].active.vm.frame.pc == 228+h,
+            v[i+h].callers == v[i].callers,
             v[i+h].active.kind(fs) == ROW_STORES@[9+h],
         decreases h,
     {
@@ -45727,7 +45727,7 @@ impl RowTrace {
             let j = i+h-1;
             let a = v[j];
             let op = ROW_STORES@[8+h];
-            assert(matches!(op,Kind::Local(_) | Kind::Op(0 | 15 | 16)));
+            assert(matches!(op,Kind::Local(_) | Kind::Op(0 | 15 | 16 | 25)));
             Self::launch_vm_step(fs,bytes,v,j);
             a.launch_vm_data(fs,bytes,v[j+1]);
         }
@@ -45919,8 +45919,6 @@ impl RowTrace {
                 let tail = rows[k].finish+28;
                 &&& 0 <= entry <= tail && tail+1 < back && back+1 <= self.ready.len()
                 &&& Self::ordinary_shallower(v,120+entry).index_of_first(true) == Some(back-entry)
-                &&& self.points[tail].active.id == row && self.points[tail].active.vm.frame.pc == 256
-                &&& self.points[tail].callers.len() == self.points[entry].callers.len()
                 &&& self.points[back].active.kind(fs) == Kind::Op(22)
             }),
         ensures ({
@@ -45931,12 +45929,29 @@ impl RowTrace {
         }),
     {
         let n = 12*(k+1);
+        let entry = rows[k].load+6;
         let tail = rows[k].finish+28;
         self.ordinary_store_prefix(fs,bytes,v,t,row,rows,c,s,nodes,obs,views,k+1);
-        self.parse_write_prefix(fs,bytes,t,row,rows,c,s,nodes,obs,views,n as nat);
+        assert(self.ordinary_read_sites(fs,t,row,rows,k));
+        assert(self.parse_write_positions(fs,t,rows,k));
+        assert(self.parse_write_extent(fs,rows[k]));
+        assert(self.parse_write_caller(t,row,rows[k],c[11*k+10]));
+        assert(self.points[rows[k].finish].callers.len() == self.points[entry].callers.len());
+        self.parse_write_prefix(fs,bytes,t,row,rows,c,s,nodes,obs,views,(n-1) as nat);
         assert((n-1)/12 == k && (n-1)%12 == 11);
+        assert(self.parse_write_bound(row,t,rows[k],c,k));
+        let finish = 120+rows[k].finish;
+        assert(v[finish] == self.points[rows[k].finish]);
+        Self::ordinary_store_pc(fs,bytes,v,row,finish,27);
+        let i = finish+27;
+        assert(v[i].active.kind(fs) == Kind::Op(16));
+        Self::launch_vm_step(fs,bytes,v,i);
+        v.index(i).launch_vm_data(fs,bytes,v[i+1]);
+        assert(v[i+1] == self.points[tail]);
+        assert(self.points[tail].callers == self.points[rows[k].finish].callers);
+        self.parse_write_prefix(fs,bytes,t,row,rows,c,s,nodes,obs,views,n as nat);
         assert(parse_write_end(rows,n) == tail);
-        self.ordinary_row_write_commit_tail(fs,bytes,v,t,row,rows[k].load+6,tail,back);
+        self.ordinary_row_write_commit_tail(fs,bytes,v,t,row,entry,tail,back);
         self.parse_write_skip(fs,t,tail,back+1);
         assert(c.len() == 11*rows.len());
         self.parse_prefix(fs,bytes,t,c,(back+1) as nat);
