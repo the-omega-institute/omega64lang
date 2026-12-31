@@ -6686,6 +6686,9 @@ pub(crate) proof fn ordinary_loaded_launch_path(
         &&& v[120].active.vm == w[120].vm && v[120].active.slots == w[120].slots
         &&& path.seg.len() == v.len() && v[120].heaps.len() > 0 && v[120].heaps.last().valid()
         &&& v[120].heaps.last().words() == w[120].heap.words()
+        &&& token_bytes(&v[120].heaps.last(), 1, source)
+        &&& w[120].slots[0] == expansion::lit(1) && w[120].slots[1] == expansion::lit(7)
+        &&& w[120].heap.words()[42]@.len() == 0
         &&& crate::mode_heap::covered(&v[120].heaps.last(), &w[120].heap)
         &&& v[120].heaps.last().used() <= source.len() + table.len() + 9*120
         &&& v[120].heaps.last().used() + 64 <= quota()
@@ -6720,6 +6723,17 @@ pub(crate) proof fn ordinary_loaded_launch_path(
     reveal(mode_zero_parse_prefix);
     assert(out.0.v.last() == out.0.v[120]);
     assert(RenderParse::ordinary_parse_result(out.0.v, parse));
+    let v = out.0.v;
+    let scan = out.2;
+    reveal(ParseLines::ordinary_parse_at);
+    assert(scan.entry == v[119] && scan.request == v[115]);
+    assert(v[115].active.vm.stack == seq![arg(1), arg(6), arg(7), arg(41)]);
+    let before = v[119].heaps.last();
+    let after = v[120].heaps.last();
+    assert(token_bytes(&before, 1, source));
+    assert(before.added(&after, seq![]));
+    assert(after.words()[1] == before.words()[1]);
+    assert(v[0].heaps.last().words().len() == 6);
     out
 }
 
@@ -7123,6 +7137,7 @@ pub(crate) proof fn ordinary_parse_init(
         &&& g == (ModeMachine { vm: g.vm, slots: e.slots.update(7, e.vm.stack.last()), ..e })
         &&& g.vm.frame == (crate::control::ReplayFrame { pc: 4, ..a.vm.frame })
         &&& values(g.vm.stack) == finished.0 && g.vm.fuel == finished.1 && g.vm.fuel == 499999795
+        &&& g.slots == a.slots.update(2, expansion::lit(output)).update(7, expansion::lit(index))
         &&& g.slots[2].value == output && g.slots[7].value == index
         &&& g.heap == heap && g.callers == a.callers && g.segment == a.segment && g.files == a.files
         &&& q == g.launch_point(q.heaps) && q.heaps == heaps.push(q.heaps.last())
@@ -7142,6 +7157,7 @@ pub(crate) proof fn ordinary_parse_init(
     let (d, exit) = ordinary_parse_init_copy(fs, bytes, c, heaps, start, end, copied.1 as usize, heap);
     let (e, _) = ordinary_parse_resume(fs, bytes, d, exit.heaps, b);
     let (g, q) = ordinary_parse_init_store(fs, bytes, e, exit.heaps, 7, finished.1 as usize);
+    assert(g.slots =~= a.slots.update(2, expansion::lit(output)).update(7, expansion::lit(index)));
     let (turns, answers) = ordinary_launch_tail_extend(fs, bytes, turns, answers, c);
     let (turns, answers) = ordinary_launch_tail_extend(fs, bytes, turns, answers, d);
     let (turns, answers) = ordinary_launch_tail_extend(fs, bytes, turns, answers, e);
@@ -13213,6 +13229,7 @@ pub(crate) proof fn ordinary_repeat_guard_path(
         &&& b.active.id == parse && b.active.vm.frame.pc == (if at_end { 43usize } else { 13usize })
         &&& b.active.vm.fuel + 18 == w[j].vm.fuel && b.active.vm.stack.len() == 0
         &&& b.active.slots == w[j].slots && b.heaps.last().words() == w[j].heap.words()
+        &&& b.heaps.last().used() <= path.v.last().heaps.last().used()
         &&& extended.seg.last() == w[j+11].segment
         &&& t == (ModeMachine { vm: t.vm, segment: w[j+11].segment, ..w[j] })
         &&& t.vm.frame == (crate::control::ReplayFrame { pc: if at_end {43} else {13}, ..w[j].vm.frame })

@@ -2233,7 +2233,7 @@ where
             &&& path.v[120].active.id == sites.parse && path.v[120].active.vm == turns[120].vm
             &&& path.v[120].active.vm.frame.pc == 1 && path.v[120].active.slots == turns[120].slots
             &&& path.v[120].heaps.last().words() == final(h).heap@ && path.seg[120] == segment
-            &&& ordinary_parse_ready(program@, compiler@, sites.parse, turns, path)
+            &&& ordinary_parse_ready(program@, compiler@, sites.parse, turns, path, native_read_bytes(source))
         }),
 {
     hide(native_entry_sources);
@@ -2327,7 +2327,7 @@ where
 
 spec fn ordinary_parse_ready(
     fs: Seq<procedure::Function>, bytes: Seq<u8>, parse: usize,
-    turns: Seq<ModeMachine>, path: crate::front_guard::DrivePath,
+    turns: Seq<ModeMachine>, path: crate::front_guard::DrivePath, source: Seq<u8>,
 ) -> bool {
     let a = turns[120];
     let heaps = path.v[120].heaps;
@@ -2336,9 +2336,11 @@ spec fn ordinary_parse_ready(
     &&& a.id == parse && parse < fs.len() && procedure::valid_program(fs, procedure::PRIMITIVES@)
     &&& a.vm.frame == (crate::control::ReplayFrame { pc: 1, base: 0, depth: 3 })
     &&& a.vm.stack == seq![expansion::lit(42)] && a.slots.len() == 8
-    &&& a.slots[0].value == 1 && a.slots[3] == expansion::lit(0) && a.slots[4] == expansion::lit(0)
+    &&& a.slots[0] == expansion::lit(1) && a.slots[1] == expansion::lit(7)
+    &&& a.slots[3] == expansion::lit(0) && a.slots[4] == expansion::lit(0)
     &&& a.heap.kind() == 0 && a.heap.valid() && a.heap.balanced() && a.heap.size() == 43
     &&& heaps.len() > 0 && heaps.last().valid() && crate::mode_heap::covered(&heaps.last(), &a.heap)
+    &&& crate::front_guard::token_bytes(&heaps.last(), 1, source) && a.heap.words()[42]@.len() == 0
     &&& heaps.last().used() + 64 <= 32_000_000
     &&& heaps.last().used() <= ordinary_initial_replay_charge()
     &&& a.heap.active() + 64 <= 32_000_000 && a.heap.free() >= 512
@@ -2357,16 +2359,18 @@ proof fn ordinary_parse_setup_capacity(
         turns[120].id == parse && parse < fs.len() && procedure::valid_program(fs, procedure::PRIMITIVES@),
         turns[120].vm.frame == (crate::control::ReplayFrame { pc: 1, base: 0, depth: 3 }),
         turns[120].vm.stack == seq![expansion::lit(42)] && turns[120].slots.len() == 8,
-        turns[120].slots[0].value == 1 && turns[120].slots[3] == expansion::lit(0)
-            && turns[120].slots[4] == expansion::lit(0),
+        turns[120].slots[0] == expansion::lit(1) && turns[120].slots[1] == expansion::lit(7)
+            && turns[120].slots[3] == expansion::lit(0) && turns[120].slots[4] == expansion::lit(0),
         turns[120].heap.kind() == 0 && turns[120].heap.balanced() && turns[120].heap.size() == 43,
         path.v[120].heaps.len() > 0 && path.v[120].heaps.last().valid(),
         path.v[120].heaps.last().words() == turns[120].heap.words(),
+        crate::front_guard::token_bytes(&path.v[120].heaps.last(), 1, source),
+        turns[120].heap.words()[42]@.len() == 0,
         turns[120].heap.valid() && crate::mode_heap::covered(&path.v[120].heaps.last(), &turns[120].heap),
         path.v[120].heaps.last().used() + 64 <= 32_000_000,
         path.v[120].heaps.last().used() <= source.len() + table.len() + 9*120,
         source.len() <= 524288 && table.len() <= 524288,
-    ensures ordinary_parse_ready(fs, bytes, parse, turns, path),
+    ensures ordinary_parse_ready(fs, bytes, parse, turns, path, source),
 {
     reveal(ordinary_parse_ready);
     let physical = turns[120].heap;
@@ -2374,6 +2378,41 @@ proof fn ordinary_parse_setup_capacity(
     crate::buffer_rules::byte_units();
     assert(physical.words() == replay.words());
     assert(physical.active() == replay.active());
+}
+
+type NativeOrdinaryInitialized = (crate::scalar_closure::ReplaySegment, [u64; 2],
+    Ghost<(OrdinaryLineTrace, render::Positions)>);
+
+#[verifier::opaque]
+spec fn ordinary_native_initialized(
+    fs: Seq<procedure::Function>, bytes: Seq<u8>, files: render::Output, root: crate::procedure::ReplayStart,
+    parse: usize, input: Seq<u8>, h: &H, initialized: NativeOrdinaryInitialized,
+) -> bool {
+    let (segment, handles, view) = initialized;
+    let ((turns, answers, path), p) = view@;
+    let a = turns[125];
+    &&& procedure::valid_program(fs, procedure::PRIMITIVES@) && fs[parse as int].code@.len() <= usize::MAX
+    &&& segment == a.segment && segment.shaped() && segment.nodes().len() == 16
+    &&& handles@ == seq![42u64, 43u64]
+    &&& turns.len() == 126 && answers.len() == 125
+    &&& crate::front_guard::ordinary_after_second_mode(fs, bytes, turns, answers, 5, 125)
+    &&& crate::front_guard::mode_zero_parse_prefix(fs, bytes, turns, path)
+    &&& path.start == root && path.budget == 500_000_000
+    &&& path.v.len() == 126 && path.seg.len() == 126
+    &&& RowTrace::ordinary_shallower(path.v, 122).index_of_first(true) == Some(2)
+    &&& a.id == parse && a.vm.frame == (crate::control::ReplayFrame { pc: 4, base: 0, depth: 3 })
+    &&& a.vm.stack.len() == 0
+    &&& a.slots[2] == expansion::lit(handles[0]) && a.slots[7] == expansion::lit(handles[1])
+    &&& a.slots.len() == 8 && a.slots[0] == expansion::lit(1) && a.slots[1] == expansion::lit(7)
+    &&& a.slots[3] == expansion::lit(0) && a.slots[4] == expansion::lit(0)
+    &&& a.heap.words() == h.heap@ && a.heap.free() == h.memory
+    &&& a.heap.kind() == 0 && a.heap.valid() && a.heap.balanced() && a.heap.size() == 44
+    &&& path.v.last().heaps.last().used() <= ordinary_initial_replay_charge()+64
+    &&& crate::front_guard::token_bytes(&path.v.last().heaps.last(), 1, input)
+    &&& a.heap.words()[42]@.len() == 0 && input.len() <= 524288
+    &&& render::indexed(fs, bytes, files) && p.located(fs, bytes, parse, files) && p.at[4].live
+    &&& h.mode == 0 && h.table == 0 && h.fault == 0
+    &&& a.vm.fuel == h.fuel && h.fuel == 499999795 && h.stack@.len() == 0
 }
 
 // Continue the admitted launch on its original receiver and path.
@@ -2386,8 +2425,7 @@ fn native_ordinary_parse_setup<'a, E, A, P>(
     Ghost(seal): Ghost<Option<crate::scalar_closure::Seal>>,
     Ghost(witness): Ghost<crate::front_guard::DrivePath>, Ghost(target): Ghost<usize>,
     Ghost(sites): Ghost<OrdinaryParseSites>,
-) -> (out: Option<(crate::scalar_closure::ReplaySegment, [u64; 2],
-    Ghost<(Seq<ModeMachine>, Seq<crate::front_guard::ModeAnswer>, crate::front_guard::DrivePath)>)>)
+) -> (out: Option<NativeOrdinaryInitialized>)
 where
     A: FnOnce(&'a [u8], (usize, usize), &[crate::audit_rules::RuntimeMark]) -> Result<[String; 14], E>,
     P: FnOnce() -> Result<(String, String), E>,
@@ -2414,30 +2452,11 @@ where
             &&& final(h).heap@.len() == if !source.is_some() { 1nat }
                 else if !table.is_some() { 2nat } else { 3nat }
         }),
-        out.is_some() ==> ({
-            let (segment, handles, view) = out.unwrap();
-            let (turns, answers, path) = view@;
-            let a = turns[125];
-            &&& segment == a.segment && segment.shaped() && segment.nodes().len() == 16
-            &&& handles@ == seq![42u64, 43u64]
-            &&& turns.len() == 126 && answers.len() == 125
-            &&& crate::front_guard::ordinary_after_second_mode(program@, compiler@, turns, answers, 5, 125)
-            &&& crate::front_guard::mode_zero_parse_prefix(program@, compiler@, turns, path)
-            &&& path.start == root && path.budget == 500_000_000
-            &&& path.v.len() == 126 && path.seg.len() == 126
-            &&& RowTrace::ordinary_shallower(path.v, 122).index_of_first(true) == Some(2)
-            &&& a.id == parse && a.vm.frame == (crate::control::ReplayFrame { pc: 4, base: 0, depth: 3 })
-            &&& a.slots[2].value == handles[0] && a.slots[7].value == handles[1]
-            &&& a.slots.len() == 8 && a.slots[0].value == 1
-            &&& a.slots[3] == expansion::lit(0) && a.slots[4] == expansion::lit(0)
-            &&& a.heap.words() == final(h).heap@ && a.heap.free() == final(h).memory
-            &&& a.heap.kind() == 0 && a.heap.valid() && a.heap.balanced() && a.heap.size() == 44
-            &&& path.v.last().heaps.last().used() <= ordinary_initial_replay_charge()+64
-            &&& final(h).mode == 0 && final(h).table == 0 && final(h).fault == 0
-            &&& a.vm.fuel == final(h).fuel && final(h).fuel == 499999795 && final(h).stack@.len() == 0
-        }),
+        out.is_some() ==> ordinary_native_initialized(program@, compiler@,
+            render::Output { rust: rust.skip(split as int), nodes }, root, parse, native_read_bytes(source), final(h), out.unwrap()),
 {
     hide(ordinary_parse_ready);
+    reveal(ordinary_native_initialized);
     let launched = native_ordinary_entry_model::<E, A, P>(h, argv, source, table, compiler, program, root,
         Ghost(rust), Ghost(split), Ghost(nodes), Ghost(approve), Ghost(project), Ghost(end),
         Ghost(seal), Ghost(witness), Ghost(target), Ghost(sites));
@@ -2463,7 +2482,136 @@ where
     let (handles, Ghost(view)) = ordinary_parse_init_model(h, program, compiler, parse,
         Ghost(files), Ghost(p), Ghost(sites.line), Ghost(sites.fields), Ghost(sites.row),
         Ghost(turns), Ghost(answers), Ghost(path));
-    Some((segment, handles, Ghost(view)))
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(program@, compiler@, view.0, view.2);
+        let before = path.v.last().heaps.last();
+        let after = view.2.v.last().heaps.last();
+        assert(before.words()[1] == after.words()[1]);
+        assert(crate::front_guard::token_bytes(&after, 1, native_read_bytes(source)));
+    }
+    Some((segment, handles, Ghost((view, p))))
+}
+
+type NativeOrdinaryGuarded = (crate::scalar_closure::ReplaySegment, [u64; 2], bool,
+    Ghost<(OrdinaryLineTrace, render::Positions)>);
+
+#[verifier::opaque]
+spec fn ordinary_native_guarded(
+    fs: Seq<procedure::Function>, bytes: Seq<u8>, files: render::Output, root: crate::procedure::ReplayStart,
+    parse: usize, input: Seq<u8>, h: &H, guarded: NativeOrdinaryGuarded,
+) -> bool {
+    let (segment, handles, at_end, view) = guarded;
+    let ((turns, answers, path), p) = view@;
+    let a = turns.last();
+    &&& input.len() <= 524288 && at_end == (input.len() == 0)
+    &&& render::indexed(fs, bytes, files) && p.located(fs, bytes, parse, files)
+    &&& (if at_end { p.at[43].live } else { p.at[13].live })
+    &&& segment == a.segment && segment.shaped() && segment.nodes().len() == 32
+    &&& handles@ == seq![42u64, 43u64]
+    &&& turns.len() == (if at_end { 138nat } else { 137nat }) && answers.len()+1 == turns.len()
+    &&& crate::front_guard::ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+    &&& crate::front_guard::mode_zero_parse_prefix(fs, bytes, turns, path)
+    &&& path.start == root && path.budget == 500_000_000 && path.v.len() == turns.len() && path.seg.len() == turns.len()
+    &&& a.id == parse && a.vm.frame == (crate::control::ReplayFrame {
+        pc: if at_end { 43 } else { 13 }, base: 0, depth: 3 })
+    &&& a.slots.len() == 8 && a.slots[0] == expansion::lit(1) && a.slots[1] == expansion::lit(7)
+    &&& a.slots[2] == expansion::lit(handles[0]) && a.slots[7] == expansion::lit(handles[1])
+    &&& a.slots[3] == expansion::lit(0) && a.slots[4] == expansion::lit(0)
+    &&& a.heap.words() == h.heap@ && a.heap.free() == h.memory
+    &&& a.heap.kind() == 0 && a.heap.valid() && a.heap.balanced() && a.heap.size() == 44
+    &&& crate::front_guard::token_bytes(&path.v.last().heaps.last(), 1, input)
+    &&& path.v.last().heaps.last().used() <= ordinary_initial_replay_charge()+64
+    &&& a.heap.words()[42]@.len() == 0
+    &&& h.mode == 0 && h.table == 0 && h.fault == 0
+    &&& a.vm.fuel == h.fuel && h.fuel == 499999777 && h.stack@.len() == 0
+}
+
+// Execute the same loop guard for both empty and nonempty loaded source.
+#[verifier::spinoff_prover]
+fn ordinary_guard_initialized_parser(
+    h: &mut H, initialized: NativeOrdinaryInitialized, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(root): Ghost<crate::procedure::ReplayStart>, Ghost(sites): Ghost<OrdinaryParseSites>,
+    Ghost(input): Ghost<Seq<u8>>,
+) -> (out: Result<NativeOrdinaryGuarded, crate::scalar_closure::SealFault>)
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        ordinary_native_initialized(fs, compiler@, files, root, sites.parse, input, old(h), initialized),
+    ensures out.is_ok(), ordinary_native_guarded(fs, compiler@, files, root, sites.parse, input, final(h), out.unwrap()),
+{
+    reveal(ordinary_native_initialized);
+    reveal(ordinary_native_guarded);
+    let (mut segment, handles, Ghost(view)) = initialized;
+    let ghost ((turns, answers, path), p) = view;
+    proof {
+        let a = turns.last();
+        assert(a == turns[125] && a.heap.handle(1));
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, turns, path);
+        assert(h.heap@[1]@.len() == input.len());
+        crate::audit_rules::k5_row_limit();
+        assert(segment.nodes().len()+16 <= crate::audit_rules::K5_ROWS);
+    }
+    let (at_end, Ghost(guarded)) = ordinary_repeat_guard_model(h, &mut segment, crate::control::literal(0),
+        compiler, Ghost(fs), Ghost(files), Ghost(p), Ghost(sites), Ghost(turns), Ghost(answers), Ghost(path))?;
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, guarded.0, guarded.2);
+        assert(crate::front_guard::token_bytes(&guarded.2.v.last().heaps.last(), 1, input));
+        assert(guarded.0.last() == guarded.0[guarded.0.len()-1]);
+    }
+    Ok((segment, handles, at_end, Ghost((guarded, p))))
+}
+
+// Continue the admitted startup through the first actual parser guard.
+#[verifier::spinoff_prover]
+fn native_ordinary_parse_guarded_entry<'a, E, A, P>(
+    h: &mut H, argv: &[String], source: NativeRead, table: NativeRead, compiler: &[u8],
+    program: &[procedure::Function], root: crate::procedure::ReplayStart, parse: usize,
+    Ghost(rust): Ghost<Seq<u8>>, Ghost(split): Ghost<usize>, Ghost(nodes): Ghost<Seq<u8>>,
+    Ghost(approve): Ghost<A>, Ghost(project): Ghost<P>, Ghost(end): Ghost<crate::procedure::ReplayStart>,
+    Ghost(seal): Ghost<Option<crate::scalar_closure::Seal>>,
+    Ghost(witness): Ghost<crate::front_guard::DrivePath>, Ghost(target): Ghost<usize>,
+    Ghost(sites): Ghost<OrdinaryParseSites>,
+) -> (out: Result<Option<NativeOrdinaryGuarded>, crate::scalar_closure::SealFault>)
+where
+    A: FnOnce(&'a [u8], (usize, usize), &[crate::audit_rules::RuntimeMark]) -> Result<[String; 14], E>,
+    P: FnOnce() -> Result<(String, String), E>,
+    requires old(h).launch_initial(), native_ordinary_reads(argv@, source, table),
+        program@.len() <= usize::MAX, target == root.id, split <= rust.len(),
+        exists |run: render::RuntimeRun| #[trigger] render::runtime_prepared(rust.take(split as int), run, approve, project)
+            && run.start <= split && rust.subrange(run.start as int, split as int) == run.bytes@,
+        render::audited(program@, compiler@, rust, split, nodes, 500_000_000, end, seal),
+        crate::front_guard::drive_delivered(witness, &end, program@, compiler@, seal),
+        witness.budget == 500_000_000 && witness.start == root,
+        render::root_outcome(program@, compiler@, render::Output { rust: rust.skip(split as int), nodes },
+            witness, end, Ok(seal)),
+        crate::front_guard::main_render_code(program@, compiler@, end.id, sites.names, sites.renderer),
+        crate::front_guard::render_rows(program@, sites.parse, sites.renderer, sites.parent, sites.caller_pc),
+        crate::front_guard::field_sites(program@, sites.parse, sites.line, sites.fields, sites.row),
+        parse == sites.parse && crate::front_guard::lookup_index(program@, compiler@, parse),
+    ensures native_entry_sources(rust, split, approve, project),
+        out.is_ok(),
+        out.unwrap().is_some() == (native_ordinary_status(source, table) == 0),
+        out.unwrap().is_none() ==> ({
+            &&& final(h).fault == native_ordinary_status(source, table)
+            &&& final(h).mode == 0 && final(h).stack@.len() == 0
+            &&& final(h).heap@.len() == if !source.is_some() { 1nat }
+                else if !table.is_some() { 2nat } else { 3nat }
+        }),
+        out.unwrap().is_some() ==> ordinary_native_guarded(program@, compiler@,
+            render::Output { rust: rust.skip(split as int), nodes }, root, parse, native_read_bytes(source),
+            final(h), out.unwrap().unwrap()),
+{
+    hide(native_entry_sources);
+    let ghost initial = root;
+    let initialized = native_ordinary_parse_setup::<E, A, P>(h, argv, source, table, compiler, program, root, parse,
+        Ghost(rust), Ghost(split), Ghost(nodes), Ghost(approve), Ghost(project), Ghost(end),
+        Ghost(seal), Ghost(witness), Ghost(target), Ghost(sites));
+    let Some(initialized) = initialized else {
+        return Ok(None);
+    };
+    let ghost files = render::Output { rust: rust.skip(split as int), nodes };
+    let guarded = ordinary_guard_initialized_parser(h, initialized, compiler, Ghost(program@), Ghost(files),
+        Ghost(initial), Ghost(sites), Ghost(native_read_bytes(source)))?;
+    Ok(Some(guarded))
 }
 
 // Extend the modeled second mode read with both original receipts.
@@ -3435,12 +3583,16 @@ fn ordinary_parse_init_model(
         &&& crate::front_guard::mode_zero_parse_prefix(program@, compiler@, turns, extended)
         &&& RowTrace::ordinary_shallower(extended.v, 122).index_of_first(true) == Some(2)
         &&& a.id == parse && a.vm.frame == (crate::control::ReplayFrame { pc: 4, base: 0, depth: 3 })
+        &&& a.vm.stack.len() == 0
         &&& a.slots[2].value == handles[0] && a.slots[7].value == handles[1]
+        &&& a.slots == w[120].slots.update(2, expansion::lit(handles[0])).update(7, expansion::lit(handles[1]))
         &&& a.slots.len() == 8 && a.slots[0].value == 1
         &&& a.slots[3] == expansion::lit(0) && a.slots[4] == expansion::lit(0)
         &&& a.segment == w[120].segment && a.callers == w[120].callers
         &&& a.heap.words() == final(h).heap@ && a.heap.free() == final(h).memory
         &&& a.heap.kind() == 0 && a.heap.valid() && a.heap.balanced() && a.heap.size() == 44
+        &&& forall |i: int| 0 <= i < 43 ==> #[trigger] final(h).heap@[i] == old(h).heap@[i]
+        &&& p.at[4].live
         &&& extended.v.last().heaps.last().used() == path.v.last().heaps.last().used()+64
         &&& final(h).mode == 0 && final(h).table == 0
         &&& a.vm.fuel == final(h).fuel && final(h).fuel == 499999795
@@ -3877,6 +4029,7 @@ fn ordinary_repeat_guard_model(
             &&& b.active.id == sites.parse && b.active.vm.frame.pc == (if at_end { 43usize } else { 13usize })
             &&& b.active.vm.fuel == final(h).fuel && b.active.slots == a.slots
             &&& b.heaps.last().words() == final(h).heap@
+            &&& b.heaps.last().used() <= path.v.last().heaps.last().used()
             &&& t == (ModeMachine { vm: t.vm, segment: *final(segment), ..a })
             &&& t.vm.frame == (crate::control::ReplayFrame { pc: if at_end { 43 } else { 13 }, ..a.vm.frame })
             &&& t.vm.stack.len() == 0 && t.vm.fuel == final(h).fuel

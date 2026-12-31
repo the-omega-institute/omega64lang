@@ -1427,12 +1427,14 @@ pub(super) fn ordinary_parse_index(
         &&& copied.env(final(h)) && final(h).heap@ == copied.heap@
         &&& final(h).memory + 8 * literal.len() == old(h).memory
         &&& forall |i: int| 0 <= i < 43 ==> #[trigger] final(h).heap@[i] == old(h).heap@[i]
+        &&& site.4.at[4].live
     }),
 {
     proof {
         let (fs, files, parse, data, parent, child) = site;
         render::flow::follow(parent, fs, compiler@, files, parse, 1, 2);
         render::flow::follow(parent, fs, compiler@, files, parse, 2, 3);
+        render::flow::follow(parent, fs, compiler@, files, parse, 3, 4);
         render::flow::follow(child, fs, compiler@, files, data, 0, 1);
         render::flow::emitted(parent, fs, compiler@, files, parse, 1);
         render::flow::emitted(parent, fs, compiler@, files, parse, 2);
