@@ -3411,6 +3411,380 @@ pub(crate) proof fn ordinary_field_inner_mask_path(
     (turns, answers, extended)
 }
 
+pub(crate) open spec fn ordinary_field_inner_comment_code_at(c: Seq<crate::procedure::Instruction>) -> bool {
+    &&& 66 < c.len()
+    &&& c[52].kind == Kind::Local(Local::Get(5)) && c[53].kind == Kind::Local(Local::Push(35))
+    &&& c[54].kind == Kind::Op(10) && c[55].kind == Kind::Local(Local::Get(3))
+    &&& c[56].kind == Kind::Op(7) && c[57].kind == Kind::Op(8)
+    &&& c[58].kind == Kind::If(61) && c[59].kind == Kind::Break(66)
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_field_inner_comment_code(
+    fs: Seq<Function>, parse: usize, line: usize, fields: usize, row: usize,
+)
+    requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
+    ensures ({
+        let c = fs[fields as int].code@;
+        &&& fields < fs.len() && c.len() == 85 && crate::procedure::valid_function(fs, PRIMITIVES@, fields as int)
+        &&& ordinary_field_inner_comment_code_at(c)
+        &&& c[52].depth == 1 && c[53].depth == 2 && c[54].depth == 3 && c[55].depth == 2
+        &&& c[56].depth == 3 && c[57].depth == 2 && c[58].depth == 1 && c[59].depth == 0
+    }),
+{
+    ordinary_field_inner_mask_code(fs, parse, line, fields, row);
+    reveal(field_sites);
+    reveal(scan_steps);
+    let id = fields as int;
+    crate::audit_rules::numeric_row(10);
+    crate::audit_rules::numeric_row(7);
+    crate::audit_rules::numeric_row(8);
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 51, false, 2, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 52, false, 0, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 53, false, 0, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 54, false, 2, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 55, false, 0, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 56, false, 2, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 57, false, 2, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 58, true, 1, 0);
+}
+
+pub(crate) open spec fn ordinary_field_inner_comment_measured(
+    mask: u64, byte: u64, comments: u64, fuel: u64, steps: Seq<(Seq<u64>, u64)>,
+) -> bool {
+    let equal = (byte == 35) as u64;
+    let flagged = equal & comments;
+    &&& steps.len() == 6
+    &&& steps[0].0 == seq![mask, byte] && steps[0].1 + 1 == fuel
+    &&& steps[1].0 == seq![mask, byte, 35u64] && steps[1].1 + 2 == fuel
+    &&& steps[2].0 == seq![mask, equal] && steps[2].1 + 6 == fuel
+    &&& steps[3].0 == seq![mask, equal, comments] && steps[3].1 + 7 == fuel
+    &&& steps[4].0 == seq![mask, flagged] && steps[4].1 + 11 == fuel
+    &&& steps[5].0 == seq![mask | flagged] && steps[5].1 + 15 == fuel
+}
+
+pub(crate) open spec fn ordinary_field_inner_comment_records(
+    start: ReplaySegment, byte: ReplayWord, comments: ReplayWord, mask: ReplayWord,
+    eq: OrdinarySpaceReceipt, meet: OrdinarySpaceReceipt, or: OrdinarySpaceReceipt, branch: OrdinarySpaceReceipt,
+) -> bool {
+    &&& ordinary_space_numeric(start, 10, byte, expansion::lit(35), eq)
+    &&& ordinary_space_numeric(eq.2, 7, eq.1.0, comments, meet)
+    &&& ordinary_space_numeric(meet.2, 8, mask, meet.1.0, or)
+    &&& branch.2.shaped()
+    &&& expansion::transition(&or.2, &branch.2, expansion::Expansion::Condition(or.1.0),
+        Ok((branch.0, Some(branch.1))))
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_field_inner_comment_turns(
+    fs: Seq<Function>, bytes: Seq<u8>, parse: usize, line: usize, fields: usize, row: usize,
+    a: ModeMachine, heaps: Seq<ReplayHeap>, steps: Seq<(Seq<u64>, u64)>, fuel: u64,
+    eq: OrdinarySpaceReceipt, meet: OrdinarySpaceReceipt, or: OrdinarySpaceReceipt, branch: OrdinarySpaceReceipt,
+) -> (visit: Seq<ModeMachine>)
+    requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
+        a.id == fields && a.vm.frame == (crate::control::ReplayFrame { pc: 52, base: 0, depth: 4 }),
+        a.slots.len() == 7 && a.vm.stack.len() == 1 && a.heap.kind() == 0 && a.segment.shaped(),
+        heaps.len() > 0 && heaps.last().valid() && heaps.last().words() == a.heap.words(),
+        ordinary_field_inner_comment_measured(a.vm.stack[0].value, a.slots[5].value, a.slots[3].value,
+            a.vm.fuel as u64, steps),
+        fuel + 1 == steps[5].1,
+        ordinary_field_inner_comment_records(a.segment, a.slots[5], a.slots[3], a.vm.stack[0], eq, meet, or, branch),
+    ensures ({
+        let taken = or.1.0.value != 0;
+        let n = if taken { 8int } else { 7int };
+        let b = visit[n];
+        &&& visit.len() == n+1 && visit[0] == a
+        &&& forall |i: int| 0 <= i < n ==> #[trigger] mode_turn(fs, bytes, visit[i], visit[i+1], moved())
+        &&& forall |i: int| 0 <= i < n ==> ({
+            let x = #[trigger] visit[i];
+            &&& x == (ModeMachine { vm: x.vm, segment: x.segment, ..a })
+            &&& x.vm.frame == (crate::control::ReplayFrame { pc: (52+i) as usize, ..a.vm.frame })
+        })
+        &&& visit[1].vm.stack == seq![a.vm.stack[0], a.slots[5]]
+        &&& visit[2].vm.stack == seq![a.vm.stack[0], a.slots[5], expansion::lit(35)] && visit[2].segment == a.segment
+        &&& visit[3].vm.stack == seq![a.vm.stack[0], eq.1.0] && visit[3].segment == eq.2
+        &&& visit[4].vm.stack == seq![a.vm.stack[0], eq.1.0, a.slots[3]] && visit[4].segment == eq.2
+        &&& visit[5].vm.stack == seq![a.vm.stack[0], meet.1.0] && visit[5].segment == meet.2
+        &&& visit[6].vm.stack == seq![or.1.0] && visit[6].segment == or.2
+        &&& visit[7].segment == branch.2 && visit[7].vm.fuel == fuel
+        &&& or.1.0.value == steps[5].0[0] && visit[6].vm.fuel + 15 == a.vm.fuel
+        &&& b == (ModeMachine { vm: b.vm, segment: branch.2, ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: if taken { 66 } else { 61 }, ..a.vm.frame })
+        &&& b.vm.stack.len() == 0 && b.vm.fuel == fuel && b.vm.fuel + 16 == a.vm.fuel
+    }),
+{
+    ordinary_field_inner_comment_code(fs, parse, line, fields, row);
+    let (loaded, _) = ordinary_launch_tail_get(fs, bytes, a, heaps, 5, steps[0].1 as usize);
+    let args = ordinary_parse_push(fs, bytes, loaded, heaps, 35, steps[1].1 as usize);
+    assert(args.vm.stack =~= seq![a.vm.stack[0], a.slots[5], arg(35)]);
+    assert(args.vm.stack.take(1) =~= a.vm.stack);
+    assert(steps[2].0.take(1) =~= values(args.vm.stack.take(1)));
+    let hash = ordinary_parse_recorded_binary(fs, bytes, args, heaps, 10, steps[2], eq.2, (eq.0, eq.1));
+    assert(hash.vm.stack =~= seq![a.vm.stack[0], eq.1.0]);
+    let (flags, _) = ordinary_launch_tail_get(fs, bytes, hash, heaps, 3, steps[3].1 as usize);
+    assert(flags.vm.stack =~= seq![a.vm.stack[0], eq.1.0, a.slots[3]]);
+    assert(flags.vm.stack.take(1) =~= a.vm.stack);
+    assert(steps[4].0.take(1) =~= values(flags.vm.stack.take(1)));
+    let matched = ordinary_parse_recorded_binary(fs, bytes, flags, heaps, 7, steps[4], meet.2, (meet.0, meet.1));
+    assert(matched.vm.stack =~= seq![a.vm.stack[0], meet.1.0]);
+    assert(steps[5].0.take(0) =~= values(matched.vm.stack.take(0)));
+    let test = ordinary_parse_recorded_binary(fs, bytes, matched, heaps, 8, steps[5], or.2, (or.0, or.1));
+    assert(test.vm.stack =~= seq![or.1.0]);
+    let after = ordinary_parse_recorded_if(fs, bytes, test, heaps, 61, fuel as usize, branch.2, (branch.0, branch.1));
+    let taken = or.1.0.value != 0;
+    let b = if taken { ordinary_line_break(fs, bytes, after, heaps, 66) } else { after };
+    let prefix = seq![a, loaded, args, hash, flags, matched, test, after];
+    let visit = if taken { prefix.push(b) } else { prefix };
+    assert forall |i: int| 0 <= i < visit.len()-1 implies
+        #[trigger] mode_turn(fs, bytes, visit[i], visit[i+1], moved()) by {
+        assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4 || i == 5 || i == 6 || i == 7);
+        if i == 7 { assert(taken && visit[7] == after && visit[8] == b); }
+    }
+    assert forall |i: int| 0 <= i < visit.len()-1 implies ({
+        let x = #[trigger] visit[i];
+        &&& x == (ModeMachine { vm: x.vm, segment: x.segment, ..a })
+        &&& x.vm.frame == (crate::control::ReplayFrame { pc: (52+i) as usize, ..a.vm.frame })
+    }) by {
+        assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4 || i == 5 || i == 6 || i == 7);
+        if i == 7 { assert(taken && visit[7] == after); }
+    }
+    visit
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_field_inner_comment_numeric(
+    fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, s: Seq<ReplaySegment>, i: int, op: usize,
+)
+    requires vm_prefix(fs, bytes, v), RowTrace::ordinary_edges(fs, bytes, v, s),
+        0 <= i < v.len()-1 && op <= 11 && v[i].active.kind(fs) == Kind::Op(op),
+    ensures blank_op(fs, v[i].active.id, v[i].active.vm, v[i+1].active.vm),
+        RowTrace::ordinary_operation(fs, bytes, v[i], v[i+1], s[i], s[i+1]),
+{
+    ordinary_parse_guard_edge(fs, bytes, v, i);
+    RowTrace::ordinary_operation_on(fs, bytes, v, s, i);
+    assert(exists |a: &ReplaySegment, b: &ReplaySegment| #[trigger]
+        record_result(Kind::Op(op), v[i].active.vm, v[i+1].active.vm, a, b)) by {
+        assert(record_result(Kind::Op(op), v[i].active.vm, v[i+1].active.vm, &s[i], &s[i+1]));
+    }
+    RowTrace::launch_vm_numeric(fs, bytes, v[i], v[i+1], op);
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_field_inner_comment_contract(
+    fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, s: Seq<ReplaySegment>, j: int, fields: usize, taken: bool,
+) -> (out: (Seq<ReplayState>, Option<ReplayState>))
+    requires vm_prefix(fs, bytes, v), RowTrace::ordinary_edges(fs, bytes, v, s),
+        ({
+            let n = if taken { 8int } else { 7int };
+            &&& 0 <= j && j+n+1 == v.len()
+            &&& v[j].active.kind(fs) is Local && v[j+1].active.kind(fs) is Local
+            &&& v[j+2].active.kind(fs) == Kind::Op(10) && v[j+3].active.kind(fs) is Local
+            &&& v[j+4].active.kind(fs) == Kind::Op(7) && v[j+5].active.kind(fs) == Kind::Op(8)
+            &&& v[j+6].active.kind(fs) == Kind::If(61) && (taken ==> v[j+7].active.kind(fs) == Kind::Break(66))
+            &&& forall |i: int| j <= i < j+n ==> ({
+                let p = #[trigger] v[i];
+                &&& p.active.id == fields && p.active.slots == v[j].active.slots
+            })
+            &&& v.last().active.id == fields && v.last().active.slots == v[j].active.slots
+            &&& v.last().heaps == v[j].heaps && v.last().callers == v[j].callers
+            &&& (v[j+6].active.vm.stack.last().value != 0) == taken
+        }),
+    ensures ({
+        let (at, jump) = out;
+        &&& at == Seq::new(7, |i: int| v[j+i].active.vm)
+        &&& jump == if taken { Some(v[j+7].active.vm) } else { None }
+        &&& FieldInnerBlank::suffix_steps(fs, fields, v[j].active.vm, v[j], at, jump, v.last())
+        &&& RowTrace::ordinary_operation(fs, bytes, v[j+2], v[j+3], s[j+2], s[j+3])
+        &&& RowTrace::ordinary_operation(fs, bytes, v[j+4], v[j+5], s[j+4], s[j+5])
+        &&& RowTrace::ordinary_operation(fs, bytes, v[j+5], v[j+6], s[j+5], s[j+6])
+        &&& RowTrace::ordinary_operation(fs, bytes, v[j+6], v[j+7], s[j+6], s[j+7])
+    }),
+{
+    ordinary_parse_guard_edge(fs, bytes, v, j);
+    ordinary_parse_guard_edge(fs, bytes, v, j+1);
+    ordinary_parse_guard_edge(fs, bytes, v, j+3);
+    v[j].launch_vm_data(fs, bytes, v[j+1]);
+    v[j+1].launch_vm_data(fs, bytes, v[j+2]);
+    v[j+3].launch_vm_data(fs, bytes, v[j+4]);
+    reveal(string_local);
+    ordinary_field_inner_comment_numeric(fs, bytes, v, s, j+2, 10);
+    ordinary_field_inner_comment_numeric(fs, bytes, v, s, j+4, 7);
+    ordinary_field_inner_comment_numeric(fs, bytes, v, s, j+5, 8);
+    ordinary_field_blank_edge_at(fs, bytes, v, s, j+6);
+    ordinary_parse_guard_edge(fs, bytes, v, j+6);
+    assert(step_result::<()>(fs, fields as int, v[j+6].active.vm, v[j+7].active.vm, Ok(ReplayProgress::Moved)));
+    if taken {
+        ordinary_parse_guard_edge(fs, bytes, v, j+7);
+        assert(v[j+8] == v.last());
+        assert(step_result::<()>(fs, fields as int, v[j+7].active.vm, v[j+8].active.vm, Ok(ReplayProgress::Moved)));
+    } else {
+        assert(v[j+7] == v.last());
+    }
+    let at = Seq::new(7, |i: int| v[j+i].active.vm);
+    reveal(hash_steps);
+    (at, if taken { Some(v[j+7].active.vm) } else { None })
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_field_inner_comment_projection(
+    fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, path: DrivePath, j: int, fields: usize, taken: bool,
+) -> (out: (Seq<ReplayState>, Option<ReplayState>))
+    requires mode_zero_parse_prefix(fs, bytes, w, path),
+        ({
+            let n = if taken { 8int } else { 7int };
+            &&& 120 <= j && j+n+1 == w.len() == path.v.len() && fields < fs.len()
+            &&& ordinary_field_inner_comment_code_at(fs[fields as int].code@)
+            &&& forall |i: int| j <= i < j+n ==> ({
+                let x = #[trigger] w[i];
+                &&& x.id == fields && x.vm.frame.pc == 52+i-j && x.slots == w[j].slots
+            })
+            &&& w.last().id == fields && w.last().slots == w[j].slots && w.last().callers == w[j].callers
+            &&& (w[j+6].vm.stack.last().value != 0) == taken
+        }),
+    ensures ({
+        let (at, jump) = out;
+        let v = path.v;
+        let s = path.seg;
+        let n = if taken { 8int } else { 7int };
+        &&& at == Seq::new(7, |i: int| v[j+i].active.vm)
+        &&& jump == if taken { Some(v[j+7].active.vm) } else { None }
+        &&& FieldInnerBlank::suffix_steps(fs, fields, v[j].active.vm, v[j], at, jump, v.last())
+        &&& v.last().heaps == v[j].heaps && v.last().callers == v[j].callers
+        &&& forall |i: int| j <= i <= j+n ==> ({
+            let point = #[trigger] v[i];
+            &&& point.active.vm == w[i].vm && s[i] == w[i].segment
+        })
+        &&& RowTrace::ordinary_operation(fs, bytes, v[j+2], v[j+3], s[j+2], s[j+3])
+        &&& RowTrace::ordinary_operation(fs, bytes, v[j+4], v[j+5], s[j+4], s[j+5])
+        &&& RowTrace::ordinary_operation(fs, bytes, v[j+5], v[j+6], s[j+5], s[j+6])
+        &&& RowTrace::ordinary_operation(fs, bytes, v[j+6], v[j+7], s[j+6], s[j+7])
+    }),
+{
+    reveal(mode_zero_parse_prefix);
+    reveal(projected_launch);
+    reveal(ModeMachine::launch_point);
+    let n = if taken { 8int } else { 7int };
+    let v = path.v;
+    let s = path.seg;
+    assert(v[j+n] == v.last() && w[j+n] == w.last());
+    assert forall |i: int| j <= i < j+n implies !buffer_kind((#[trigger] v[i]).active.kind(fs)) by {
+        assert(w[i].id == fields && w[i].vm.frame.pc == 52+i-j);
+        assert(v[i] == w[i].launch_point(v[i].heaps));
+        assert(i == j || i == j+1 || i == j+2 || i == j+3 || i == j+4 || i == j+5 || i == j+6 || i == j+7);
+    }
+    ordinary_parse_count_history(fs, bytes, v, j, j+n);
+    assert forall |i: int| j <= i <= j+n implies ({
+        let p = #[trigger] v[i];
+        &&& p.active.vm == w[i].vm && s[i] == w[i].segment
+    }) by {
+        ordinary_line_project_record_at(fs, bytes, w, path, i);
+    }
+    assert forall |i: int| j <= i < j+n implies ({
+        let p = #[trigger] v[i];
+        &&& p.active.id == fields && p.active.slots == v[j].active.slots
+    }) by {
+        assert(v[i] == w[i].launch_point(v[i].heaps));
+        assert(w[i].id == fields && w[i].slots == w[j].slots);
+    }
+    assert(v[j+6].active.kind(fs) == Kind::If(61));
+    if taken { assert(v[j+7].active.kind(fs) == Kind::Break(66)); }
+    ordinary_field_inner_comment_contract(fs, bytes, v, s, j, fields, taken)
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_field_inner_comment_path(
+    fs: Seq<Function>, bytes: Seq<u8>, parse: usize, line: usize, fields: usize, row: usize,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, steps: Seq<(Seq<u64>, u64)>, fuel: u64,
+    eq: OrdinarySpaceReceipt, meet: OrdinarySpaceReceipt, or: OrdinarySpaceReceipt, branch: OrdinarySpaceReceipt,
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath, Seq<ReplayState>, Option<ReplayState>))
+    requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
+        mode_zero_parse_prefix(fs, bytes, w, path),
+        ({
+            let a = w.last();
+            &&& a.id == fields && a.vm.frame == (crate::control::ReplayFrame { pc: 52, base: 0, depth: 4 })
+            &&& a.slots.len() == 7 && a.vm.stack.len() == 1
+            &&& ordinary_field_inner_comment_measured(a.vm.stack[0].value, a.slots[5].value, a.slots[3].value,
+                a.vm.fuel as u64, steps)
+            &&& fuel + 1 == steps[5].1
+            &&& ordinary_field_inner_comment_records(a.segment, a.slots[5], a.slots[3], a.vm.stack[0], eq, meet, or, branch)
+        }),
+    ensures ({
+        let (turns, answers, extended, at, jump) = out;
+        let j = w.len()-1;
+        let taken = or.1.0.value != 0;
+        let n = if taken { 8int } else { 7int };
+        let a = w.last();
+        let b = turns.last();
+        let v = extended.v;
+        let s = extended.seg;
+        &&& taken == (steps[5].0[0] != 0)
+        &&& turns.len() == w.len()+n && answers.len() == o.len()+n
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
+        &&& extended.start == path.start && extended.budget == path.budget
+        &&& v.len() == turns.len() && s.len() == turns.len()
+        &&& v.take(w.len() as int) == path.v && s.take(path.seg.len() as int) == path.seg
+        &&& at == Seq::new(7, |i: int| v[j+i].active.vm)
+        &&& at[0] == a.vm && at[3].stack == seq![a.vm.stack[0], eq.1.0]
+        &&& at[4].stack == seq![a.vm.stack[0], eq.1.0, a.slots[3]]
+        &&& at[5].stack == seq![a.vm.stack[0], meet.1.0] && at[6].stack == seq![or.1.0]
+        &&& jump == if taken { Some(v[j+7].active.vm) } else { None }
+        &&& taken ==> jump.unwrap().frame.pc == 59 && jump.unwrap().fuel == fuel
+        &&& FieldInnerBlank::suffix_steps(fs, fields, a.vm, path.v.last(), at, jump, v.last())
+        &&& v.last().heaps == path.v.last().heaps && v.last().callers == path.v.last().callers
+        &&& b == (ModeMachine { vm: b.vm, segment: branch.2, ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: if taken { 66 } else { 61 }, ..a.vm.frame })
+        &&& b.vm.stack.len() == 0 && b.vm.fuel == fuel && b.vm.fuel + 16 == a.vm.fuel
+        &&& s[j+2] == a.segment && s[j+3] == eq.2 && s[j+4] == eq.2
+        &&& s[j+5] == meet.2 && s[j+6] == or.2 && s[j+7] == branch.2 && s.last() == branch.2
+        &&& RowTrace::ordinary_operation(fs, bytes, v[j+2], v[j+3], s[j+2], s[j+3])
+        &&& RowTrace::ordinary_operation(fs, bytes, v[j+4], v[j+5], s[j+4], s[j+5])
+        &&& RowTrace::ordinary_operation(fs, bytes, v[j+5], v[j+6], s[j+5], s[j+6])
+        &&& RowTrace::ordinary_operation(fs, bytes, v[j+6], v[j+7], s[j+6], s[j+7])
+    }),
+{
+    ordinary_field_inner_comment_code(fs, parse, line, fields, row);
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    ordinary_space_prefix_state(fs, bytes, w, path);
+    let j = w.len()-1;
+    let a = w.last();
+    let taken = or.1.0.value != 0;
+    let n = if taken { 8int } else { 7int };
+    let visit = ordinary_field_inner_comment_turns(fs, bytes, parse, line, fields, row, a,
+        path.v.last().heaps, steps, fuel, eq, meet, or, branch);
+    assert forall |i: int| 0 <= i < n implies (#[trigger] visit[i]).callers == visit[0].callers by {
+        assert(visit[i].callers == a.callers);
+    }
+    assert forall |i: int| 0 <= i < n implies ({
+        let x = #[trigger] visit[i];
+        &&& x.id < fs.len() && x.vm.frame.pc < fs[x.id as int].code@.len()
+        &&& projected_parse_kind(fs, bytes, x)
+        &&& projected_buffer_growth(fs[x.id as int].code@[x.vm.frame.pc as int].kind, x.vm.stack) == 0
+    }) by {
+        assert(visit[i].id == fields && visit[i].vm.frame.pc == 52+i);
+        assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4 || i == 5 || i == 6 || i == 7);
+    }
+    let (turns, answers, extended) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
+    assert forall |i: int| j <= i < j+n implies ({
+        let x = #[trigger] turns[i];
+        &&& x.id == fields && x.vm.frame.pc == 52+i-j && x.slots == turns[j].slots
+    }) by {
+        assert(turns[i] == visit[i-j] && turns[j] == a);
+    }
+    assert(turns[j+2] == visit[2] && turns[j+3] == visit[3] && turns[j+4] == visit[4]);
+    assert(turns[j+5] == visit[5] && turns[j+6] == visit[6] && turns[j+7] == visit[7]);
+    assert(turns[j+n] == turns.last() && turns.last() == visit[n]);
+    let (at, jump) = ordinary_field_inner_comment_projection(fs, bytes, turns, extended, j, fields, taken);
+    assert(extended.v[j] == path.v.last() && extended.seg[j+n] == extended.seg.last());
+    assert(at[0] == a.vm && at[3] == turns[j+3].vm && at[4] == turns[j+4].vm);
+    assert(at[5] == turns[j+5].vm && at[6] == turns[j+6].vm);
+    if taken { assert(jump.unwrap() == turns[j+7].vm && turns[j+7].vm.frame.pc == 59); }
+    (turns, answers, extended, at, jump)
+}
+
 // The completed ordinary slice supplies the actual receiver's stack,
 // remaining fuel, and copied heap.
 #[verifier::spinoff_prover]
@@ -4055,6 +4429,142 @@ pub(crate) proof fn ordinary_field_count_path(
     let count = ordinary_field_count_projection(fs, bytes, turns, extended, j, fields, full);
     assert(extended.v[j] == path.v.last());
     (turns, answers, extended, count)
+}
+
+pub(crate) open spec fn ordinary_field_write_span(
+    v: Seq<RowPoint>, fields: usize, start: int, last: int,
+) -> bool {
+    &&& 0 <= start <= last < v.len()
+    &&& forall |i: int| start <= i <= last ==> ({
+        let p = #[trigger] v[i];
+        &&& p.active.id == fields && p.active.vm.frame.pc == 66+i-start
+        &&& p.active.slots == v[start].active.slots && p.callers == v[start].callers
+    })
+}
+
+// The append adds one state in the original field frame.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_field_write_extend(
+    fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, path: DrivePath,
+    turns: Seq<ModeMachine>, extended: DrivePath, fields: usize, j: int,
+)
+    requires mode_zero_parse_prefix(fs, bytes, w, path),
+        mode_zero_parse_prefix(fs, bytes, turns, extended),
+        w.len() == path.v.len() && turns.len() == extended.v.len(),
+        ordinary_field_write_span(path.v, fields, j, j+7),
+        j+8 == path.v.len() && extended.v.len() == path.v.len()+1,
+        extended.v.take(path.v.len() as int) == path.v,
+        turns.last().id == fields && turns.last().vm.frame.pc == 74,
+        turns.last().slots == w.last().slots && turns.last().callers == w.last().callers,
+    ensures ordinary_field_write_span(extended.v, fields, j, j+8),
+{
+    let v = path.v;
+    let end = extended.v;
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    ordinary_parse_path_heap(fs, bytes, turns, extended);
+    reveal(ModeMachine::launch_point);
+    assert(end[j+8].active.slots == v[j+7].active.slots && end[j+8].callers == v[j+7].callers);
+    assert forall |k: int| j <= k < v.len() implies #[trigger] end[k] == v[k] by {
+        assert(end.take(v.len() as int)[k] == end[k]);
+    }
+}
+
+// Recover the successful buffer transition with the original stack and both heap versions.
+#[verifier::spinoff_prover]
+proof fn ordinary_field_write_edge(
+    fs: Seq<Function>, bytes: Seq<u8>, a: RowPoint, b: RowPoint,
+)
+    requires a.vm_step(fs, bytes, b), matches!(a.active.kind(fs), Kind::Op(16 | 19)),
+    ensures ({
+        let x = a.active.vm;
+        let y = b.active.vm;
+        let k = a.active.kind(fs);
+        let after = b.heaps.last();
+        &&& b.heaps == a.heaps.push(after) && after.valid()
+        &&& buffer_transition(k, seq![], &a.heaps.last(), &after, x.frame.base,
+            x.stack, y.stack, x.fuel, y.fuel, Ok(()))
+        &&& step_result::<()>(fs, a.active.id as int, ReplayState { frame: x.frame, ..y },
+            y, Ok(ReplayProgress::Moved))
+    }),
+{
+    a.launch_vm_data(fs, bytes, b);
+    let ready = a.dispatch_input(fs, b);
+    assert(ready == (ReplayState { frame: a.active.vm.frame, ..b.active.vm }));
+    assert(a.moved(fs, bytes, b, ready));
+    a.launch_vm_buffer(fs, bytes, b, ready);
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_field_append_witness(
+    fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, path: DrivePath, fields: usize, start: int,
+) -> (append: FieldAppend)
+    requires mode_zero_parse_prefix(fs, bytes, w, path),
+        ordinary_field_write_span(path.v, fields, start, start+8),
+        ({
+            let c = fs[fields as int].code@;
+            &&& fields < fs.len() && 74 < c.len()
+            &&& c[66].kind == Kind::Local(Local::Get(4))
+            &&& c[67].kind == Kind::Local(Local::Get(0))
+            &&& c[68].kind == Kind::Local(Local::Get(6))
+            &&& c[69].kind == Kind::Local(Local::Get(1))
+            &&& c[70].kind == Kind::Local(Local::Get(6))
+            &&& c[71].kind == Kind::Op(1) && c[72].kind == Kind::Op(19) && c[73].kind == Kind::Op(16)
+        }),
+    ensures append.steps(fs, fields),
+        append.start == path.v[start] && append.next == path.v[start+8],
+        append.states.len() == 9 &&
+            forall |i: int| 0 <= i < 9 ==> #[trigger] append.states[i] == path.v[start+i].active.vm,
+        append.copy == path.v[start+7].heaps.last(),
+{
+    reveal(mode_zero_parse_prefix);
+    reveal(projected_launch);
+    let v = path.v;
+    let seg = path.seg;
+    let a = v[start];
+    let states = Seq::new(9, |i: int| v[start+i].active.vm);
+    assert forall |i: int| start <= i < start+5 implies
+        parse_local(fs, fields, (#[trigger] v[i]).active.vm, v[i+1].active.vm, a.active.slots, a.active.slots) by {
+        let pc = i-start;
+        assert(pc == 0 || pc == 1 || pc == 2 || pc == 3 || pc == 4);
+        assert(v[i].active.id == fields && v[i].active.vm.frame.pc == 66+pc);
+        ordinary_parse_guard_edge(fs, bytes, v, i);
+        v[i].launch_vm_data(fs, bytes, v[i+1]);
+        reveal(string_local);
+    }
+    let sub = start+5;
+    assert(v[sub].active.id == fields && v[sub].active.vm.frame.pc == 71);
+    ordinary_parse_guard_edge(fs, bytes, v, sub);
+    RowTrace::ordinary_operation_on(fs, bytes, v, seg, sub);
+    assert(exists |before: &ReplaySegment, after: &ReplaySegment| #[trigger]
+        record_result(Kind::Op(1), v[sub].active.vm, v[sub+1].active.vm, before, after)) by {
+        assert(record_result(Kind::Op(1), v[sub].active.vm, v[sub+1].active.vm, &seg[sub], &seg[sub+1]));
+    }
+    RowTrace::launch_vm_numeric(fs, bytes, v[sub], v[sub+1], 1);
+    assert(FieldAppend::loads(fs, fields, a, states, 5));
+    reveal(FieldAppend::prepare);
+    assert(FieldAppend::prepare(fs, fields, a, states));
+
+    let copy = start+6;
+    let push = start+7;
+    assert forall |i: int| start <= i < copy implies !buffer_kind((#[trigger] v[i]).active.kind(fs)) by {
+        let pc = i-start;
+        assert(pc == 0 || pc == 1 || pc == 2 || pc == 3 || pc == 4 || pc == 5);
+        assert(v[i].active.id == fields && v[i].active.vm.frame.pc == 66+pc);
+    }
+    ordinary_parse_count_history(fs, bytes, v, start, copy);
+    assert(v[copy].active.id == fields && v[copy].active.vm.frame.pc == 72);
+    assert(v[push].active.id == fields && v[push].active.vm.frame.pc == 73);
+    ordinary_parse_guard_edge(fs, bytes, v, copy);
+    ordinary_parse_guard_edge(fs, bytes, v, push);
+    ordinary_field_write_edge(fs, bytes, v[copy], v[push]);
+    ordinary_field_write_edge(fs, bytes, v[push], v[push+1]);
+    let next = v[start+8];
+    let first_heap = v[push].heaps.last();
+    assert(next.heaps == a.heaps.push(first_heap).push(next.heaps.last()));
+    assert(next.active.id == fields && next.active.slots == a.active.slots && next.callers == a.callers);
+    assert(FieldAppend::sliced(fs, fields, a, states, &first_heap));
+    reveal(FieldAppend::steps);
+    FieldAppend { start: a, states, copy: first_heap, next }
 }
 
 // Bind the three results of the original Get/Text/append to one child
