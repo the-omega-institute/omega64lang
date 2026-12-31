@@ -9440,6 +9440,7 @@ fn ordinary_field_scan_step_model(
                     stop.value as int, scan.words.len(), 0)
             } else {
                 &&& a.vm.frame.pc == 83 && site.2.at[83].live
+                &&& head.heaps == run.heap
                 &&& scan.steps(fs, sites.fields, initial, head, run)
                 &&& crate::front_guard::front_execution(fs, sites.line, sites.fields,
                     input, first, source.value, table.value, &before, run)
@@ -9608,6 +9609,7 @@ fn ordinary_field_scan_loop_model(
             &&& final(h).mode == 0 && final(h).table == 0 && final(h).fuel > 0 && site.2.at[83].live
             &&& final(h).fault == 0 && final(h).stack@.len() == 0
             &&& end == (RowPoint { heaps: end.heaps, ..next.2.v.last() })
+            &&& end.heaps == run.heap && end.heaps.last() == next.2.v.last().heaps.last()
             &&& run.heap.len() > 0 && run.heap[0] == entry.2.heap[0]
             &&& run.line == entry.2.line
             &&& scan.steps(fs, sites.fields, initial, end, run)
@@ -9773,6 +9775,7 @@ fn ordinary_nonempty_field_scan_model(
             &&& b.callers == a.callers && b.slots == a.slots && b.vm.stack == seq![table]
             &&& b.vm.fuel == final(h).fuel && b.heap.words() == final(h).heap@ && b.heap.free() == final(h).memory
             &&& b.heap.handle(table.value as int) && b.heap.words()[table.value as int]@.len() == run.log.len() <= 5
+            &&& run.heap.len() > 0 && run.heap.last() == next.2.v.last().heaps.last()
             &&& final(h).heap@.take(table.value as int) == old(h).heap@
             &&& b.segment == *final(segment) && p.at[26].live
             &&& final(h).fault == 0 && final(h).mode == 0 && final(h).table == 0
@@ -9827,6 +9830,8 @@ fn ordinary_nonempty_field_scan_model(
         assert(next.2.v[call+4] == entry.0.2.v[call+4]);
         assert(entry.0.0.last().heap.words().take(table.value as int) =~= old(h).heap@);
         assert(run.heap[0] == entry.2.heap[0]);
+        assert(run.heap.last() == scanned.2.v.last().heaps.last());
+        assert(scanned.2.v.last().heaps == next.2.v.last().heaps);
         assert(entry.1 == (RowPoint { heaps: seq![run.heap[0]], ..next.2.v[call+4] }));
         assert(scan.steps(fs, sites.fields, entry.1, end, run));
     }
