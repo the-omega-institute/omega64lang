@@ -7612,6 +7612,7 @@ proof fn ordinary_first_line_field_allowance(
         &&& h.fuel >= ordinary_line_fields_cost(input, cursor)+15
         &&& h.fuel >= need
         &&& handles > 0 ==> h.fuel >= need+10
+        &&& handles > 0 ==> h.fuel >= need+15
         &&& 8*cells <= h.memory && a.heap.active()+cells <= 32_000_000
         &&& before.used()+cells <= crate::mode_transfer::quota()
         &&& a.heap.size()+1+handles <= crate::buffer_rules::HANDLE_LIMIT+1
