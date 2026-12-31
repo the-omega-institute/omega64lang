@@ -3334,6 +3334,7 @@ pub(super) fn ordinary_row_first_field_read(
 ) -> (out: (u64, Ghost<Seq<(Seq<u64>, u64)>>))
     requires ({
         let (fs, bytes, files, row, p) = site;
+        &&& row < fs.len()
         &&& crate::front_guard::parse_write_code(fs, row) && crate::front_guard::operation_site(fs[row as int].code@)
         &&& procedure::valid_program(fs, PRIMITIVES@) && fs[row as int].code@.len() <= usize::MAX
         &&& p.located(fs, bytes, row, files) && p.at[12].live

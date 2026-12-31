@@ -11110,7 +11110,8 @@ fn ordinary_row_first_field_model(
     Ghost(p): Ghost<render::Positions>, Ghost(row): Ghost<usize>,
     Ghost(trace): Ghost<OrdinaryLineTrace>, Ghost(field_bytes): Ghost<Seq<u8>>,
 ) -> (out: (u64, Ghost<OrdinaryLineTrace>))
-    requires crate::front_guard::parse_write_code(fs, row) && crate::front_guard::operation_site(fs[row as int].code@),
+    requires row < fs.len(), crate::front_guard::parse_write_code(fs, row),
+        crate::front_guard::operation_site(fs[row as int].code@),
         procedure::valid_program(fs, procedure::PRIMITIVES@),
         fs[row as int].code@.len() <= usize::MAX,
         p.located(fs, compiler@, row, files) && p.at[12].live, ({
