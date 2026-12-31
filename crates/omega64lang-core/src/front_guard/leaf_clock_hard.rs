@@ -3862,6 +3862,7 @@ proof fn ordinary_proper_scalar_run(fs: Seq<Function>, bytes: Seq<u8>, path: Dri
         path.v[first + hi - lo].active.vm.frame.pc == hi,
         path.v[first + hi - lo].active.id == id,
         path.v[first + hi - lo].callers == path.v[first].callers,
+        path.v[first + hi - lo].heaps == path.v[first].heaps,
         forall |pc: int| lo <= pc < hi ==> #[trigger] ordinary_proper_scalar_edge(fs, path.v, first, id, lo, pc),
     decreases hi - lo,
 {
@@ -3874,6 +3875,7 @@ proof fn ordinary_proper_scalar_run(fs: Seq<Function>, bytes: Seq<u8>, path: Dri
         ordinary_trial_operand(fs, bytes, path, at);
         assert(ordinary_proper_scalar_edge(fs, v, first, id, lo, hi - 1));
         assert(v[at + 1].callers == v[at].callers);
+        assert(v[at + 1].heaps == v[at].heaps);
     }
 }
 
@@ -6153,6 +6155,624 @@ proof fn ordinary_short_early_low(fs: Seq<Function>, bytes: Seq<u8>, path: Drive
     assert(ordinary_short_early_low_head_steps(fs,id,neg,code,inv));
     assert(ordinary_short_early_low_tail_steps(fs,id,neg,code,inv));
     (next,code,inv)
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_short_used_code(fs: Seq<Function>, id: usize)
+    requires used_code(fs,id),
+    ensures forall |p: int| 0 <= p < 109 && p != 21 && p != 24 && p != 30 && p != 35
+        && p != 39 && p != 44 && p != 50 && p != 55 && p != 63 && p != 68
+        && p != 74 && p != 79 && p != 87 && p != 92 && p != 98 && p != 103
+        ==> {
+            let op = (#[trigger] fs[id as int].code@[p]).kind;
+            matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+        },
+{
+    reveal(used_code);
+    let c = fs[id as int].code@;
+    let instructions = seq![
+        L(Get(1)),L(Get(2)),Op(9),L(Set(7)),L(Get(7)),L(Get(3)),Op(9),L(Set(8)),
+        L(Get(1)),L(Get(2)),Op(7),L(Set(5)),L(Get(1)),L(Get(2)),Op(8),L(Push(u64::MAX)),Op(9),L(Set(6)),
+        L(Get(6)),L(Get(8)),Op(7),If(25),L(Push(2)),L(Set(9)),End(None),
+        L(Get(6)),L(Get(8)),Op(8),L(Get(8)),Op(9),If(36),L(Get(9)),L(Push(1)),Op(8),L(Set(9)),End(None),
+        L(Get(5)),L(Get(8)),Op(7),If(45),L(Get(9)),L(Push(128)),Op(8),L(Set(9)),End(None),
+        L(Get(5)),L(Get(8)),Op(8),L(Get(8)),Op(9),If(56),L(Get(9)),L(Push(64)),Op(8),L(Set(9)),End(None),
+        L(Get(7)),L(Get(1)),Op(7),L(Set(5)),
+        L(Get(5)),L(Get(8)),Op(7),If(69),L(Get(9)),L(Push(32)),Op(8),L(Set(9)),End(None),
+        L(Get(5)),L(Get(8)),Op(8),L(Get(8)),Op(9),If(80),L(Get(9)),L(Push(16)),Op(8),L(Set(9)),End(None),
+        L(Get(7)),L(Get(2)),Op(7),L(Set(5)),
+        L(Get(5)),L(Get(8)),Op(7),If(93),L(Get(9)),L(Push(8)),Op(8),L(Set(9)),End(None),
+        L(Get(5)),L(Get(8)),Op(8),L(Get(8)),Op(9),If(104),L(Get(9)),L(Push(4)),Op(8),L(Set(9)),End(None),
+        L(Get(0)),L(Get(9)),L(Get(4)),Op(5),Op(8),Kind::Finish,
+    ];
+    assert(USED@ == instructions) by(compute);
+    assert forall |p: int| 0 <= p < 109 && p != 21 && p != 24 && p != 30 && p != 35
+        && p != 39 && p != 44 && p != 50 && p != 55 && p != 63 && p != 68
+        && p != 74 && p != 79 && p != 87 && p != 92 && p != 98 && p != 103
+        implies {
+            let op = (#[trigger] c[p]).kind;
+            matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+        } by {
+        assert(c[p].kind == instructions[p]);
+    }
+}
+
+spec fn ordinary_short_used_frame(points: Seq<RowPoint>) -> UsedCall {
+    let first = points[0];
+    UsedCall {
+        caller: first, entered: first, exit: points.last(), next: points.last(),
+        at: Seq::new(points.len(), |pc: int| points[pc].active.vm),
+        locals: Seq::new(points.len(), |pc: int| points[pc].active.slots),
+    }
+}
+
+proof fn ordinary_short_used_scalar(fs: Seq<Function>, v: Seq<RowPoint>, points: Seq<RowPoint>,
+    first: int, id: usize, lo: int, hi: int)
+    requires 0 <= lo < hi < points.len(),
+        forall |pc: int| lo <= pc <= hi ==> (#[trigger] points[pc]) == v[first+pc-lo],
+        forall |pc: int| lo <= pc < hi ==> #[trigger] ordinary_proper_scalar_edge(fs,v,first,id,lo,pc),
+    ensures ordinary_short_used_frame(points).line(fs,id,lo,hi),
+        forall |pc: int| lo <= pc <= hi ==> (#[trigger] points[pc]).active.vm.frame.pc == pc,
+{
+    let trace = ordinary_short_used_frame(points);
+    reveal(UsedCall::edge);
+    assert forall |pc: int| lo <= pc < hi implies #[trigger] trace.edge(fs,id,pc) by {
+        assert(ordinary_proper_scalar_edge(fs,v,first,id,lo,pc));
+        assert(points[pc] == v[first+pc-lo] && points[pc+1] == v[first+pc+1-lo]);
+    }
+    assert forall |pc: int| lo <= pc <= hi implies (#[trigger] points[pc]).active.vm.frame.pc == pc by {
+        if pc < hi { assert(ordinary_proper_scalar_edge(fs,v,first,id,lo,pc)); }
+        else { assert(ordinary_proper_scalar_edge(fs,v,first,id,lo,pc-1)); }
+    }
+}
+
+/// Index the actual scalar segment using the decoded instruction positions.
+#[verifier::spinoff_prover]
+proof fn ordinary_short_used_line(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, lo: int, hi: int) -> (points: Seq<RowPoint>)
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        used_code(fs,id), 0 <= first <= limit < path.v.len(),
+        (lo,hi) == (0,18) || (lo,hi) == (56,60) || (lo,hi) == (80,84) || (lo,hi) == (104,109),
+        path.v[first].active.id == id, path.v[first].active.vm.frame.pc == lo,
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+    ensures ({
+        let v = path.v;
+        let next = first+hi-lo;
+        &&& next <= limit && points.len() == hi+1
+        &&& points[lo] == v[first] && points[hi] == v[next]
+        &&& ordinary_short_used_frame(points).line(fs,id,lo,hi)
+        &&& v[next].active.id == id && v[next].active.vm.frame.pc == hi
+        &&& v[next].callers == v[first].callers && v[next].heaps == v[first].heaps
+        &&& forall |pc: int| lo <= pc <= hi ==> (#[trigger] points[pc]).active.vm.frame.pc == pc
+    }),
+{
+    reveal(used_code);
+    ordinary_short_used_code(fs,id);
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,id,lo,hi);
+    let v = path.v;
+    let points = Seq::new((hi+1) as nat, |pc: int| if pc >= lo {v[first+pc-lo]} else {v[first]});
+    ordinary_short_used_scalar(fs,v,points,first,id,lo,hi);
+    points
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_short_used_block_code(fs: Seq<Function>, id: usize, lo: int, cond: int, hi: int)
+    requires used_code(fs,id),
+        (lo,cond,hi) == (18,21,25) || (lo,cond,hi) == (25,30,36)
+        || (lo,cond,hi) == (36,39,45) || (lo,cond,hi) == (45,50,56)
+        || (lo,cond,hi) == (60,63,69) || (lo,cond,hi) == (69,74,80)
+        || (lo,cond,hi) == (84,87,93) || (lo,cond,hi) == (93,98,104),
+    ensures ({
+        let c = fs[id as int].code@;
+        &&& id < fs.len() && c.len() == 110
+        &&& c[cond].kind == If(hi as usize) && c[hi-1].kind == End(None)
+        &&& forall |pc: int| lo <= pc < cond || cond < pc < hi-1 ==> {
+            let op = (#[trigger] c[pc]).kind;
+            matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+        }
+    }),
+{
+    reveal(used_code);
+    ordinary_short_used_code(fs,id);
+    assert(USED@[21] == If(25) && USED@[24] == End(None)) by(compute);
+    assert(USED@[30] == If(36) && USED@[35] == End(None)) by(compute);
+    assert(USED@[39] == If(45) && USED@[44] == End(None)) by(compute);
+    assert(USED@[50] == If(56) && USED@[55] == End(None)) by(compute);
+    assert(USED@[63] == If(69) && USED@[68] == End(None)) by(compute);
+    assert(USED@[74] == If(80) && USED@[79] == End(None)) by(compute);
+    assert(USED@[87] == If(93) && USED@[92] == End(None)) by(compute);
+    assert(USED@[98] == If(104) && USED@[103] == End(None)) by(compute);
+    let c = fs[id as int].code@;
+    assert forall |pc: int| lo <= pc < cond || cond < pc < hi-1 implies {
+        let op = (#[trigger] c[pc]).kind;
+        matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+    } by {}
+}
+
+/// Build one of div_used's forward-only conditional blocks from actual steps.
+#[verifier::spinoff_prover]
+proof fn ordinary_short_used_block(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, lo: int, cond: int, hi: int)
+    -> (out: (int, Seq<RowPoint>))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        used_code(fs,id), 0 <= first <= limit < path.v.len(),
+        (lo,cond,hi) == (18,21,25) || (lo,cond,hi) == (25,30,36)
+        || (lo,cond,hi) == (36,39,45) || (lo,cond,hi) == (45,50,56)
+        || (lo,cond,hi) == (60,63,69) || (lo,cond,hi) == (69,74,80)
+        || (lo,cond,hi) == (84,87,93) || (lo,cond,hi) == (93,98,104),
+        path.v[first].active.id == id, path.v[first].active.vm.frame.pc == lo,
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+    ensures ({
+        let (next, points) = out;
+        let v = path.v;
+        &&& first < next <= limit && points.len() == hi+1
+        &&& points[lo] == v[first] && points[hi] == v[next]
+        &&& ordinary_short_used_frame(points).block(fs,id,lo,cond,hi)
+        &&& v[next].active.id == id && v[next].active.vm.frame.pc == hi
+        &&& v[next].callers == v[first].callers && v[next].heaps == v[first].heaps
+        &&& forall |pc: int| lo <= pc <= cond || points[cond].active.vm.stack.last().value != 0
+            && cond < pc < hi || pc == hi ==> (#[trigger] points[pc]).active.vm.frame.pc == pc
+    }),
+{
+    ordinary_short_used_block_code(fs,id,lo,cond,hi);
+    let v = path.v;
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,id,lo,cond);
+    let branch = first+cond-lo;
+    let take = v[branch].active.vm.stack.last().value != 0;
+    RowTrace::parse_recover_line_control(fs,bytes,v,branch,limit);
+    let next = if take {
+        ordinary_proper_scalar_run(fs,bytes,path,branch+1,limit,id,cond+1,hi-1);
+        let end = branch+hi-cond-1;
+        RowTrace::parse_recover_line_control(fs,bytes,v,end,limit);
+        end+1
+    } else {
+        branch+1
+    };
+    let points = Seq::new((hi+1) as nat, |pc: int| {
+        if lo <= pc <= cond || take && cond < pc < hi {v[first+pc-lo]}
+        else if pc == hi {v[next]}
+        else {v[first]}
+    });
+    let trace = ordinary_short_used_frame(points);
+    ordinary_short_used_scalar(fs,v,points,first,id,lo,cond);
+    reveal(UsedCall::edge);
+    assert(trace.edge(fs,id,cond));
+    if take {
+        ordinary_short_used_scalar(fs,v,points,branch+1,id,cond+1,hi-1);
+        assert(trace.edge(fs,id,hi-1));
+    }
+    assert(trace.block(fs,id,lo,cond,hi));
+    (next,points)
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_short_used_copy(fs: Seq<Function>, id: usize, from: Seq<RowPoint>, to: Seq<RowPoint>,
+    lo: int, cond: int, hi: int)
+    requires used_code(fs,id), 0 <= lo <= cond <= hi < from.len(), hi < to.len(),
+        forall |pc: int| lo <= pc <= hi ==> (#[trigger] from[pc]) == to[pc],
+        ({
+            let trace = ordinary_short_used_frame(from);
+            let taken = from[cond].active.vm.stack.last().value != 0;
+            &&& if cond < hi {
+                &&& fs[id as int].code@[cond].kind == If(hi as usize)
+                &&& trace.block(fs,id,lo,cond,hi)
+            } else { trace.line(fs,id,lo,hi) }
+            &&& forall |pc: int| lo <= pc < hi && (pc <= cond || taken) ==> {
+                let p = #[trigger] from[pc];
+                &&& p.active.vm.frame.pc == pc
+                &&& pc != cond ==> !(fs[id as int].code@[pc].kind is If)
+            }
+        }),
+    ensures if cond < hi { ordinary_short_used_frame(to).block(fs,id,lo,cond,hi) }
+        else { ordinary_short_used_frame(to).line(fs,id,lo,hi) },
+{
+    let x = ordinary_short_used_frame(from);
+    let y = ordinary_short_used_frame(to);
+    let taken = from[cond].active.vm.stack.last().value != 0;
+    reveal(UsedCall::edge);
+    assert forall |pc: int| lo <= pc < hi && (pc <= cond || taken)
+        implies #[trigger] y.edge(fs,id,pc) by {
+        assert(x.edge(fs,id,pc));
+        assert(from[pc] == to[pc] && from[pc+1] == to[pc+1] && from[hi] == to[hi]);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_short_used_join_line(fs: Seq<Function>, id: usize, from: Seq<RowPoint>,
+    to: Seq<RowPoint>, lo: int, hi: int)
+    requires used_code(fs,id), 0 <= lo <= hi < from.len(), hi < to.len(),
+        (lo,hi) == (0,18) || (lo,hi) == (56,60) || (lo,hi) == (80,84) || (lo,hi) == (104,109),
+        ordinary_short_used_frame(from).line(fs,id,lo,hi),
+        forall |pc: int| lo <= pc <= hi ==> (#[trigger] from[pc]) == to[pc],
+        forall |pc: int| lo <= pc <= hi ==> (#[trigger] from[pc]).active.vm.frame.pc == pc,
+    ensures ordinary_short_used_frame(to).line(fs,id,lo,hi),
+{
+    ordinary_short_used_code(fs,id);
+    ordinary_short_used_copy(fs,id,from,to,lo,hi,hi);
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_short_used_join_block(fs: Seq<Function>, id: usize, from: Seq<RowPoint>,
+    to: Seq<RowPoint>, lo: int, cond: int, hi: int)
+    requires used_code(fs,id), 0 <= lo <= cond < hi < from.len(), hi < to.len(),
+        (lo,cond,hi) == (18,21,25) || (lo,cond,hi) == (25,30,36)
+        || (lo,cond,hi) == (36,39,45) || (lo,cond,hi) == (45,50,56)
+        || (lo,cond,hi) == (60,63,69) || (lo,cond,hi) == (69,74,80)
+        || (lo,cond,hi) == (84,87,93) || (lo,cond,hi) == (93,98,104),
+        ordinary_short_used_frame(from).block(fs,id,lo,cond,hi),
+        forall |pc: int| lo <= pc <= hi ==> (#[trigger] from[pc]) == to[pc],
+        forall |pc: int| lo <= pc <= cond || from[cond].active.vm.stack.last().value != 0
+            && cond < pc < hi || pc == hi ==> (#[trigger] from[pc]).active.vm.frame.pc == pc,
+    ensures ordinary_short_used_frame(to).block(fs,id,lo,cond,hi),
+{
+    reveal(used_code);
+    ordinary_short_used_code(fs,id);
+    assert(USED@[21] == If(25) && USED@[24] == End(None)) by(compute);
+    assert(USED@[30] == If(36) && USED@[35] == End(None)) by(compute);
+    assert(USED@[39] == If(45) && USED@[44] == End(None)) by(compute);
+    assert(USED@[50] == If(56) && USED@[55] == End(None)) by(compute);
+    assert(USED@[63] == If(69) && USED@[68] == End(None)) by(compute);
+    assert(USED@[74] == If(80) && USED@[79] == End(None)) by(compute);
+    assert(USED@[87] == If(93) && USED@[92] == End(None)) by(compute);
+    assert(USED@[98] == If(104) && USED@[103] == End(None)) by(compute);
+    ordinary_short_used_copy(fs,id,from,to,lo,cond,hi);
+}
+
+spec fn ordinary_short_used_first_steps(fs: Seq<Function>, id: usize, points: Seq<RowPoint>) -> bool {
+    let t = ordinary_short_used_frame(points);
+    &&& t.line(fs,id,0,18)
+    &&& t.block(fs,id,18,21,25) && t.block(fs,id,25,30,36)
+    &&& t.block(fs,id,36,39,45) && t.block(fs,id,45,50,56)
+    &&& forall |pc: int| 0 <= pc <= 18 || 18 <= pc <= 21 || 25 <= pc <= 30 || 36 <= pc <= 39
+        || 45 <= pc <= 50 || pc == 56
+        || points[21].active.vm.stack.last().value != 0 && 21 < pc < 25
+        || points[30].active.vm.stack.last().value != 0 && 30 < pc < 36
+        || points[39].active.vm.stack.last().value != 0 && 39 < pc < 45
+        || points[50].active.vm.stack.last().value != 0 && 50 < pc < 56
+        ==> (#[trigger] points[pc]).active.vm.frame.pc == pc
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_short_used_first(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize) -> (out: (int, Seq<RowPoint>))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        used_code(fs,id), 0 <= first <= limit < path.v.len(),
+        path.v[first].active.id == id, path.v[first].active.vm.frame.pc == 0,
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+    ensures ({
+        let (next, points) = out;
+        let v = path.v;
+        &&& first < next <= limit && points.len() == 57
+        &&& points[0] == v[first] && points[56] == v[next]
+        &&& ordinary_short_used_first_steps(fs,id,points)
+        &&& v[next].active.id == id && v[next].active.vm.frame.pc == 56
+        &&& v[next].callers == v[first].callers && v[next].heaps == v[first].heaps
+    }),
+{
+    let a = ordinary_short_used_line(fs,bytes,path,first,limit,id,0,18);
+    let (q25,b) = ordinary_short_used_block(fs,bytes,path,first+18,limit,id,18,21,25);
+    let (q36,c) = ordinary_short_used_block(fs,bytes,path,q25,limit,id,25,30,36);
+    let (q45,d) = ordinary_short_used_block(fs,bytes,path,q36,limit,id,36,39,45);
+    let (next,e) = ordinary_short_used_block(fs,bytes,path,q45,limit,id,45,50,56);
+    let points = a + b.skip(19) + c.skip(26) + d.skip(37) + e.skip(46);
+    assert forall |pc: int| 0 <= pc <= 18 implies (#[trigger] a[pc]) == points[pc] by {}
+    assert forall |pc: int| 18 <= pc <= 25 implies (#[trigger] b[pc]) == points[pc] by {}
+    assert forall |pc: int| 25 <= pc <= 36 implies (#[trigger] c[pc]) == points[pc] by {}
+    assert forall |pc: int| 36 <= pc <= 45 implies (#[trigger] d[pc]) == points[pc] by {}
+    assert forall |pc: int| 45 <= pc <= 56 implies (#[trigger] e[pc]) == points[pc] by {}
+    ordinary_short_used_join_line(fs,id,a,points,0,18);
+    ordinary_short_used_join_block(fs,id,b,points,18,21,25);
+    ordinary_short_used_join_block(fs,id,c,points,25,30,36);
+    ordinary_short_used_join_block(fs,id,d,points,36,39,45);
+    ordinary_short_used_join_block(fs,id,e,points,45,50,56);
+    assert(ordinary_short_used_first_steps(fs,id,points));
+    (next,points)
+}
+
+spec fn ordinary_short_used_middle_steps(fs: Seq<Function>, id: usize, points: Seq<RowPoint>) -> bool {
+    let t = ordinary_short_used_frame(points);
+    &&& t.line(fs,id,56,60)
+    &&& t.block(fs,id,60,63,69) && t.block(fs,id,69,74,80)
+    &&& forall |pc: int| 56 <= pc <= 63 || 69 <= pc <= 74 || pc == 80
+        || points[63].active.vm.stack.last().value != 0 && 63 < pc < 69
+        || points[74].active.vm.stack.last().value != 0 && 74 < pc < 80
+        ==> (#[trigger] points[pc]).active.vm.frame.pc == pc
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_short_used_middle(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize) -> (out: (int, Seq<RowPoint>))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        used_code(fs,id), 0 <= first <= limit < path.v.len(),
+        path.v[first].active.id == id, path.v[first].active.vm.frame.pc == 56,
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+    ensures ({
+        let (next, points) = out;
+        let v = path.v;
+        &&& first < next <= limit && points.len() == 81
+        &&& points[56] == v[first] && points[80] == v[next]
+        &&& ordinary_short_used_middle_steps(fs,id,points)
+        &&& v[next].active.id == id && v[next].active.vm.frame.pc == 80
+        &&& v[next].callers == v[first].callers && v[next].heaps == v[first].heaps
+    }),
+{
+    let a = ordinary_short_used_line(fs,bytes,path,first,limit,id,56,60);
+    let (q69,b) = ordinary_short_used_block(fs,bytes,path,first+4,limit,id,60,63,69);
+    let (next,c) = ordinary_short_used_block(fs,bytes,path,q69,limit,id,69,74,80);
+    let points = a + b.skip(61) + c.skip(70);
+    assert forall |pc: int| 56 <= pc <= 60 implies (#[trigger] a[pc]) == points[pc] by {}
+    assert forall |pc: int| 60 <= pc <= 69 implies (#[trigger] b[pc]) == points[pc] by {}
+    assert forall |pc: int| 69 <= pc <= 80 implies (#[trigger] c[pc]) == points[pc] by {}
+    ordinary_short_used_join_line(fs,id,a,points,56,60);
+    ordinary_short_used_join_block(fs,id,b,points,60,63,69);
+    ordinary_short_used_join_block(fs,id,c,points,69,74,80);
+    assert(ordinary_short_used_middle_steps(fs,id,points));
+    (next,points)
+}
+
+spec fn ordinary_short_used_last_steps(fs: Seq<Function>, id: usize, points: Seq<RowPoint>) -> bool {
+    let t = ordinary_short_used_frame(points);
+    &&& t.line(fs,id,80,84)
+    &&& t.block(fs,id,84,87,93) && t.block(fs,id,93,98,104)
+    &&& t.line(fs,id,104,109)
+    &&& forall |pc: int| 80 <= pc <= 87 || 93 <= pc <= 98 || 104 <= pc <= 109
+        || points[87].active.vm.stack.last().value != 0 && 87 < pc < 93
+        || points[98].active.vm.stack.last().value != 0 && 98 < pc < 104
+        ==> (#[trigger] points[pc]).active.vm.frame.pc == pc
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_short_used_last(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize) -> (out: (int, Seq<RowPoint>))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        used_code(fs,id), 0 <= first <= limit < path.v.len(),
+        path.v[first].active.id == id, path.v[first].active.vm.frame.pc == 80,
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+    ensures ({
+        let (next, points) = out;
+        let v = path.v;
+        &&& first < next <= limit && points.len() == 110
+        &&& points[80] == v[first] && points[109] == v[next]
+        &&& ordinary_short_used_last_steps(fs,id,points)
+        &&& v[next].active.id == id && v[next].active.vm.frame.pc == 109
+        &&& v[next].callers == v[first].callers && v[next].heaps == v[first].heaps
+    }),
+{
+    let a = ordinary_short_used_line(fs,bytes,path,first,limit,id,80,84);
+    let (q93,b) = ordinary_short_used_block(fs,bytes,path,first+4,limit,id,84,87,93);
+    let (q104,c) = ordinary_short_used_block(fs,bytes,path,q93,limit,id,93,98,104);
+    let d = ordinary_short_used_line(fs,bytes,path,q104,limit,id,104,109);
+    let points = a + b.skip(85) + c.skip(94) + d.skip(105);
+    assert forall |pc: int| 80 <= pc <= 84 implies (#[trigger] a[pc]) == points[pc] by {}
+    assert forall |pc: int| 84 <= pc <= 93 implies (#[trigger] b[pc]) == points[pc] by {}
+    assert forall |pc: int| 93 <= pc <= 104 implies (#[trigger] c[pc]) == points[pc] by {}
+    assert forall |pc: int| 104 <= pc <= 109 implies (#[trigger] d[pc]) == points[pc] by {}
+    ordinary_short_used_join_line(fs,id,a,points,80,84);
+    ordinary_short_used_join_block(fs,id,b,points,84,87,93);
+    ordinary_short_used_join_block(fs,id,c,points,93,98,104);
+    ordinary_short_used_join_line(fs,id,d,points,104,109);
+    assert(ordinary_short_used_last_steps(fs,id,points));
+    (q104+5,points)
+}
+
+/// Recover the actual arguments, decoded edges and first return of div_used.
+#[verifier::spinoff_prover]
+proof fn ordinary_short_used_call(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    call: int, limit: int, id: usize) -> (out: (int, UsedCall))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        used_code(fs,id), 0 <= call < limit < path.v.len(),
+        path.v[call].active.kind(fs) == Call(id),
+        path.v[call].active.id < fs.len(),
+        path.v[call].active.vm.frame.pc < fs[path.v[call].active.id as int].code@.len(),
+        path.v[limit].callers.len() <= path.v[call].callers.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+    ensures ({
+        let (back, trace) = out;
+        &&& call+1 < back <= limit && trace.steps(fs,id)
+        &&& trace.caller == path.v[call] && trace.entered == path.v[call+1]
+        &&& trace.exit == path.v[back-1] && trace.next == path.v[back]
+    }),
+{
+    reveal(used_code);
+    let v = path.v;
+    let start = call+1;
+    RowTrace::launch_vm_step(fs,bytes,v,call);
+    assert(v[call].call(fs,v[start]));
+    let (q56,a) = ordinary_short_used_first(fs,bytes,path,start,limit,id);
+    let (q80,b) = ordinary_short_used_middle(fs,bytes,path,q56,limit,id);
+    let (exit,c) = ordinary_short_used_last(fs,bytes,path,q80,limit,id);
+    assert(USED@[109] == Kind::Finish) by(compute);
+    assert(v[exit].active.kind(fs) == Kind::Finish && v[exit].callers == v[start].callers);
+    assert(exit < limit);
+    RowTrace::launch_vm_step(fs,bytes,v,exit);
+    assert(v[exit].resume(fs,v[exit+1]));
+    let points = a + b.skip(57) + c.skip(81);
+    assert forall |pc: int| 0 <= pc <= 56 implies (#[trigger] a[pc]) == points[pc] by {}
+    assert forall |pc: int| 56 <= pc <= 80 implies (#[trigger] b[pc]) == points[pc] by {}
+    assert forall |pc: int| 80 <= pc <= 109 implies (#[trigger] c[pc]) == points[pc] by {}
+    ordinary_short_used_join_line(fs,id,a,points,0,18);
+    ordinary_short_used_join_block(fs,id,a,points,18,21,25);
+    ordinary_short_used_join_block(fs,id,a,points,25,30,36);
+    ordinary_short_used_join_block(fs,id,a,points,36,39,45);
+    ordinary_short_used_join_block(fs,id,a,points,45,50,56);
+    ordinary_short_used_join_line(fs,id,b,points,56,60);
+    ordinary_short_used_join_block(fs,id,b,points,60,63,69);
+    ordinary_short_used_join_block(fs,id,b,points,69,74,80);
+    ordinary_short_used_join_line(fs,id,c,points,80,84);
+    ordinary_short_used_join_block(fs,id,c,points,84,87,93);
+    ordinary_short_used_join_block(fs,id,c,points,93,98,104);
+    ordinary_short_used_join_line(fs,id,c,points,104,109);
+    let source = ordinary_short_used_frame(points);
+    let trace = UsedCall {caller: v[call], entered: v[start], exit: v[exit], next: v[exit+1], ..source};
+    reveal(UsedCall::edge);
+    assert forall |pc: int| source.edge(fs,id,pc) implies #[trigger] trace.edge(fs,id,pc) by {}
+    reveal(UsedCall::steps);
+    assert(trace.steps(fs,id));
+    (exit+1,trace)
+}
+
+spec fn ordinary_short_early_high_steps(fs: Seq<Function>, id: usize, neg: usize, used: usize,
+    code: SumPart, inv: Seq<NegCall>, used_call: UsedCall) -> bool {
+    let z = code.at;
+    &&& code.steps(fs,id,303,308) && ordinary_short_early_neg_steps(fs,neg,code,inv,308)
+    &&& code.trial_start_if(fs,id,309,320)
+    &&& code.trial_start_taken(309) ==> {
+        &&& code.steps(fs,id,310,317) && used_call.caller == z[317]
+        &&& used_call.steps(fs,used) && used_call.next == z[318]
+        &&& string_local(fs,id,z[318],z[319]) && string_dispatch(fs,id,z[319],z[320])
+    }
+    &&& string_dispatch(fs,id,z[320],z[321])
+}
+
+/// Project the high branch and its optional div_used invocation.
+#[verifier::spinoff_prover]
+proof fn ordinary_short_early_high(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize, used: usize)
+    -> (out: (int, SumPart, Seq<NegCall>, UsedCall))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        slots_early_code(fs,id,neg,used), 0 <= first <= limit < path.v.len(),
+        ({
+            let a = path.v[first];
+            &&& a.active.id == id && a.active.vm.frame.pc == 303
+            &&& path.v[limit].callers.len() <= a.callers.len()
+            &&& matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish)
+        }),
+    ensures ({
+        let (next, code, inv, used_call) = out;
+        &&& first < next <= limit && ordinary_short_early_high_steps(fs,id,neg,used,code,inv,used_call)
+        &&& code.at.len() == 322 && code.ready.len() == 322 && inv.len() == 322
+        &&& code.at[303] == path.v[first] && code.at[321] == path.v[next]
+        &&& path.v[next].active.id == id && path.v[next].active.vm.frame.pc == 321
+        &&& path.v[next].callers == path.v[first].callers
+    }),
+{
+    reveal(slots_early_code);
+    ordinary_short_early_code(fs,id,neg,used);
+    let v = path.v;
+    let a = v[first];
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,id,303,308);
+    let q308 = first+5;
+    let n308 = ordinary_short_child_not(fs,bytes,path,q308,limit,neg);
+    n308.advance(fs,neg);
+    let q309 = q308+5;
+    let take = v[q309].active.vm.stack.last().value != 0;
+    RowTrace::parse_recover_line_control(fs,bytes,v,q309,limit);
+    let q310 = q309+1;
+    let mut q318 = q310;
+    // No UsedCall obligation exists on the skipped arm.
+    let mut used_call = ordinary_short_used_frame(seq![a]);
+    let q320 = if take {
+        ordinary_proper_scalar_run(fs,bytes,path,q310,limit,id,310,317);
+        let (back, actual) = ordinary_short_used_call(fs,bytes,path,q310+7,limit,used);
+        actual.advance(fs,used);
+        q318 = back;
+        used_call = actual;
+        ordinary_proper_scalar_run(fs,bytes,path,q318,limit,id,318,319);
+        assert(ordinary_proper_scalar_edge(fs,v,q318,id,318,318));
+        RowTrace::parse_recover_line_control(fs,bytes,v,q318+1,limit);
+        q318+2
+    } else {
+        q310
+    };
+    RowTrace::parse_recover_line_control(fs,bytes,v,q320,limit);
+    let next = q320+1;
+    let at = Seq::new(322, |pc: int| {
+        if 303 <= pc <= 308 {v[first+pc-303]}
+        else if pc == 309 {v[q309]}
+        else if take && 310 <= pc <= 317 {v[q310+pc-310]}
+        else if take && 318 <= pc <= 319 {v[q318+pc-318]}
+        else if pc == 320 {v[q320]}
+        else if pc == 321 {v[next]}
+        else {a}
+    });
+    let code = SumPart {at, ready: Seq::new(322, |pc: int| at[pc].active.vm)};
+    let inv = Seq::new(322, |pc: int| n308);
+    reveal(SumPart::steps);
+    reveal(SumPart::edge);
+    assert forall |pc: int| 303 <= pc < 308 || take && 310 <= pc < 317
+        implies #[trigger] code.edge(fs,id,pc) by {
+        if pc < 308 { assert(ordinary_proper_scalar_edge(fs,v,first,id,303,pc)); }
+        else { assert(ordinary_proper_scalar_edge(fs,v,q310,id,310,pc)); }
+    }
+    assert(ordinary_short_early_high_steps(fs,id,neg,used,code,inv,used_call));
+    (next,code,inv,used_call)
+}
+
+/// Build the early-pair certificate through PC322 and the common mask test.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_short_child_early_trace(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    round: TrialDispatch, visit: ShortTrialVisit, first: int, finish: int, slots: usize, neg: usize, used: usize)
+    -> (out: (int, SlotsEarlyTrace))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        slots_early_code(fs,slots,neg,used), visit.on_path(fs,path.v,first,finish,round),
+        round.entered.active.id == slots,
+        ({
+            let l = round.entered.active.slots;
+            let b = l[2].value;
+            &&& b > 0 && b != 3 && b != b & 0u64.wrapping_sub(b) && l[3].value < 2
+        }),
+    ensures ({
+        let (next, trace) = out;
+        &&& trace.steps(round,fs,slots,neg,used) && trace.entry.start() == path.v[visit.call+1]
+        &&& if trace.code.trial_start_taken(327) {
+            next == visit.back-1
+        } else {
+            visit.call+1 < next < visit.back
+            && trace.code.at[331] == path.v[next] && path.v[next].active.vm.frame.pc == 331
+        }
+    }),
+{
+    reveal(slots_early_code);
+    reveal(slots_late_code);
+    reveal(slots_power_code);
+    let v = path.v;
+    let (start, entry) = ordinary_short_child_start(fs,bytes,path,round,visit,first,finish,slots,neg);
+    entry.advance(fs,slots,neg,v[visit.call]);
+    let limit = visit.back-1;
+    RowTrace::ordinary_first_shallow(fs,bytes,v,visit.call+1);
+    let (test, head) = ordinary_short_non_power_prefix(fs,bytes,path,start,limit,slots,neg);
+    assert(!head.trial_start_taken(200));
+    RowTrace::parse_recover_line_control(fs,bytes,v,test,limit);
+    let (arm, reach, pre) = ordinary_short_early_reach(fs,bytes,path,test+1,limit,slots,neg,used);
+    let take = reach.trial_start_taken(258);
+    let (q321, body, post, used_call) = if take {
+        let (q,b,i) = ordinary_short_early_low(fs,bytes,path,arm,limit,slots,neg,used);
+        (q,b,i,ordinary_short_used_frame(seq![v[arm]]))
+    } else {
+        ordinary_short_early_high(fs,bytes,path,arm,limit,slots,neg,used)
+    };
+    RowTrace::parse_recover_line_control(fs,bytes,v,q321,limit);
+    let (next, tail) = ordinary_short_non_power_return(fs,bytes,path,round,visit,first,q321+1,finish,slots,neg);
+    let code = SumPart {
+        at: head.at + reach.at.skip(201) + body.at.skip(259) + tail.at.skip(322),
+        ready: head.ready + reach.ready.skip(201) + body.ready.skip(259) + tail.ready.skip(322)
+    };
+    let inv = pre + post.skip(259);
+    reveal(SumPart::steps);
+    reveal(SumPart::edge);
+    assert forall |pc: int| 103 <= pc < 200 && head.edge(fs,slots,pc)
+        || 216 <= pc < 258 && reach.edge(fs,slots,pc)
+        || 259 <= pc < 321 && body.edge(fs,slots,pc)
+        || 322 <= pc < 331 && tail.edge(fs,slots,pc)
+        implies #[trigger] code.edge(fs,slots,pc) by {
+        if pc < 200 {
+            assert(code.at[pc] == head.at[pc] && code.at[pc+1] == head.at[pc+1]);
+            assert(code.ready[pc] == head.ready[pc]);
+        } else if pc < 258 {
+            assert(code.at[pc] == reach.at[pc] && code.at[pc+1] == reach.at[pc+1]);
+            assert(code.ready[pc] == reach.ready[pc]);
+        } else if pc < 321 {
+            assert(code.at[pc] == body.at[pc] && code.at[pc+1] == body.at[pc+1]);
+            assert(code.ready[pc] == body.ready[pc]);
+        } else {
+            assert(code.at[pc] == tail.at[pc] && code.at[pc+1] == tail.at[pc+1]);
+            assert(code.ready[pc] == tail.ready[pc]);
+        }
+    }
+    let trace = SlotsEarlyTrace {entry,code,inv,used_call};
+    reveal(SlotsEarlyTrace::steps);
+    assert(trace.steps(round,fs,slots,neg,used));
+    (next,trace)
 }
 
 /// Read every short scan round and the final output from the same path.
