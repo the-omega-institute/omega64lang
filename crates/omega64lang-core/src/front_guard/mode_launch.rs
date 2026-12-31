@@ -12796,9 +12796,8 @@ pub(crate) proof fn ordinary_row_limit_path(
 
 #[verifier::spinoff_prover]
 pub(crate) proof fn ordinary_row_first_field_code(fs: Seq<Function>, row: usize)
-    requires row < fs.len(), operation_site(fs[row as int].code@),
+    requires parse_write_code(fs, row), operation_site(fs[row as int].code@),
         valid_program(fs, PRIMITIVES@), fs[row as int].code@.len() <= usize::MAX,
-        fs[row as int].code@[12].depth == 0,
     ensures crate::procedure::valid_function(fs, PRIMITIVES@, row as int), ({
         let c = fs[row as int].code@;
         &&& 17 < c.len()
@@ -12811,6 +12810,8 @@ pub(crate) proof fn ordinary_row_first_field_code(fs: Seq<Function>, row: usize)
     }),
 {
     reveal(operation_site);
+    reveal(parse_write_code);
+    ordinary_row_limit_code(fs, row);
     crate::audit_rules::buffer_rows();
     crate::procedure::next_depth(fs, PRIMITIVES@, row as int, 12, false, 0, 1);
     crate::procedure::next_depth(fs, PRIMITIVES@, row as int, 13, false, 0, 1);
@@ -12846,8 +12847,8 @@ proof fn ordinary_row_first_field_turns(
     fs: Seq<Function>, bytes: Seq<u8>, a: ModeMachine, heaps: Seq<ReplayHeap>,
     row: usize, measured: Seq<(Seq<u64>, u64)>,
 ) -> (visit: Seq<ModeMachine>)
-    requires row < fs.len(), operation_site(fs[row as int].code@), valid_program(fs, PRIMITIVES@),
-        fs[row as int].code@.len() <= usize::MAX && fs[row as int].code@[12].depth == 0,
+    requires parse_write_code(fs, row), operation_site(fs[row as int].code@), valid_program(fs, PRIMITIVES@),
+        fs[row as int].code@.len() <= usize::MAX,
         ordinary_row_first_field_start(a, row), ordinary_row_first_field_measurement(a, measured),
         a.heap.kind() == 0 && a.heap.valid() && a.heap.size() <= usize::MAX && a.segment.shaped(),
         heaps.len() > 0 && heaps.last().valid() && heaps.last().words() == a.heap.words(),
@@ -12895,8 +12896,8 @@ pub(crate) proof fn ordinary_row_first_field_path(
     fs: Seq<Function>, bytes: Seq<u8>, row: usize, field_bytes: Seq<u8>,
     w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, measured: Seq<(Seq<u64>, u64)>,
 ) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
-    requires row < fs.len(), operation_site(fs[row as int].code@), valid_program(fs, PRIMITIVES@),
-        fs[row as int].code@.len() <= usize::MAX && fs[row as int].code@[12].depth == 0,
+    requires parse_write_code(fs, row), operation_site(fs[row as int].code@), valid_program(fs, PRIMITIVES@),
+        fs[row as int].code@.len() <= usize::MAX,
         121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
         ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int), mode_zero_parse_prefix(fs, bytes, w, path),
         ordinary_row_first_field_start(w.last(), row), ordinary_row_first_field_measurement(w.last(), measured),
