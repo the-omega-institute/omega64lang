@@ -8855,8 +8855,9 @@ fn ordinary_first_zero_fields_model(
     Ghost((turns, answers, returned))
 }
 #[verifier::spinoff_prover]
-fn ordinary_empty_skip_model(
+fn ordinary_parse_fields_gate_model(
     h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, table: u64, compiler: &[u8],
+    Ghost(word): Ghost<ReplayWord>,
     Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
     Ghost(p): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>,
     Ghost(trace): Ghost<OrdinaryLineTrace>,
@@ -8872,11 +8873,12 @@ fn ordinary_empty_skip_model(
             &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
             &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
             &&& a.id == sites.parse && a.vm.frame.pc == 26 && a.vm.frame.base == 0
-            &&& a.vm.stack == seq![expansion::lit(table)] && a.slots.len() == 8
+            &&& a.vm.stack == seq![word] && word.value == table && a.slots.len() == 8
+            &&& expansion::sourced(old(segment), word)
             &&& a.vm.fuel == old(h).fuel && a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
             &&& a.segment == *old(segment) && a.segment.shaped()
             &&& a.heap.valid() && a.heap.handle(table as int) && !crate::buffer_rules::is_stream_spec(0, table)
-            &&& a.heap.words()[table as int]@.len() == 0
+            &&& a.heap.words()[table as int]@.len() <= 524288
         }),
         old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
         old(h).stack@ == seq![table] && old(h).fuel >= 6,
@@ -8893,10 +8895,12 @@ fn ordinary_empty_skip_model(
             &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
             &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
             &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, extended)
-            &&& b == (ModeMachine { slots: a.slots.update(6, expansion::lit(table)), vm: b.vm, segment: *final(segment), ..a })
-            &&& b.vm.frame == (crate::control::ReplayFrame { pc: 38, ..a.vm.frame })
+            &&& b == (ModeMachine { slots: a.slots.update(6, word), vm: b.vm, segment: *final(segment), ..a })
+            &&& b.vm.frame == (crate::control::ReplayFrame {
+                pc: if old(h).heap@[table as int]@.len() == 0 { 38 } else { 30 }, ..a.vm.frame })
             &&& b.vm.stack.len() == 0 && b.vm.fuel == final(h).fuel && extended.seg.last() == *final(segment)
-            &&& p.at[38].live
+            &&& extended.v.last().heaps == trace.2.v.last().heaps.push(trace.2.v.last().heaps.last())
+            &&& expansion::sourced(final(segment), word) && p.at[b.vm.frame.pc as int].live
         }),
 {
     let ghost (w, o, path) = trace;
@@ -8905,13 +8909,13 @@ fn ordinary_empty_skip_model(
         crate::buffer_rules::byte_units();
         assert(h.valid(table));
     }
-    let (condition, Ghost(states)) = binary::ordinary_empty_skip_read(h, table,
+    let (condition, Ghost(states)) = binary::ordinary_parse_fields_gate_read(h, table,
         Ghost((fs, compiler@, files, sites.parse, p)));
     let (seal, written) = segment.expand(expansion::Expansion::Condition(crate::control::literal(condition)))?;
     let ghost steps = Seq::new(states.len(), |i: int| (states[i].stack@, states[i].fuel));
-    let ghost result = crate::front_guard::ordinary_empty_skip_path(
+    let ghost result = crate::front_guard::ordinary_parse_fields_gate_path(
         fs, compiler@, sites.parse, sites.line, sites.fields, sites.row, w, o, path,
-        table, steps, *segment, (seal, written.unwrap()));
+        word, steps, *segment, (seal, written.unwrap()));
     Ok(Ghost(result))
 }
 
@@ -8971,7 +8975,7 @@ fn ordinary_empty_backedge_model(
             &&& final(h).stack@.len() == 0 && final(h).fuel + 13 == old(h).fuel
         }),
 {
-    let Ghost(skipped) = ordinary_empty_skip_model(h, segment, table, compiler,
+    let Ghost(skipped) = ordinary_parse_fields_gate_model(h, segment, table, compiler, Ghost(expansion::lit(table)),
         Ghost(fs), Ghost(files), Ghost(p), Ghost(sites), Ghost(trace))?;
     let ghost after_skip = *segment;
     let ghost before_advance = *h;

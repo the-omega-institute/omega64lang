@@ -3058,9 +3058,9 @@ pub(super) fn ordinary_zero_fields_read(
     ((0, end), Ghost(states))
 }
 
-// The empty-table branch uses the length read by the same receiver.
+// Both field-table branches use the length read by the same receiver.
 #[verifier::spinoff_prover]
-pub(super) fn ordinary_empty_skip_read(
+pub(super) fn ordinary_parse_fields_gate_read(
     h: &mut H, table: u64, Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
 ) -> (out: (u64, Ghost<Seq<H>>))
     requires ({
@@ -3076,17 +3076,18 @@ pub(super) fn ordinary_empty_skip_read(
     old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
     old(h).stack@ == seq![table] && old(h).fuel >= 6
         && old(h).valid(table) && !crate::buffer_rules::is_stream_spec(0, table)
-        && old(h).heap@[table as int]@.len() == 0,
+        && old(h).heap@[table as int]@.len() <= 524288,
     ensures ({
         let (condition, view) = out;
         let states = view@;
-        &&& condition == 0 && states.len() == 4 && states[3] == *final(h)
+        &&& condition == old(h).heap@[table as int]@.len()
+        &&& states.len() == 4 && states[3] == *final(h)
         &&& states[0].stack@.len() == 0 && states[0].fuel + 1 == old(h).fuel
         &&& states[1].stack@ == seq![table] && states[1].fuel + 2 == old(h).fuel
         &&& states[2].stack@ == seq![condition] && states[2].fuel + 5 == old(h).fuel
         &&& final(h).stack@.len() == 0 && final(h).fuel + 6 == old(h).fuel
         &&& final(h).fault == 0 && old(h).env(final(h)) && old(h).heap@ == final(h).heap@
-        &&& site.4.at[38].live
+        &&& site.4.at[if condition == 0 {38int} else {30int}].live
     }),
 {
     proof {
@@ -3094,7 +3095,6 @@ pub(super) fn ordinary_empty_skip_read(
         render::flow::follow(p, fs, bytes, files, id, 26, 27);
         render::flow::follow(p, fs, bytes, files, id, 27, 28);
         render::flow::follow(p, fs, bytes, files, id, 28, 29);
-        render::flow::follow(p, fs, bytes, files, id, 29, 38);
         assert forall |pc: int| 26 <= pc <= 29 implies #[trigger] p.emit[pc] by {
             assert(p.at[pc].live);
             render::flow::emitted(p, fs, bytes, files, id, pc);
@@ -3109,6 +3109,10 @@ pub(super) fn ordinary_empty_skip_read(
     let _ = h.op(13);
     let ghost length = *h;
     let condition = h.take();
+    proof {
+        let (fs, bytes, files, id, p) = site;
+        render::flow::follow(p, fs, bytes, files, id, 29, if condition == 0 {38int} else {30int});
+    }
     let ghost states = seq![stored, read, length, *h];
     (condition, Ghost(states))
 }
