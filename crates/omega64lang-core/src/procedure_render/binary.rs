@@ -1849,8 +1849,93 @@ pub(super) fn ordinary_line_cursor_advance(
     Ghost(states)
 }
 
-// The first line scan on input beginning with LF. The two direct pop
-// bindings come from the callee's original two generated argument locals.
+// Bind the two original argument locals of line_end on the caller's H.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_line_enter_read(
+    h: &mut H,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions)>,
+) -> (out: ((u64, u64), Ghost<H>))
+    requires ({
+        let (fs, bytes, files, parse, line, caller, child) = site;
+        &&& parse < fs.len() && line < parse && procedure::valid_program(fs, PRIMITIVES@)
+        &&& 19 < fs[parse as int].code@.len()
+        &&& fs[parse as int].code@[19].kind == Kind::Call(line)
+        &&& caller.located(fs, bytes, parse, files) && caller.at[19].live
+        &&& child.located(fs, bytes, line, files)
+        &&& fs[line as int].args == 2 && fs[line as int].slots == 2
+    }),
+    old(h).fault == 0 && old(h).stack@.len() == 2 && old(h).fuel >= 2,
+    ensures ({
+        let (fs, bytes, files, parse, line, caller, child) = site;
+        let callee = fs[line as int];
+        let start = child.before.rust.len() + render::header(line, callee).len() as int;
+        let stack = old(h).stack@;
+        &&& caller.emit[19] && child.at[0].live
+        &&& files.rust.subrange(caller.at[19].out.rust.len() as int,
+            caller.at[20].out.rust.len() as int)
+            == statement::rust_line(fs[parse as int].code@[19], bytes, true)
+        &&& render::entry_take(callee, stack, 2, 0, files.rust, start)
+        &&& render::entry_take(callee, stack, 2, 1, files.rust, start)
+        &&& out.0 == (stack[0], stack[1]) && out.1@ == *final(h)
+        &&& final(h).stack@.len() == 0 && final(h).fault == 0
+        &&& final(h).fuel + 2 == old(h).fuel
+        &&& old(h).env(final(h)) && final(h).heap == old(h).heap
+        &&& final(h).heap@ == old(h).heap@
+    }),
+{
+    proof {
+        let (fs, bytes, files, parse, line, caller, child) = site;
+        render::flow::emitted(caller, fs, bytes, files, parse, 19);
+        ordinary_guard_statement(caller, fs, bytes, files, parse, 19);
+        // The two byte spans depend on the successful pops at the minimum fuel.
+        render::entry_step(child, fs, bytes, files, line, h.stack@, 2, 0);
+        render::entry_step(child, fs, bytes, files, line, h.stack@, 2, 1);
+        assert(child.at[0].live);
+    }
+    let cursor = h.take();
+    let source = h.take();
+    ((source, cursor), Ghost(*h))
+}
+
+// Push the final cursor word. Finish belongs to the first-return consumer.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_line_final_get(
+    h: &mut H, cursor: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+)
+    requires ({
+        let (fs, bytes, files, line, p) = site;
+        &&& line < fs.len() && procedure::valid_function(fs, PRIMITIVES@, line as int)
+        &&& 22 < fs[line as int].code@.len() && p.located(fs, bytes, line, files) && p.at[21].live
+        &&& fs[line as int].code@[21].kind == Kind::Local(crate::control::Local::Get(1))
+        &&& fs[line as int].code@[22].kind == Kind::Finish
+    }),
+    old(h).fault == 0 && old(h).stack@.len() == 0 && old(h).fuel > 0,
+    ensures ({
+        let (fs, bytes, files, line, p) = site;
+        &&& p.at[22].live && p.emit[21] && p.emit[22]
+        &&& files.rust.subrange(p.at[21].out.rust.len() as int, p.at[22].out.rust.len() as int)
+            == statement::rust_line(fs[line as int].code@[21], bytes, true)
+        &&& files.rust.subrange(p.at[22].out.rust.len() as int, p.at[23].out.rust.len() as int)
+            == statement::rust_line(fs[line as int].code@[22], bytes, true)
+        &&& final(h).stack@ == seq![cursor] && final(h).fault == 0
+        &&& final(h).fuel + 1 == old(h).fuel
+        &&& old(h).env(final(h)) && final(h).heap == old(h).heap
+        &&& final(h).heap@ == old(h).heap@
+    }),
+{
+    proof {
+        let (fs, bytes, files, line, p) = site;
+        render::flow::follow(p, fs, bytes, files, line, 21, 22);
+        render::flow::emitted(p, fs, bytes, files, line, 21);
+        render::flow::emitted(p, fs, bytes, files, line, 22);
+        ordinary_guard_statement(p, fs, bytes, files, line, 21);
+        ordinary_guard_statement(p, fs, bytes, files, line, 22);
+    }
+    let _ = h.p(cursor);
+}
+
+// The first line scan on input beginning with LF.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_first_lf_read(
     h: &mut H,
@@ -1905,13 +1990,9 @@ pub(super) fn ordinary_first_lf_read(
         &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@
     }),
 {
+    let ((source, cursor), Ghost(entered)) = ordinary_line_enter_read(h, Ghost(site));
     proof {
-        let (fs, bytes, files, parse, line, caller, child) = site;
-        render::flow::emitted(caller, fs, bytes, files, parse, 19);
-        ordinary_guard_statement(caller, fs, bytes, files, parse, 19);
-        render::entry_step(child, fs, bytes, files, line, h.stack@, h.fuel as usize, 0);
-        render::entry_step(child, fs, bytes, files, line, h.stack@, h.fuel as usize, 1);
-        assert(child.at[0].live);
+        let (fs, bytes, files, _, line, _, child) = site;
         render::flow::follow(child, fs, bytes, files, line, 0, 1);
         render::flow::follow(child, fs, bytes, files, line, 1, 2);
         render::flow::follow(child, fs, bytes, files, line, 2, 3);
@@ -1925,9 +2006,6 @@ pub(super) fn ordinary_first_lf_read(
             ordinary_guard_statement(child, fs, bytes, files, line, pc);
         }
     }
-    let cursor = h.take();
-    let source = h.take();
-    let ghost entered = *h;
     let ((measured_length, at_end), Ghost(head)) = ordinary_line_length_read(h, source, cursor);
     proof { assert(!at_end); }
     let ((measured_byte, is_lf), Ghost(tail)) = ordinary_line_byte_read(h, source, cursor,
@@ -1936,14 +2014,10 @@ pub(super) fn ordinary_first_lf_read(
         assert(is_lf);
         let (fs, bytes, files, _, line, _, child) = site;
         render::flow::follow(child, fs, bytes, files, line, 14, 21);
-        render::flow::follow(child, fs, bytes, files, line, 21, 22);
-        assert forall |pc: int| pc == 14 || 21 <= pc <= 22 implies #[trigger] child.emit[pc] by {
-            assert(child.at[pc].live);
-            render::flow::emitted(child, fs, bytes, files, line, pc);
-            ordinary_guard_statement(child, fs, bytes, files, line, pc);
-        }
+        render::flow::emitted(child, fs, bytes, files, line, 14);
+        ordinary_guard_statement(child, fs, bytes, files, line, 14);
     }
-    let _ = h.p(cursor);
+    ordinary_line_final_get(h, cursor, Ghost((site.0, site.1, site.2, site.4, site.6)));
     let ghost states = seq![entered] + head + tail + seq![*h];
     ((measured_length, measured_byte), Ghost(states))
 }
