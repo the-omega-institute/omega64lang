@@ -13608,6 +13608,7 @@ pub(crate) proof fn ordinary_lookup_slot_prefix_path(
     ordinary_line_project_record_at(fs, bytes, turns, extended, j+2);
     ordinary_line_project_record_at(fs, bytes, turns, extended, j+3);
     ordinary_line_project_record_at(fs, bytes, turns, extended, j+4);
+    assert(RowTrace::ordinary_edges(fs, bytes, v, extended.seg));
     assert(RowTrace::ordinary_operation(fs, bytes, v[j+2], v[j+3], extended.seg[j+2], extended.seg[j+3]));
     assert(RowTrace::ordinary_operation(fs, bytes, v[j+3], v[j+4], extended.seg[j+3], extended.seg[j+4]));
     (turns, answers, extended)
