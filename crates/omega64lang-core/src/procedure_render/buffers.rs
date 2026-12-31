@@ -8777,6 +8777,103 @@ spec fn ordinary_outer_tail_cost(input: Seq<u8>, bound: int, stop: ReplayWord, c
     if bound == stop.value { 0 } else if input[bound] == 35 && comments.value == 1 { 19 } else { 68 }
 }
 
+// Initialise the formal scan at the actual field call, after its first guard.
+#[verifier::spinoff_prover]
+fn ordinary_nonempty_field_scan_start(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, source: ReplayWord,
+    cursor: ReplayWord, stop: ReplayWord, compiler: &[u8],
+    Ghost(input): Ghost<Seq<u8>>, Ghost(observed): Ghost<crate::front_guard::LineScan>,
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(q): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>,
+    Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<(u64, Ghost<(OrdinaryLineTrace, RowPoint, crate::front_guard::FieldTrace,
+    crate::front_guard::FieldScan)>), crate::scalar_closure::SealFault>)
+    requires ({
+        let (w, o, path) = trace;
+        let a = w.last();
+        let i = path.v.len()-1;
+        let before = &path.v.last().heaps.last();
+        &&& crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row)
+        &&& procedure::valid_program(fs, procedure::PRIMITIVES@)
+        &&& fs[sites.parse as int].code@.len() <= usize::MAX
+        &&& p.located(fs, compiler@, sites.parse, files) && p.at[25].live
+        &&& q.located(fs, compiler@, sites.fields, files)
+        &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+        &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+        &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+        &&& crate::front_guard::ordinary_nonempty_fields_machine(a, sites.parse)
+        &&& a.slots[0] == source && a.slots[3] == cursor
+        &&& a.vm.stack == seq![source, cursor, stop, expansion::lit(1)]
+        &&& a.vm.fuel == old(h).fuel && a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+        &&& a.heap.balanced() && a.segment == *old(segment)
+        &&& old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0 && old(h).fuel >= 15
+        &&& old(h).stack@ == seq![source.value, cursor.value, stop.value, 1u64]
+        &&& expansion::sourced(old(segment), cursor) && expansion::sourced(old(segment), stop)
+        &&& crate::front_guard::token_bytes(before, source.value, input)
+        &&& observed.end == path.v[i-7].active && observed.end.slots.len() == 2 && observed.end.slots[1] == stop
+        &&& stop.value == crate::front_guard::line_limit(input, cursor.value as int)
+        &&& observed.steps(fs, sites.line, before, source.value, cursor.value as int,
+            observed.passes.len(), stop.value)
+    }),
+    ensures old(h).env(final(h)) && old(h).empty_added(final(h)) && final(segment).shaped(),
+        final(h).stack@.len() == 0 && final(h).fault == 0 && final(h).fuel+15 == old(h).fuel,
+        forall |word: ReplayWord| #[trigger] expansion::sourced(old(segment), word)
+            ==> expansion::sourced(final(segment), word),
+        out.is_ok() ==> ({
+            let (table, evidence) = out.unwrap();
+            let (next, head, run, scan) = evidence@;
+            let i = trace.2.v.len()-1;
+            &&& ordinary_line_extends(trace, next)
+            &&& table == old(h).heap@.len() && head.active.slots[4] == expansion::lit(table)
+            &&& ordinary_outer_after_guard(final(h), final(segment), fs, compiler@, sites.fields,
+                source, cursor, stop, expansion::lit(1), input, next, i+4, head)
+            &&& q.at[9].live && p.at[26].live
+            &&& scan.ordinary_prefix(fs, sites.fields, head, head, run, input, cursor.value as int, source.value, table)
+            &&& scan.words.len() == 0 && run.log.len() == 0 && run.heap == head.heaps
+            &&& run.line == observed && run.stop == stop.value
+            &&& run.line.steps(fs, sites.line, &trace.2.v.last().heaps.last(), source.value, cursor.value as int,
+                run.line_visits, run.stop)
+            &&& run.entry.steps(fs, sites.fields, &trace.2.v.last().heaps.last(), &head.heaps[0], table)
+        }),
+{
+    let ghost (w, o, path) = trace;
+    let ghost i = path.v.len()-1;
+    let (table, _, _, Ghost(next)) = ordinary_nonempty_fields_model(
+        h, segment, source.value, cursor, stop, compiler, Ghost(fs), Ghost(files), Ghost(p), Ghost(q),
+        Ghost(sites), Ghost(w), Ghost(o), Ghost(path))?;
+    proof {
+        assert(ordinary_line_extends(trace, next));
+        crate::front_guard::ordinary_parse_row_frame(fs, compiler@, w, path, i);
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+        assert(next.2.v[i] == path.v[i] && next.2.v[i-7] == path.v[i-7]);
+        assert(w[i] == w.last() && path.v[i] == path.v.last());
+        assert(7 <= i && i+4 < next.2.v.len());
+        let caller = next.2.v[i].active;
+        assert(caller.id == sites.parse && caller.vm.frame.pc == 25 && caller.vm.frame.base == 0);
+        assert(caller.slots.len() == 8 && caller.vm.stack.len() == caller.vm.frame.base+4);
+        assert(caller.vm.stack.skip(caller.vm.frame.base as int) =~= caller.vm.stack);
+        assert(caller.vm.stack == seq![caller.slots[0], caller.slots[3], observed.end.slots[1], expansion::lit(1)]);
+        assert(crate::front_guard::FieldEntry::ordinary_call_site(next.2.v, i, sites.parse, observed));
+    }
+    let ghost (entry, before, head) = crate::front_guard::ordinary_field_entry_at(
+        fs, compiler@, next.0, next.2, sites.parse, sites.line, sites.fields, sites.row, i, observed);
+    let ghost (run, scan) = crate::front_guard::FieldScan::ordinary_begin(
+        fs, sites.parse, sites.line, sites.fields, sites.row, head, observed, entry,
+        &before, input, cursor.value as int, source.value, table);
+    proof {
+        let _ = scan.ordinary_next_range(fs, sites.parse, sites.line, sites.fields, sites.row, head, head,
+            run, input, cursor.value as int, source.value, table);
+        crate::front_guard::ordinary_outer_field_guard_history(fs, compiler@, next.0, next.2,
+            sites.parse, sites.line, sites.fields, sites.row, i+4, head);
+        crate::front_guard::ordinary_parse_row_frame(fs, compiler@, next.0, next.2, next.0.len()-1);
+        assert(head.active.slots == next.0.last().slots);
+        assert(next.2.v.last().heaps == next.2.v[i+4].heaps);
+        assert(ordinary_outer_after_guard(h, segment, fs, compiler@, sites.fields, source, cursor,
+            stop, expansion::lit(1), input, next, i+4, head));
+    }
+    Ok((table, Ghost((next, head, run, scan))))
+}
+
 // Consume the already executed guard on entry. A blank step executes and
 // records the next guard, exactly where the original loop does.
 #[verifier::spinoff_prover]
