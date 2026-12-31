@@ -4712,6 +4712,95 @@ fn ordinary_field_space_model(
     Ok((word, Ghost(result)))
 }
 
+// Consume the whitespace word returned by f4 and preserve its origin through If.
+#[verifier::spinoff_prover]
+fn ordinary_field_blank_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, byte: ReplayWord, space: ReplayWord, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>, Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<(bool, Ghost<OrdinaryLineTrace>), crate::scalar_closure::SealFault>)
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        p.located(fs, compiler@, sites.fields, files) && p.at[23].live,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == sites.fields && a.vm.frame == (crate::control::ReplayFrame { pc: 23, base: 0, depth: 4 })
+            &&& a.slots.len() == 7 && a.slots[5] == byte && a.vm.stack == seq![space]
+            &&& a.vm.fuel == old(h).fuel && a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.segment == *old(segment) && expansion::sourced(old(segment), byte) && expansion::sourced(old(segment), space)
+        }),
+        space.value == ((byte.value == 32 || byte.value == 9 || byte.value == 10 || byte.value == 13) as u64),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0
+            && old(h).stack@ == seq![space.value] && old(h).fuel >= 11,
+    ensures old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0,
+        final(h).stack@.len() == 0 && final(h).fuel + 11 == old(h).fuel && final(segment).shaped(),
+        forall |word: ReplayWord| #[trigger] expansion::sourced(old(segment), word)
+            ==> expansion::sourced(final(segment), word),
+        out.is_ok() ==> ({
+            let (blank, view) = out.unwrap();
+            let (w, o, path) = trace;
+            let (turns, answers, ext) = view@;
+            let j = w.len()-1;
+            let a = w.last();
+            let b = turns.last();
+            let v = ext.v;
+            let s = ext.seg;
+            &&& ordinary_line_extends(trace, view@)
+            &&& turns.len() == w.len()+5 && answers.len() == o.len()+5 && v.len() == turns.len() && s.len() == turns.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, ext)
+            &&& blank == (space.value == 1 || byte.value == 12)
+            &&& p.at[if blank { 28int } else { 33int }].live
+            &&& b == (ModeMachine { vm: b.vm, segment: *final(segment), ..a })
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: if blank { 28 } else { 33 }, ..a.vm.frame })
+            &&& b.vm.stack.len() == 0 && b.vm.fuel == final(h).fuel
+            &&& turns[j+3].vm.stack[0] == space && turns[j+4].vm.stack.len() == 1
+            &&& (turns[j+4].vm.stack.last().value != 0) == blank
+            &&& turns[j+4].vm.fuel + 10 == a.vm.fuel
+            &&& s[j+2] == *old(segment) && s.last() == *final(segment)
+            &&& v.last().heaps == path.v.last().heaps && v.last().callers == path.v.last().callers
+            &&& crate::front_guard::ordinary_field_blank_edges(fs, sites.fields, v, j)
+            &&& RowTrace::ordinary_operation(fs, compiler@, v[j+2], v[j+3], s[j+2], s[j+3])
+            &&& RowTrace::ordinary_operation(fs, compiler@, v[j+3], v[j+4], s[j+3], s[j+4])
+            &&& RowTrace::ordinary_operation(fs, compiler@, v[j+4], v[j+5], s[j+4], s[j+5])
+        }),
+{
+    let ghost (w, o, path) = trace;
+    let ghost a = w.last();
+    proof {
+        crate::front_guard::ordinary_field_blank_code(fs, sites.parse, sites.line, sites.fields, sites.row);
+        crate::front_guard::ordinary_space_prefix_state(fs, compiler@, w, path);
+        assert(values(a.vm.stack) =~= h.stack@);
+    }
+    let (blank, Ghost(measured)) = binary::ordinary_field_blank_read(h, byte.value,
+        Ghost((fs, compiler@, files, sites.fields, p)));
+    let (eq_seal, eq) = ordinary_field_space_record(segment, 10, byte, crate::control::literal(12))?;
+    let ghost compared = *segment;
+    let joined = ordinary_field_space_record(segment, 8, space, eq.0);
+    proof { ordinary_field_space_source_chain(*old(segment), compared, *segment); }
+    let (or_seal, or) = joined?;
+    let ghost combined = *segment;
+    let branch = segment.expand(expansion::Expansion::Condition(or.0));
+    proof { ordinary_field_space_source_chain(*old(segment), combined, *segment); }
+    let (branch_seal, condition) = branch?;
+    let condition = condition.unwrap();
+    proof {
+        crate::front_guard::ordinary_field_blank_mask(byte.value);
+        assert(blank == (or.0.value != 0));
+        assert(blank == (space.value == 1 || byte.value == 12));
+        assert(crate::front_guard::ordinary_field_blank_record(a, byte, space,
+            (eq_seal, eq, compared), (or_seal, or, combined), (branch_seal, condition, *segment)));
+    }
+    let ghost result = crate::front_guard::ordinary_field_blank_path(fs, compiler@,
+        sites.parse, sites.line, sites.fields, sites.row, w, o, path, byte, space, measured, h.fuel,
+        (eq_seal, eq, compared), (or_seal, or, combined), (branch_seal, condition, *segment));
+    Ok((blank, Ghost(result)))
+}
+
 // Carry the one physical Slice into the projected path at the same PC.
 #[verifier::spinoff_prover]
 fn ordinary_field_slice_model(
