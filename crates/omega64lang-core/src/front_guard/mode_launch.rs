@@ -9555,6 +9555,582 @@ pub(super) proof fn ordinary_selector_prefix_handoff(fs: Seq<Function>, bytes: S
     (end,cols)
 }
 
+#[verifier::spinoff_prover]
+proof fn ordinary_selector_init_buffer_pair(fs: Seq<Function>, bytes: Seq<u8>,
+    v: Seq<RowPoint>, first: int, id: usize, i: int, buffers: ColumnBuffers)
+    requires vm_prefix(fs,bytes,v), column_buffers_code(fs,id), 0 <= i < 6,
+        0 <= first && first+12 < v.len(),
+        buffers.points == Seq::new(7,|j:int| v[first+2*j]),
+        buffers.store == Seq::new(6,|j:int| v[first+2*j+1]),
+        buffers.ready == Seq::new(6,|j:int| v[first+2*j].dispatch_input(fs,v[first+2*j+1])),
+        v[first+2*i].active.id == id && v[first+2*i].active.vm.frame.pc == 6+2*i,
+    ensures buffers.pair(fs,id,i),
+        v[first+2*i+2].active.id == id && v[first+2*i+2].active.vm.frame.pc == 8+2*i,
+{
+    let p = first+2*i;
+    let a = v[p];
+    let b = v[p+1];
+    let c = v[p+2];
+    let full = vm_trace(fs,v,(p+2) as nat);
+    vm_project(fs,bytes,v,(p+2) as nat);
+    assert(column_alloc(fs[id as int].code@,i));
+    assert(a.active.kind(fs) == Kind::Op(12));
+    assert(full.edge(fs,bytes,p));
+    a.launch_vm_data(fs,bytes,b);
+    assert(b.active.kind(fs) == Kind::Local(Local::Set(if i == 0 {20usize} else {(22+i) as usize})));
+    assert(full.edge(fs,bytes,p+1));
+    b.launch_vm_data(fs,bytes,c);
+    a.launch_vm_buffer(fs,bytes,b,a.dispatch_input(fs,b));
+    reveal(string_local);
+    reveal(ColumnBuffers::pair);
+    assert(buffers.points[i] == a && buffers.store[i] == b && buffers.points[i+1] == c);
+    assert(buffers.ready[i] == a.dispatch_input(fs,b));
+}
+
+// Recover the six allocation/set pairs from adjacent snapshots of the
+// selector. The original allocation contract determines their handles.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_selector_init_buffers(fs: Seq<Function>, bytes: Seq<u8>,
+    v: Seq<RowPoint>, first: int, id: usize) -> (buffers: ColumnBuffers)
+    requires vm_prefix(fs,bytes,v), column_buffers_code(fs,id), 0 <= first && first+12 < v.len(),
+        v[first].active.id == id && v[first].active.vm.frame.pc == 6,
+        v[first].heaps.len() > 0 && v[first].heaps.last().valid(),
+    ensures buffers.steps(fs,id), buffers.start == v[first], buffers.next == v[first+12],
+        buffers.points == Seq::new(7,|j:int| v[first+2*j]),
+        buffers.store == Seq::new(6,|j:int| v[first+2*j+1]),
+{
+    let buffers = ColumnBuffers {
+        start: v[first],
+        points: Seq::new(7,|j:int| v[first+2*j]),
+        store: Seq::new(6,|j:int| v[first+2*j+1]),
+        ready: Seq::new(6,|j:int| v[first+2*j].dispatch_input(fs,v[first+2*j+1])),
+        next: v[first+12],
+    };
+    ordinary_selector_init_buffer_pair(fs,bytes,v,first,id,0,buffers);
+    ordinary_selector_init_buffer_pair(fs,bytes,v,first,id,1,buffers);
+    ordinary_selector_init_buffer_pair(fs,bytes,v,first,id,2,buffers);
+    ordinary_selector_init_buffer_pair(fs,bytes,v,first,id,3,buffers);
+    ordinary_selector_init_buffer_pair(fs,bytes,v,first,id,4,buffers);
+    ordinary_selector_init_buffer_pair(fs,bytes,v,first,id,5,buffers);
+    assert forall |i:int| 0 <= i < 6 implies #[trigger] buffers.pair(fs,id,i) by {
+        assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4 || i == 5);
+    }
+    buffers
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_selector_init_get(fs: Seq<Function>, bytes: Seq<u8>,
+    v: Seq<RowPoint>, i: int, slot: usize)
+    requires vm_prefix(fs,bytes,v), 0 <= i < v.len()-1,
+        v[i].active.kind(fs) == Kind::Local(Local::Get(slot)),
+    ensures ({
+        let a = v[i];
+        let b = v[i+1];
+        &&& b.active.id == a.active.id && b.callers == a.callers && b.heaps == a.heaps
+        &&& b.active.slots == a.active.slots
+        &&& b.active.vm.stack == a.active.vm.stack.push(a.active.slots[slot as int])
+        &&& b.active.vm.frame.pc == a.active.vm.frame.pc+1
+        &&& b.active.vm.fuel+1 == a.active.vm.fuel
+    }),
+{
+    RowTrace::launch_vm_step(fs,bytes,v,i);
+    v[i].launch_vm_data(fs,bytes,v[i+1]);
+    reveal(string_local);
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_selector_init_call(fs: Seq<Function>, bytes: Seq<u8>,
+    v: Seq<RowPoint>, i: int, parent: usize, id: usize)
+    requires vm_prefix(fs,bytes,v), column_call_code(fs,parent,id,bytes), 0 <= i && i+4 < v.len(),
+        v[i].active.id == parent && v[i].active.vm.frame.pc == 18,
+    ensures ({
+        let a = v[i];
+        let c = v[i+3];
+        let b = v[i+4];
+        &&& c.active.id == parent && c.active.vm.frame.pc == 21
+        &&& c.call(fs,b) && b.active.id == id && b.active.vm.frame.pc == 0
+        &&& b.active.vm.stack == a.active.vm.stack && b.active.vm.frame.base == a.active.vm.stack.len()
+        &&& b.active.slots.len() == 15 && b.active.slots[3] == arg(0)
+        &&& b.active.slots[0] == a.active.slots[25]
+        &&& b.active.slots[1] == a.active.slots[26]
+        &&& b.active.slots[2] == a.active.slots[27]
+        &&& b.heaps == a.heaps && b.active.vm.fuel+6 == a.active.vm.fuel
+    }),
+{
+    reveal(column_call_code);
+    reveal(column_math_code);
+    ordinary_selector_init_get(fs,bytes,v,i,25);
+    ordinary_selector_init_get(fs,bytes,v,i+1,26);
+    ordinary_selector_init_get(fs,bytes,v,i+2,27);
+    RowTrace::launch_vm_step(fs,bytes,v,i+3);
+    let a = v[i];
+    let c = v[i+3];
+    let b = v[i+4];
+    assert(c.call(fs,b));
+    assert(c.active.vm.stack == a.active.vm.stack.push(a.active.slots[25])
+        .push(a.active.slots[26]).push(a.active.slots[27]));
+    assert(b.active.vm.stack =~= a.active.vm.stack);
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_selector_init_table_edge(fs: Seq<Function>, bytes: Seq<u8>,
+    v: Seq<RowPoint>, first: int, parent: usize, id: usize, p: int, init: ColumnInit)
+    requires vm_prefix(fs,bytes,v), column_call_code(fs,parent,id,bytes),
+        0 <= first && first+16 < v.len(), 0 <= p < 16,
+        v[first+p].active.id == id && v[first+p].active.vm.frame.pc == p,
+        init.at == v.subrange(first,first+17),
+        init.ready == Seq::new(16,|j:int| v[first+j].dispatch_input(fs,v[first+j+1])),
+    ensures init.edge(fs,id,bytes,p),
+        v[first+p+1].active.id == id && v[first+p+1].active.vm.frame.pc == p+1,
+{
+    reveal(column_call_code);
+    reveal(column_math_code);
+    let a = v[first+p];
+    let b = v[first+p+1];
+    let r = a.dispatch_input(fs,b);
+    let code = fs[id as int].code@;
+    let k = a.active.kind(fs);
+    if 2 <= p <= 13 {
+        let j = (p-2)/3;
+        assert(column_arg(code,bytes,j));
+        assert(p == 2+3*j || p == 3+3*j || p == 4+3*j);
+    }
+    let full = vm_trace(fs,v,(first+p+1) as nat);
+    vm_project(fs,bytes,v,(first+p+1) as nat);
+    assert(full.edge(fs,bytes,first+p));
+    a.launch_vm_data(fs,bytes,b);
+    reveal(string_local);
+    reveal(ColumnInit::edge);
+    assert(init.at[p] == a && init.at[p+1] == b && init.ready[p] == r);
+    if p == 0 || p == 14 || p == 4 || p == 7 || p == 10 || p == 13 {
+        assert(matches!(k,Kind::Op(12 | 16)));
+        a.launch_vm_buffer(fs,bytes,b,r);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_selector_init_table_prefix(fs: Seq<Function>, bytes: Seq<u8>,
+    v: Seq<RowPoint>, first: int, parent: usize, id: usize, n: nat, init: ColumnInit)
+    requires vm_prefix(fs,bytes,v), column_call_code(fs,parent,id,bytes),
+        0 <= first && first+16 < v.len(), n <= 16,
+        v[first].active.id == id && v[first].active.vm.frame.pc == 0,
+        init.at == v.subrange(first,first+17),
+        init.ready == Seq::new(16,|j:int| v[first+j].dispatch_input(fs,v[first+j+1])),
+    ensures v[first+n].active.id == id && v[first+n].active.vm.frame.pc == n,
+        forall |p:int| 0 <= p < n ==> #[trigger] init.edge(fs,id,bytes,p),
+    decreases n,
+{
+    if n > 0 {
+        ordinary_selector_init_table_prefix(fs,bytes,v,first,parent,id,(n-1) as nat,init);
+        ordinary_selector_init_table_edge(fs,bytes,v,first,parent,id,n-1,init);
+    }
+}
+
+// From the six physical allocations to the first loop of sel_column_tables.
+// The helper's input and output are both on the original selector trace.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_selector_init_tables(fs: Seq<Function>, bytes: Seq<u8>,
+    v: Seq<RowPoint>, first: int, parent: usize, id: usize, buffers: ColumnBuffers)
+    -> (init: ColumnInit)
+    requires vm_prefix(fs,bytes,v), column_call_code(fs,parent,id,bytes), 0 <= first && first+20 < v.len(),
+        buffers.steps(fs,parent), buffers.next == v[first],
+        buffers.start.active.slots.len() == 36,
+        buffers.start.active.vm.stack.len() == buffers.start.active.vm.frame.base,
+    ensures init.at == v.subrange(first+4,first+21), init.steps(fs,id,bytes), ({
+        let a = init.at[0];
+        let b = init.at[16];
+        let h = a.heaps.last();
+        let z = b.heaps.last();
+        let n = h.words().len() as int;
+        &&& v[first+3].call(fs,a) && a.active.id == id
+        &&& a.heaps == buffers.next.heaps && a.active.vm.fuel+6 == buffers.next.active.vm.fuel
+        &&& a.active.slots[0] == buffers.next.active.slots[25]
+        &&& a.active.slots[1] == buffers.next.active.slots[26]
+        &&& a.active.slots[2] == buffers.next.active.slots[27]
+        &&& a.active.slots[3] == arg(0)
+        &&& init_frame(a,b,16,26)
+        &&& b.active.slots == a.active.slots.update(14,arg(n as u64)).update(11,arg((n+5) as u64))
+        &&& b.active.vm.fuel+50 == buffers.start.active.vm.fuel
+        &&& column_tables(b) && b.active.slots[3] == arg(0)
+        &&& column_words(b,0).len() == 0 && column_words(b,1).len() == 0 && column_words(b,2).len() == 0
+        &&& z.used() == h.used()+72 && z.active() == h.active()+72
+        &&& z.words().len() == n+6 && z.words()[n+5]@.len() == 0
+        &&& forall |j:int| 0 <= j < n ==> #[trigger] z.words()[j] == h.words()[j]
+        &&& z.words()[n]@.len() == 4
+        &&& forall |j:int| 0 <= j < 4 ==> (#[trigger] z.words()[n+1+j])@ == arg_bytes(j)
+            && z.words()[n]@[j] == n+1+j
+    }),
+{
+    reveal(column_call_code);
+    buffers.advance(fs,parent);
+    ordinary_selector_init_call(fs,bytes,v,first,parent,id);
+    let entry = first+4;
+    let init = ColumnInit {
+        at: v.subrange(entry,entry+17),
+        ready: Seq::new(16,|j:int| v[entry+j].dispatch_input(fs,v[entry+j+1])),
+    };
+    ordinary_selector_init_table_prefix(fs,bytes,v,entry,parent,id,16,init);
+    reveal(ColumnInit::steps);
+    assert(init.at[0] == v[entry]);
+    init.finish(fs,parent,id,bytes);
+    let a = init.at[0];
+    let b = init.at[16];
+    let h = a.heaps.last();
+    let z = b.heaps.last();
+    let n = h.words().len() as int;
+    crate::buffer_rules::replay_limits();
+    assert(n+6 <= u64::MAX);
+    assert forall |j:int| 0 <= j < 4 implies #[trigger] ColumnInit::argument(z,n,j) by {
+        assert(z.words()[n+1+j]@ == arg_bytes(j));
+    }
+    assert(column_tables(b));
+    assert forall |j:int| 0 <= j < 3 implies (#[trigger] column_words(b,j)).len() == 0 by {
+        assert(j == 0 || j == 1 || j == 2);
+        let t = b.active.slots[j].value as int;
+        assert(t == buffers.next.active.slots[25+j].value);
+        assert(z.words()[t] == h.words()[t]);
+    }
+    init
+}
+
+// Skip a child only at its first actual return to the selector. Before
+// the first loop, each selector instruction advances its PC by one.
+#[verifier::spinoff_prover]
+proof fn ordinary_selector_init_walk(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    i: int, limit: int, id: usize, head: int, read: int, call: int, end: int, clock: usize)
+    -> (at: int)
+    requires vm_prefix(fs,bytes,v), clock_dispatch(fs,id,clock,head,end,read,call),
+        0 <= i <= limit < v.len(), v[i].active.id == id,
+        18 <= v[i].active.vm.frame.pc <= head,
+        v[limit].active.id == id && head <= v[limit].active.vm.frame.pc,
+        v[limit].callers == v[i].callers,
+    ensures i <= at <= limit, v[at].active.id == id && v[at].active.vm.frame.pc == head,
+        v[at].callers == v[i].callers, ({
+            let d = v[i].callers.len();
+            forall |j:int| i <= j < at ==> ({
+                let p = #[trigger] v[j];
+                &&& p.callers.len() >= d
+                &&& p.callers.len() == d ==> p.active.id == id
+                    && v[i].active.vm.frame.pc <= p.active.vm.frame.pc < head
+            })
+        }),
+    decreases head-v[i].active.vm.frame.pc,
+{
+    let a = v[i];
+    let pc = a.active.vm.frame.pc as int;
+    if pc == head { return i; }
+    assert(i < limit && pc < fs[id as int].code@.len());
+    let kind = a.active.kind(fs);
+    assert(clock_live(kind,pc,head,read,call,end));
+    let next = if kind is Call {
+        RowTrace::ordinary_walk_call_return(fs,bytes,v,i,limit)
+    } else {
+        RowTrace::launch_vm_step(fs,bytes,v,i);
+        a.launch_vm_data(fs,bytes,v[i+1]);
+        i+1
+    };
+    let at = ordinary_selector_init_walk(fs,bytes,v,next,limit,id,head,read,call,end,clock);
+    assert forall |j:int| i <= j < at implies ({
+        let b = #[trigger] v[j];
+        &&& b.callers.len() >= a.callers.len()
+        &&& b.callers.len() == a.callers.len() ==> b.active.id == id
+            && pc <= b.active.vm.frame.pc < head
+    }) by {
+        if i < j < next {
+            assert(kind is Call && v[j].callers.len() > a.callers.len());
+        } else if j >= next {
+            assert(v[next].active.vm.frame.pc == pc+1);
+        }
+    }
+    at
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_selector_init_loop_stack(fs: Seq<Function>, bytes: Seq<u8>,
+    v: Seq<RowPoint>, i: int, id: usize)
+    requires vm_prefix(fs,bytes,v), 0 <= i < v.len(), v[i].active.id == id,
+        id < fs.len(), v[i].active.vm.frame.pc < fs[id as int].code@.len(),
+        v[i].active.kind(fs) == Kind::Loop,
+    ensures v[i].active.vm.stack.len() == v[i].active.vm.frame.base,
+{
+    vm_project(fs,bytes,v,i as nat);
+    let r = vm_trace(fs,v,i as nat);
+    r.nested_progress(fs,bytes,i as nat);
+    let a = v[i].active;
+    let pc = a.vm.frame.pc as int;
+    assert(crate::procedure::valid_function(fs,PRIMITIVES@,id as int));
+    assert(crate::procedure::valid_row(fs,PRIMITIVES@,id as int,pc));
+    assert(fs[id as int].code@[pc].depth == 0);
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_selector_init_keep_slots(fs: Seq<Function>, v: Seq<RowPoint>, first: int,
+    at: int, id: usize, clock: usize, head: int, end: int, read: int, call: int,
+    trace: RowTrace, slot: usize)
+    requires clock_dispatch(fs,id,clock,head,end,read,call), 0 <= first <= at < v.len(),
+        valid_program(fs,PRIMITIVES@),
+        trace.points == v.subrange(first,at+1), trace.ready.len() == at-first,
+        slot == 0 || slot == 5 || slot == 6, ({
+            let d = v[first].callers.len();
+            forall |j:int| first <= j < at ==> ({
+                let p = #[trigger] v[j];
+                &&& p.callers.len() >= d
+                &&& p.callers.len() == d ==> p.active.id == id && 6 <= p.active.vm.frame.pc < head
+                    && p.active.slots.len() == 36
+            })
+        }),
+    ensures trace.live_slot(fs,0,trace.ready.len() as int,v[first].callers.len(),slot),
+{
+    let d = v[first].callers.len();
+    assert forall |j:int| 0 <= j < trace.ready.len() implies ({
+        let p = #[trigger] trace.points[j];
+        &&& d <= p.callers.len()
+        &&& p.callers.len() == d ==> ({
+            let kind = p.active.kind(fs);
+            &&& !matches!(kind,Kind::Return | Kind::Finish)
+            &&& if let Kind::Local(Local::Set(s)) = kind { s != slot && s < p.active.slots.len() }
+                else { true }
+        })
+    }) by {
+        let p = trace.points[j];
+        let pc = p.active.vm.frame.pc as int;
+        assert(p == v[first+j]);
+        if p.callers.len() == d {
+            assert(crate::procedure::valid_function(fs,PRIMITIVES@,id as int));
+            assert(clock_live(p.active.kind(fs),pc,head,read,call,end));
+            assert(crate::procedure::valid_row(fs,PRIMITIVES@,id as int,pc));
+        }
+    }
+}
+
+// The protected row table and both cursors reach the first selector loop
+// on the same trace. Keep the existing clock-scope consumer downstream.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_selector_init_head(fs: Seq<Function>, bytes: Seq<u8>, drive: DrivePath,
+    first: int, limit: int, id: usize, clock: usize, head: int, end: int, read: int, call: int,
+    parsed: ParsedColumns, buffers: ColumnBuffers) -> (out: (int, RowTrace))
+    requires vm_prefix(fs,bytes,drive.v), declared_slots(fs,drive.v[0].active),
+        clock_dispatch(fs,id,clock,head,end,read,call),
+        0 <= first && first+12 <= limit < drive.v.len(), ({
+            let v = drive.v;
+            let t = parsed.rows();
+            let a = v[first];
+            let z = v[limit];
+            &&& parsed.transfer(fs,bytes,id,a)
+            &&& buffers.steps(fs,id) && buffers.start == a && buffers.next == v[first+12]
+            &&& buffers.points == Seq::new(7,|j:int| v[first+2*j])
+            &&& buffers.store == Seq::new(6,|j:int| v[first+2*j+1])
+            &&& a.active.slots.len() == 36 && a.active.vm.stack.len() == a.active.vm.frame.base
+            &&& a.active.slots[5] == arg(0) && a.active.slots[6] == arg(0)
+            &&& z.active.id == id && head <= z.active.vm.frame.pc && z.callers == a.callers
+            &&& forall |j:int| first <= j < limit ==> ({
+                let p = #[trigger] v[j];
+                outside_fields(p.active.kind(fs),p.active.vm.stack,p.active.vm.frame.base,t,t as nat+1)
+            })
+        }),
+    ensures ({
+        let (at,trace) = out;
+        let v = drive.v;
+        let a = v[first];
+        let b = v[at];
+        let t = parsed.rows();
+        let d = a.callers.len();
+        &&& first+12 <= at <= limit && b.active.id == id && b.active.vm.frame.pc == head
+        &&& b.callers == a.callers && b.active.slots.len() == 36
+        &&& b.active.vm.stack.len() == b.active.vm.frame.base
+        &&& trace.points == v.subrange(first,at+1) && trace.points[0] == a && trace.points.last() == b
+        &&& trace.kept_path(fs,bytes,t,t as nat+1)
+        &&& trace.live_slot(fs,0,trace.ready.len() as int,d,0)
+        &&& trace.live_slot(fs,0,trace.ready.len() as int,d,5)
+        &&& trace.live_slot(fs,0,trace.ready.len() as int,d,6)
+        &&& b.active.slots[0] == a.active.slots[0] && b.active.slots[0].value == t
+        &&& b.active.slots[5] == arg(0) && b.active.slots[6] == arg(0)
+        &&& b.heaps.len() > 0 && b.heaps.last().valid()
+        &&& 0 < t < b.heaps.last().words().len() && b.heaps.last().words()[t as int]@ == parsed.cells()
+    }),
+{
+    let v = drive.v;
+    let a = v[first];
+    let t = parsed.rows();
+    buffers.advance(fs,id);
+    parsed.delivered(fs,bytes,id,a);
+    let at = ordinary_selector_init_walk(fs,bytes,v,first+12,limit,id,head,read,call,end,clock);
+    let trace = ordinary_selector_prefix_slice(fs,bytes,v,first,at,t);
+    let d = a.callers.len();
+    assert forall |j:int| first <= j < at implies ({
+        let p = #[trigger] v[j];
+        &&& p.callers.len() >= d
+        &&& p.callers.len() == d ==> p.active.id == id && 6 <= p.active.vm.frame.pc < head
+            && p.active.slots.len() == 36
+    }) by {
+        if j < first+12 {
+            let k = (j-first)/2;
+            buffers.prefix(fs,id,k as nat);
+            let p = first+2*k;
+            assert(buffers.points[k] == v[p]);
+            if j != p {
+                assert(j == p+1 && buffers.store[k] == v[j]);
+                reveal(ColumnBuffers::pair);
+                assert(buffers.pair(fs,id,k));
+                assert(column_alloc(fs[id as int].code@,k));
+                assert(v[p].active.kind(fs) == Kind::Op(12));
+                v[p].allocate_word(fs,seq![],v[j],buffers.ready[k]);
+            }
+        }
+        prefix_slots(fs,bytes,v,j as nat);
+    }
+    ordinary_selector_init_keep_slots(fs,v,first,at,id,clock,head,end,read,call,trace,0);
+    ordinary_selector_init_keep_slots(fs,v,first,at,id,clock,head,end,read,call,trace,5);
+    ordinary_selector_init_keep_slots(fs,v,first,at,id,clock,head,end,read,call,trace,6);
+    trace.saved_slot(fs,bytes,t,0,trace.ready.len() as int,d,0,trace.ready.len() as int);
+    trace.saved_slot(fs,bytes,t,0,trace.ready.len() as int,d,5,trace.ready.len() as int);
+    trace.saved_slot(fs,bytes,t,0,trace.ready.len() as int,d,6,trace.ready.len() as int);
+    assert(length_loop_code(fs[id as int].code@,head,5,0,end+1));
+    ordinary_selector_init_loop_stack(fs,bytes,v,at,id);
+    assert(v[at] == trace.points[trace.ready.len() as int]);
+    assert(v[at].active.slots[0] == a.active.slots[0]);
+    assert(v[at].active.slots[5] == arg(0) && v[at].active.slots[6] == arg(0));
+    assert(v[at].heaps.last().words()[t as int] == a.heaps.last().words()[t as int]);
+    (at,trace)
+}
+
+// Consume the original length guard at the head, including its actual
+// comparison receipt. Equality keeps the original loop exit.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_selector_init_guard(fs: Seq<Function>, bytes: Seq<u8>, drive: DrivePath,
+    p: int, id: usize, head: int, exit: int) -> (next: int)
+    requires vm_prefix(fs,bytes,drive.v), RowTrace::ordinary_edges(fs,bytes,drive.v,drive.seg),
+        0 <= p && p+6 < drive.v.len(), id < fs.len(),
+        length_loop_code(fs[id as int].code@,head,5,0,exit), ({
+            let a = drive.v[p];
+            let t = a.active.slots[0].value;
+            &&& a.active.id == id && a.active.vm.frame.pc == head && a.active.slots.len() == 36
+            &&& a.active.slots[5] == arg(0) && a.active.slots[6] == arg(0)
+            &&& a.active.vm.stack.len() == a.active.vm.frame.base
+            &&& a.heaps.len() > 0 && a.heaps.last().valid()
+            &&& 0 < t < a.heaps.last().words().len()
+            &&& a.heaps.last().words()[t as int]@.len() == 0 ==> p+7 < drive.v.len()
+        }),
+    ensures ({
+        let a = drive.v[p];
+        let b = drive.v[next];
+        let t = a.active.slots[0].value as int;
+        let h = a.heaps.last();
+        let empty = h.words()[t]@.len() == 0;
+        &&& next == if empty { p+7 } else { p+6 }
+        &&& init_frame(a,b,if empty { exit } else { head+8 },11)
+        &&& b.active.slots == a.active.slots && b.heaps.last() == h
+    }),
+
+{
+    let v = drive.v;
+    let r = RowTrace {
+        points: v.subrange(p,p+7),
+        ready: Seq::new(6,|j:int| v[p+j].dispatch_input(fs,v[p+j+1])),
+    };
+    let a = v[p];
+    RowTrace::launch_vm_step(fs,bytes,v,p);
+    assert(string_dispatch(fs,id,a,v[p+1]));
+    assert(v[p+1].active.vm.frame.pc == head+1);
+    RowTrace::launch_vm_step(fs,bytes,v,p+1);
+    v[p+1].launch_vm_data(fs,bytes,v[p+2]);
+    RowTrace::launch_vm_step(fs,bytes,v,p+2);
+    v[p+2].launch_vm_data(fs,bytes,v[p+3]);
+    RowTrace::ordinary_length(fs,bytes,v,p+3);
+    RowTrace::launch_vm_step(fs,bytes,v,p+4);
+    RowTrace::ordinary_operation_on(fs,bytes,v,drive.seg,p+4);
+    RowTrace::launch_vm_numeric(fs,bytes,v[p+4],v[p+5],10);
+    v[p+4].launch_vm_data(fs,bytes,v[p+5]);
+    RowTrace::launch_vm_step(fs,bytes,v,p+5);
+    assert(string_dispatch(fs,id,v[p+5],v[p+6]));
+    assert(r.points[0] == a && r.points[6] == v[p+6]);
+    let x = a.active.vm.stack;
+    let h = a.heaps.last();
+    let t = a.active.slots[0].value as int;
+    let n = h.words()[t]@.len();
+    reveal(string_local);
+    assert(v[p+3].active.vm.stack == x.push(arg(0)).push(a.active.slots[0]));
+    let ready = r.ready[3];
+    v[p+3].rule_guard_length(fs,v[p+4],ready);
+    assert(v[p+4].active.vm.stack =~= x.push(arg(0)).push(arg(n as u64)));
+    blank_binary(fs,id,v[p+4].active.vm,v[p+5].active.vm,x,arg(0),arg(n as u64),10);
+    if v[p+5].active.vm.stack.last().value == 0 {
+        assert(r.length_test_steps(fs,id,v[p+6]));
+        r.length_test_branch(fs,id,head,5,0,exit,v[p+6]);
+        p+6
+    } else {
+        assert(n == 0);
+        assert(v[p+6].active.vm.frame.pc == head+6);
+        RowTrace::launch_vm_step(fs,bytes,v,p+6);
+        assert(string_dispatch(fs,id,v[p+6],v[p+7]));
+        assert(r.length_test_steps(fs,id,v[p+7]));
+        r.length_test_branch(fs,id,head,5,0,exit,v[p+7]);
+        p+7
+    }
+}
+
+// Bind both initialization cuts and the first row guard to the selector
+// invocation that received the original parse table.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_selector_init_first_row(fs: Seq<Function>, bytes: Seq<u8>,
+    drive: DrivePath, first: int, limit: int, id: usize, tables: usize, clock: usize,
+    head: int, end: int, read: int, call: int, parsed: ParsedColumns)
+    -> (out: (ColumnBuffers, ColumnInit, RowTrace, int, int))
+    requires vm_prefix(fs,bytes,drive.v), declared_slots(fs,drive.v[0].active),
+        RowTrace::ordinary_edges(fs,bytes,drive.v,drive.seg),
+        clock_dispatch(fs,id,clock,head,end,read,call), column_call_code(fs,id,tables,bytes),
+        0 <= first && first+32 < drive.v.len() && first+12 <= limit && limit+7 < drive.v.len(),
+        ({
+            let v = drive.v;
+            let t = parsed.rows();
+            let a = v[first];
+            &&& parsed.transfer(fs,bytes,id,a)
+            &&& a.active.id == id && a.active.vm.frame.pc == 6 && a.active.slots.len() == 36
+            &&& a.active.vm.stack.len() == a.active.vm.frame.base
+            &&& a.active.slots[5] == arg(0) && a.active.slots[6] == arg(0)
+            &&& a.heaps.len() > 0 && a.heaps.last().valid()
+            &&& v[limit].active.id == id && head <= v[limit].active.vm.frame.pc
+            &&& v[limit].callers == a.callers
+            &&& forall |j:int| first <= j < limit ==> ({
+                let p = #[trigger] v[j];
+                outside_fields(p.active.kind(fs),p.active.vm.stack,p.active.vm.frame.base,t,t as nat+1)
+            })
+        }),
+    ensures ({
+        let (buffers,init,trace,at,next) = out;
+        let v = drive.v;
+        let a = v[first];
+        let b = v[next];
+        let t = parsed.rows();
+        let empty = parsed.cells().len() == 0;
+        &&& buffers.steps(fs,id) && buffers.start == a && buffers.next == v[first+12]
+        &&& init.steps(fs,tables,bytes) && init.at == v.subrange(first+16,first+33)
+        &&& init.at[16].active.id == tables && init.at[16].active.vm.frame.pc == 16
+        &&& init.at[16].active.vm.fuel+50 == a.active.vm.fuel
+        &&& column_tables(init.at[16]) && init.at[16].active.slots[3] == arg(0)
+        &&& column_words(init.at[16],0).len() == 0 && column_words(init.at[16],1).len() == 0
+        &&& column_words(init.at[16],2).len() == 0
+        &&& first+12 <= at <= limit && trace.points == v.subrange(first,at+1)
+        &&& trace.kept_path(fs,bytes,t,t as nat+1)
+        &&& v[at].active.id == id && v[at].active.vm.frame.pc == head
+        &&& at < next < v.len() && next == if empty { at+7 } else { at+6 }
+        &&& init_frame(v[at],b,if empty { end+1 } else { head+8 },11)
+        &&& b.callers == a.callers && b.active.slots.len() == 36
+        &&& b.active.slots[0] == a.active.slots[0] && b.active.slots[0].value == t
+        &&& b.active.slots[5] == arg(0) && b.active.slots[6] == arg(0)
+        &&& 0 < t < b.heaps.last().words().len() && b.heaps.last().words()[t as int]@ == parsed.cells()
+    }),
+{
+    reveal(column_call_code);
+    let v = drive.v;
+    let buffers = ordinary_selector_init_buffers(fs,bytes,v,first,id);
+    let init = ordinary_selector_init_tables(fs,bytes,v,first+12,id,tables,buffers);
+    let (at,trace) = ordinary_selector_init_head(fs,bytes,drive,first,limit,id,clock,head,end,read,call,
+        parsed,buffers);
+    let next = ordinary_selector_init_guard(fs,bytes,drive,at,id,head,end+1);
+    (buffers,init,trace,at,next)
+}
+
 // PC26 allocates; the next three local instructions determine the two
 // complete words consumed by cat at PC30.
 #[verifier::spinoff_prover]
