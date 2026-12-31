@@ -2082,6 +2082,84 @@ pub(super) fn ordinary_fields_arguments(
     (end, Ghost(states))
 }
 
+// Fields read their current byte once, save it, then load the comment test operands.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_field_read_hash(
+    h: &mut H, source: u64, cursor: u64, comments: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+) -> (out: (u64, Ghost<Seq<H>>))
+    requires ({
+        let (fs, bytes, files, id, p) = site;
+        &&& id < fs.len() && procedure::valid_function(fs, PRIMITIVES@, id as int)
+        &&& 17 < fs[id as int].code@.len() && p.located(fs, bytes, id, files) && p.at[9].live
+        &&& ({
+            let c = fs[id as int].code@;
+            use crate::control::Local::{Get, Push, Set};
+            &&& c[9].kind == Kind::Local(Get(0)) && c[10].kind == Kind::Local(Get(1))
+            &&& c[11].kind == Kind::Op(14) && c[12].kind == Kind::Local(Set(5))
+            &&& c[13].kind == Kind::Local(Get(5)) && c[14].kind == Kind::Local(Push(35))
+            &&& c[15].kind == Kind::Op(10) && c[16].kind == Kind::Local(Get(3))
+        })
+    }),
+    old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+    old(h).stack@.len() == 0 && old(h).valid(source),
+    !crate::buffer_rules::is_stream_spec(0, source),
+    cursor < old(h).view_cells(source).len() && old(h).fuel >= 14,
+    ensures ({
+        let (byte, view) = out;
+        let s = view@;
+        let fuel = old(h).fuel;
+        let equal = if byte == 35 { 1u64 } else { 0u64 };
+        &&& s.len() == 8 && s[7] == *final(h) && site.4.at[17].live
+        &&& byte == old(h).view_cells(source)[cursor as int]
+        &&& s[0].stack@ == seq![source] && s[0].fuel + 1 == fuel
+        &&& s[1].stack@ == seq![source, cursor] && s[1].fuel + 2 == fuel
+        &&& s[2].stack@ == seq![byte] && s[2].fuel + 6 == fuel
+        &&& s[3].stack@.len() == 0 && s[3].fuel + 7 == fuel
+        &&& s[4].stack@ == seq![byte] && s[4].fuel + 8 == fuel
+        &&& s[5].stack@ == seq![byte, 35u64] && s[5].fuel + 9 == fuel
+        &&& s[6].stack@ == seq![equal] && s[6].fuel + 13 == fuel
+        &&& physical_binary(10, s[5].stack@, s[5].fuel, s[6].stack@, s[6].fuel, s[6].fault)
+        &&& final(h).stack@ == seq![equal, comments] && final(h).fuel + 14 == fuel
+        &&& final(h).fault == 0 && old(h).env(final(h)) && final(h).heap@ == old(h).heap@
+    }),
+{
+    proof {
+        let (fs, bytes, files, id, p) = site;
+        render::flow::follow(p, fs, bytes, files, id, 9, 10);
+        render::flow::follow(p, fs, bytes, files, id, 10, 11);
+        render::flow::follow(p, fs, bytes, files, id, 11, 12);
+        render::flow::follow(p, fs, bytes, files, id, 12, 13);
+        render::flow::follow(p, fs, bytes, files, id, 13, 14);
+        render::flow::follow(p, fs, bytes, files, id, 14, 15);
+        render::flow::follow(p, fs, bytes, files, id, 15, 16);
+        render::flow::follow(p, fs, bytes, files, id, 16, 17);
+        assert forall |pc: int| 9 <= pc <= 16 implies #[trigger] p.emit[pc] by {
+            assert(p.at[pc].live);
+            render::flow::emitted(p, fs, bytes, files, id, pc);
+            ordinary_guard_statement(p, fs, bytes, files, id, pc);
+        }
+    }
+    let _ = h.p(source);
+    let ghost handle = *h;
+    let _ = h.p(cursor);
+    let ghost at = *h;
+    proof { assert(h.ordinary_at_input()); }
+    let _ = h.op(14);
+    let ghost fetched = *h;
+    let byte = h.take();
+    let ghost saved = *h;
+    let _ = h.p(byte);
+    let ghost reloaded = *h;
+    let _ = h.p(35);
+    let ghost args = *h;
+    let _ = h.op(10);
+    let ghost equal = *h;
+    let _ = h.p(comments);
+    let ghost states = seq![handle, at, fetched, saved, reloaded, args, equal, *h];
+    (byte, Ghost(states))
+}
+
 // The nonempty field visit tests the saved hash equality and comment flag.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_field_comment_read(

@@ -4123,6 +4123,93 @@ fn ordinary_next_counted_line(
     (current, Some(counted), Ghost(result))
 }
 
+spec fn ordinary_field_read_receiver(
+    h: &H, segment: &crate::scalar_closure::ReplaySegment, a: ModeMachine,
+    source: u64, cursor: ReplayWord, comments: ReplayWord,
+) -> bool {
+    &&& a.slots[0].value == source && a.slots[1] == cursor && a.slots[3] == comments
+    &&& a.vm.fuel == h.fuel && a.heap.words() == h.heap@ && a.heap.free() == h.memory
+    &&& a.segment == *segment && expansion::sourced(segment, comments)
+    &&& h.mode == 0 && h.table == 0 && h.fault == 0 && h.stack@.len() == 0
+}
+
+// Keep the actual byte and the actual Eq receipt, including any seal.
+#[verifier::spinoff_prover]
+fn ordinary_field_read_hash_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment,
+    source: u64, cursor: ReplayWord, comments: ReplayWord, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>,
+    Ghost(w): Ghost<Seq<ModeMachine>>, Ghost(o): Ghost<Seq<crate::front_guard::ModeAnswer>>,
+    Ghost(path): Ghost<crate::front_guard::DrivePath>,
+) -> (out: Result<(u64, (Option<crate::scalar_closure::Seal>, expansion::Written), Ghost<OrdinaryLineTrace>),
+    crate::scalar_closure::SealFault>)
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        p.located(fs, compiler@, sites.fields, files) && p.at[9].live,
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int),
+        crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path),
+        crate::front_guard::ordinary_field_read_start(w.last(), sites.fields),
+        ordinary_field_read_receiver(old(h), old(segment), w.last(), source, cursor, comments),
+        old(h).fuel >= 14,
+    ensures final(h).fuel + 14 == old(h).fuel && final(h).fault == 0,
+        old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(segment).shaped(),
+        forall |origin: ReplayWord| #[trigger] expansion::sourced(old(segment), origin)
+            ==> expansion::sourced(final(segment), origin),
+        out.is_ok() ==> ({
+            let (byte, recorded, view) = out.unwrap();
+            let (turns, answers, extended) = view@;
+            let a = w.last();
+            let b = turns.last();
+            let j = w.len()-1;
+            let v = extended.v;
+            let s = extended.seg;
+            &&& byte == old(h).view_cells(source)[cursor.value as int]
+            &&& recorded.1.0.value == if byte == 35 { 1u64 } else { 0u64 }
+            &&& expansion::sourced(final(segment), recorded.1.0)
+            &&& expansion::transition(old(segment), final(segment), expansion::Expansion::Numeric(10,
+                expansion::lit(byte), expansion::lit(35)), Ok((recorded.0, Some(recorded.1))))
+            &&& turns.len() == w.len()+8 && answers.len() == o.len()+8
+            &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, extended)
+            &&& extended.start == path.start && extended.budget == path.budget
+            &&& v.len() == turns.len() && s.len() == turns.len()
+            &&& v.take(w.len() as int) == path.v && s.take(w.len() as int) == path.seg
+            &&& b == (ModeMachine { vm: b.vm, slots: a.slots.update(5, expansion::lit(byte)),
+                segment: *final(segment), ..a })
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: 17, ..a.vm.frame })
+            &&& b.vm.stack == seq![recorded.1.0, comments] && b.vm.fuel == final(h).fuel
+            &&& final(h).stack@ == seq![recorded.1.0.value, comments.value]
+            &&& v[j+2].active.vm.stack == seq![a.slots[0], cursor]
+            &&& v[j+3].active.vm.stack == seq![expansion::lit(byte)]
+            &&& v[j+3].heaps == path.v.last().heaps.push(path.v.last().heaps.last())
+            &&& v.last().heaps == v[j+3].heaps && v.last().callers == path.v.last().callers
+            &&& s[j+6] == *old(segment) && s[j+7] == *final(segment) && s.last() == *final(segment)
+            &&& RowTrace::ordinary_operation(fs, compiler@, v[j+6], v[j+7], s[j+6], s[j+7])
+            &&& p.at[17].live
+        }),
+{
+    let ghost a = w.last();
+    proof {
+        crate::front_guard::ordinary_field_read_code(fs, sites.parse, sites.line, sites.fields, sites.row);
+        crate::buffer_rules::byte_units();
+        assert(h.view_cells(source) == a.heap.words()[source as int]@);
+        assert(h.valid(source));
+    }
+    let (byte, Ghost(states)) = binary::ordinary_field_read_hash(h, source, cursor.value, comments.value,
+        Ghost((fs, compiler@, files, sites.fields, p)));
+    let (seal, written) = segment.expand(expansion::Expansion::Numeric(10,
+        crate::control::literal(byte), crate::control::literal(35)))?;
+    let receipt = (seal, written.unwrap());
+    let ghost s = Seq::new(states.len(), |i: int| (states[i].stack@, states[i].fuel));
+    proof { assert(crate::front_guard::ordinary_field_read_states(a, byte, s)); }
+    let ghost result = crate::front_guard::ordinary_field_read_path(fs, compiler@,
+        sites.parse, sites.line, sites.fields, sites.row, w, o, path, byte, s, *segment, receipt);
+    Ok((byte, receipt, Ghost(result)))
+}
+
 // Consume exactly the words already loaded by f51 PC15 and PC16.
 #[verifier::spinoff_prover]
 fn ordinary_field_comment_model(
@@ -4205,6 +4292,87 @@ fn ordinary_field_comment_model(
         sites.parse, sites.line, sites.fields, sites.row, w, o, path, (test.stack@, test.fuel), h.fuel,
         middle, *segment, (seal, word), (if_seal, if_word.unwrap()));
     Ok((taken, Ghost(result)))
+}
+
+// One nonempty field read through the comment decision on the original receiver.
+#[verifier::spinoff_prover]
+fn ordinary_field_read_visit_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment,
+    source: u64, cursor: ReplayWord, comments: ReplayWord, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>,
+    Ghost(w): Ghost<Seq<ModeMachine>>, Ghost(o): Ghost<Seq<crate::front_guard::ModeAnswer>>,
+    Ghost(path): Ghost<crate::front_guard::DrivePath>,
+) -> (out: Result<(u64, bool, (Option<crate::scalar_closure::Seal>, expansion::Written), Ghost<OrdinaryLineTrace>),
+    crate::scalar_closure::SealFault>)
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        p.located(fs, compiler@, sites.fields, files) && p.at[9].live,
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int),
+        crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path),
+        crate::front_guard::ordinary_field_read_start(w.last(), sites.fields),
+        ordinary_field_read_receiver(old(h), old(segment), w.last(), source, cursor, comments),
+        old(h).fuel >= 19,
+    ensures old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(segment).shaped(),
+        forall |origin: ReplayWord| #[trigger] expansion::sourced(old(segment), origin)
+            ==> expansion::sourced(final(segment), origin),
+        out.is_ok() ==> ({
+            let (byte, taken, eq, view) = out.unwrap();
+            let (turns, answers, extended) = view@;
+            let a = w.last();
+            let b = turns.last();
+            let j = w.len()-1;
+            let v = extended.v;
+            let s = extended.seg;
+            let n = if taken { 11int } else { 10int };
+            &&& byte == old(h).view_cells(source)[cursor.value as int]
+            &&& taken == (byte == 35 && comments.value == 1)
+            &&& turns.len() == w.len()+n && answers.len() == o.len()+n
+            &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, extended)
+            &&& extended.start == path.start && extended.budget == path.budget
+            &&& v.len() == turns.len() && s.len() == turns.len()
+            &&& v.take(w.len() as int) == path.v && s.take(w.len() as int) == path.seg
+            &&& b == (ModeMachine { vm: b.vm, slots: a.slots.update(5, expansion::lit(byte)),
+                segment: *final(segment), ..a })
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: if taken { 83 } else { 21 }, ..a.vm.frame })
+            &&& b.vm.stack.len() == 0 && b.vm.fuel == final(h).fuel
+            &&& final(h).stack@.len() == 0 && final(h).fault == 0 && final(h).fuel + 19 == old(h).fuel
+            &&& v[j+2].active.vm.stack == seq![a.slots[0], cursor]
+            &&& v[j+3].active.vm.stack == seq![expansion::lit(byte)]
+            &&& v[j+3].heaps == path.v.last().heaps.push(path.v.last().heaps.last())
+            &&& v.last().heaps == v[j+3].heaps && v.last().callers == path.v.last().callers
+            &&& turns[j+8].vm.frame.pc == 17 && turns[j+8].vm.stack == seq![eq.1.0, comments]
+            &&& s[j+6] == *old(segment) && s[j+7] == s[j+8] && s.last() == *final(segment)
+            &&& expansion::transition(&s[j+6], &s[j+7], expansion::Expansion::Numeric(10,
+                expansion::lit(byte), expansion::lit(35)), Ok((eq.0, Some(eq.1))))
+            &&& RowTrace::ordinary_operation(fs, compiler@, v[j+6], v[j+7], s[j+6], s[j+7])
+            &&& RowTrace::ordinary_operation(fs, compiler@, v[j+8], v[j+9], s[j+8], s[j+9])
+            &&& RowTrace::ordinary_operation(fs, compiler@, v[j+9], v[j+10], s[j+9], s[j+10])
+        }),
+{
+    let (byte, eq, Ghost(read)) = ordinary_field_read_hash_model(h, segment, source, cursor, comments, compiler,
+        Ghost(fs), Ghost(files), Ghost(p), Ghost(sites), Ghost(w), Ghost(o), Ghost(path))?;
+    let ghost (head, receipts, prefix) = read;
+    let ghost compared = *segment;
+    let (taken, Ghost(result)) = ordinary_field_comment_model(h, segment, eq.1.0, comments, compiler,
+        Ghost(fs), Ghost(files), Ghost(p), Ghost(sites), Ghost(head), Ghost(receipts), Ghost(prefix))?;
+    proof {
+        let (turns, answers, extended) = result;
+        let j = w.len()-1;
+        ordinary_line_chain((w, o, path), read, result);
+        assert(turns[j+8] == head[j+8] && head[j+8] == head.last());
+        assert(extended.v[j+6] == prefix.v[j+6] && extended.v[j+7] == prefix.v[j+7]);
+        assert(extended.seg[j+6] == prefix.seg[j+6] && extended.seg[j+7] == prefix.seg[j+7]);
+        assert(extended.seg[j+8] == prefix.seg[j+8] && prefix.seg[j+8] == compared);
+        assert forall |origin: ReplayWord| #[trigger] expansion::sourced(old(segment), origin)
+            implies expansion::sourced(segment, origin) by {
+            assert(expansion::sourced(&compared, origin));
+        }
+    }
+    Ok((byte, taken, eq, Ghost(result)))
 }
 
 // Carry the one physical Slice into the projected path at the same PC.
