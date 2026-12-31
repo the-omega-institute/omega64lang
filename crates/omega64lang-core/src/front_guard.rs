@@ -45842,6 +45842,107 @@ impl RowTrace {
         assert(self.row_view_inputs(fs,row,rows[k],nodes[k],views,k,c[11*k+10]));
     }
 
+    // The final write is followed by a literal zero and Finish. Recover
+    // that return on the same trace, including the caller's drop.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_row_write_commit_tail(
+        self, fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, t: u64,
+        row: usize, entry: int, tail: int, back: int,
+    )
+        requires vm_prefix(fs,bytes,v), self.ordinary_parse_indices(fs,v),
+            self.parse_steps(fs,bytes,t),
+            0 <= entry <= tail && tail+1 < back && back+1 <= self.ready.len(),
+            Self::ordinary_shallower(v,120+entry).index_of_first(true) == Some(back-entry),
+            row < fs.len() && 257 < fs[row as int].code@.len(),
+            fs[row as int].code@[256].kind == Kind::Local(Local::Push(0)),
+            fs[row as int].code@[257].kind == Kind::Finish,
+            self.points[tail].active.id == row && self.points[tail].active.vm.frame.pc == 256,
+            self.points[tail].callers.len() == self.points[entry].callers.len(),
+            self.points[back].active.kind(fs) == Kind::Op(22),
+        ensures back == tail+2, self.parse_write_gap(fs,t,tail,back+1), ({
+            let a = self.points[tail];
+            let b = self.points[back-1];
+            let next = self.points[back+1];
+            &&& b.active.id == row && b.active.vm.frame.pc == 257 && b.active.kind(fs) == Kind::Finish
+            &&& b.active.vm.stack == a.active.vm.stack.push(arg(0))
+            &&& b.resume(fs,self.points[back]) && next.heaps == a.heaps
+        }),
+    {
+        let a = self.points[tail];
+        let b = self.points[tail+1];
+        let p = self.points[tail+2];
+        assert(a == v[120+tail] && b == v[120+tail+1] && p == v[120+tail+2]);
+        Self::launch_vm_step(fs,bytes,v,120+tail);
+        a.launch_vm_data(fs,bytes,b);
+        assert(a.moved(fs,bytes,b,self.ready[tail]));
+        assert(b.active.vm.stack == a.active.vm.stack.push(arg(0)));
+        assert(b.active.kind(fs) == Kind::Finish);
+        Self::launch_vm_step(fs,bytes,v,120+tail+1);
+        assert(b.resume(fs,p));
+        Self::ordinary_first_shallow(fs,bytes,v,120+entry);
+        assert(p.callers.len() < self.points[entry].callers.len());
+        assert(back == tail+2) by {
+            if tail+2 < back { assert(p.callers.len() >= self.points[entry].callers.len()); }
+        }
+        let z = self.points[back+1];
+        assert(self.edge(fs,bytes,back));
+        assert(p.moved(fs,bytes,z,self.ready[back]));
+        assert forall |j:int| tail <= j < back+1 implies
+            (#[trigger] self.edit_at(fs,t,j)).is_none() by {
+            if j == tail {} else if j == tail+1 {} else { assert(j == back); }
+        }
+    }
+
+    // Use the existing source-field and row write contracts for the
+    // prefix ending at row k. Inspect the caller's heap immediately
+    // after this row returns, before the next row can change it.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_row_write_commit(
+        self, fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, t: u64,
+        row: usize, rows: Seq<ParseVisits>, c: Seq<u64>, s: Seq<u8>,
+        nodes: Seq<crate::business_graph::RawNode>, obs: Seq<crate::business_graph::Observation>,
+        views: Seq<Layout>, k: int, back: int,
+    )
+        requires Self::ordinary_prefix(fs,bytes,v), self.ordinary_parse_slice(fs,v,t),
+            self.lookup_origin(fs,bytes,t), self.ordinary_write_layout(fs,t,row,rows,c),
+            self.parse_steps(fs,bytes,t), self.parse_line_numbers(fs),
+            crate::business_input::bound_rows(s,c,nodes,obs,views),
+            rows.len() == nodes.len(), 0 <= k < rows.len(),
+            forall |j:int| 0 <= j < rows.len() ==> #[trigger] self.row_fields(t,rows[j],s,j),
+            forall |j:int| 0 <= j < rows.len() ==>
+                #[trigger] self.parse_write_caller(t,row,rows[j],c[11*j+10]),
+            row < fs.len() && 257 < fs[row as int].code@.len(),
+            fs[row as int].code@[256].kind == Kind::Local(Local::Push(0)),
+            fs[row as int].code@[257].kind == Kind::Finish,
+            ({
+                let entry = rows[k].load+6;
+                let tail = rows[k].finish+28;
+                &&& 0 <= entry <= tail && tail+1 < back && back+1 <= self.ready.len()
+                &&& Self::ordinary_shallower(v,120+entry).index_of_first(true) == Some(back-entry)
+                &&& self.points[tail].active.id == row && self.points[tail].active.vm.frame.pc == 256
+                &&& self.points[tail].callers.len() == self.points[entry].callers.len()
+                &&& self.points[back].active.kind(fs) == Kind::Op(22)
+            }),
+        ensures ({
+            let log = self.row_edits(fs,t,(back+1) as nat);
+            &&& back == rows[k].finish+30 && log.len() == 12*(k+1)
+            &&& forall |j:int| 0 <= j < log.len() ==> (#[trigger] log[j]) == next_edit(c,j)
+            &&& self.points[back+1].heaps.last().words()[t as int]@ == c.take(11*(k+1))
+        }),
+    {
+        let n = 12*(k+1);
+        let tail = rows[k].finish+28;
+        self.ordinary_store_prefix(fs,bytes,v,t,row,rows,c,s,nodes,obs,views,k+1);
+        self.parse_write_prefix(fs,bytes,t,row,rows,c,s,nodes,obs,views,n as nat);
+        assert((n-1)/12 == k && (n-1)%12 == 11);
+        assert(parse_write_end(rows,n) == tail);
+        self.ordinary_row_write_commit_tail(fs,bytes,v,t,row,rows[k].load+6,tail,back);
+        self.parse_write_skip(fs,t,tail,back+1);
+        assert(c.len() == 11*rows.len());
+        self.parse_prefix(fs,bytes,t,c,(back+1) as nat);
+        assert(n/12 == k+1 && n%12 == 0);
+    }
+
     #[verifier::spinoff_prover]
     proof fn ordinary_store_shape(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
         t:u64,row:usize,rows:Seq<ParseVisits>,c:Seq<u64>,s:Seq<u8>,
