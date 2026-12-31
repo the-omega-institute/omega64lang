@@ -2082,8 +2082,107 @@ pub(super) fn ordinary_fields_arguments(
     (end, Ghost(states))
 }
 
-// For the actual empty first line, fields_of allocates its table and
-// takes the first loop exit without reading a different byte.
+// Consume the four already loaded arguments at parse PC25 on the same H.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_zero_fields_read_at(
+    h: &mut H, source: u64, cursor: u64, end: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions)>,
+) -> (out: (u64, Ghost<Seq<H>>))
+    requires ({
+        let (fs, bytes, files, parse, fields, caller, child) = site;
+        &&& parse < fs.len() && fields < parse && procedure::valid_program(fs, PRIMITIVES@)
+        &&& 26 < fs[parse as int].code@.len() && fs[parse as int].code@[25].kind == Kind::Call(fields)
+        &&& fs[fields as int].args == 4 && fs[fields as int].slots == 7
+        &&& caller.located(fs, bytes, parse, files) && caller.at[25].live
+        &&& child.located(fs, bytes, fields, files)
+        &&& ({
+            let c = fs[fields as int].code@;
+            &&& c.len() == 85 && c[0].kind == Kind::Op(12)
+            &&& c[1].kind == Kind::Local(crate::control::Local::Set(4)) && c[2].kind == Kind::Loop
+            &&& c[3].kind == Kind::Local(crate::control::Local::Get(1))
+            &&& c[4].kind == Kind::Local(crate::control::Local::Get(2))
+            &&& c[5].kind == Kind::Op(10) && c[6].kind == Kind::If(9) && c[7].kind == Kind::Break(83)
+            &&& c[83].kind == Kind::Local(crate::control::Local::Get(4)) && c[84].kind == Kind::Finish
+        })
+    }),
+    old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+    old(h).stack@ == seq![source, cursor, end, 1u64] && cursor == end && old(h).fuel >= 16,
+    1 <= old(h).heap@.len() <= crate::buffer_rules::HANDLE_LIMIT,
+    ensures ({
+        let (table, view) = out;
+        let s = view@;
+        let fuel = old(h).fuel;
+        &&& s.len() == 10 && s[9] == *final(h) && table == old(h).heap@.len()
+        &&& s[0].stack@.len() == 0 && s[0].fuel + 4 == fuel
+        &&& s[1].stack@ == seq![table] && s[1].fuel + 6 == fuel
+        &&& s[2].stack@.len() == 0 && s[2].fuel + 7 == fuel
+        &&& s[3].stack@.len() == 0 && s[3].fuel + 8 == fuel
+        &&& s[4].stack@ == seq![cursor] && s[4].fuel + 9 == fuel
+        &&& s[5].stack@ == seq![cursor, end] && s[5].fuel + 10 == fuel
+        &&& s[6].stack@ == seq![1u64] && s[6].fuel + 14 == fuel
+        &&& physical_binary(10, s[5].stack@, s[5].fuel, s[6].stack@, s[6].fuel, s[6].fault)
+        &&& s[7].stack@.len() == 0 && s[7].fuel + 15 == fuel && s[8] == s[7]
+        &&& final(h).stack@ == seq![table] && final(h).fuel + 16 == fuel && final(h).fault == 0
+        &&& old(h).env(final(h)) && old(h).empty_added(final(h))
+        &&& old(h).env(&s[1]) && old(h).empty_added(&s[1]) && s[1].heap@ == final(h).heap@
+        &&& site.5.at[26].live && site.5.emit[25] && site.6.at[0].live
+    }),
+{
+    proof {
+        let (fs, bytes, files, parse, fields, caller, child) = site;
+        render::flow::follow(caller, fs, bytes, files, parse, 25, 26);
+        render::flow::emitted(caller, fs, bytes, files, parse, 25);
+        ordinary_guard_statement(caller, fs, bytes, files, parse, 25);
+        render::entry_step(child, fs, bytes, files, fields, h.stack@, 4, 0);
+        render::entry_step(child, fs, bytes, files, fields, h.stack@, 4, 1);
+        render::entry_step(child, fs, bytes, files, fields, h.stack@, 4, 2);
+        render::entry_step(child, fs, bytes, files, fields, h.stack@, 4, 3);
+        assert(child.at[0].live);
+        render::flow::follow(child, fs, bytes, files, fields, 0, 1);
+        render::flow::follow(child, fs, bytes, files, fields, 1, 2);
+        render::flow::follow(child, fs, bytes, files, fields, 2, 3);
+        render::flow::follow(child, fs, bytes, files, fields, 3, 4);
+        render::flow::follow(child, fs, bytes, files, fields, 4, 5);
+        render::flow::follow(child, fs, bytes, files, fields, 5, 6);
+        render::flow::follow(child, fs, bytes, files, fields, 6, 7);
+        render::flow::follow(child, fs, bytes, files, fields, 7, 83);
+        render::flow::follow(child, fs, bytes, files, fields, 83, 84);
+        assert forall |pc: int| 0 <= pc <= 7 || 83 <= pc <= 84 implies #[trigger] child.emit[pc] by {
+            assert(child.at[pc].live);
+            render::flow::emitted(child, fs, bytes, files, fields, pc);
+            ordinary_guard_statement(child, fs, bytes, files, fields, pc);
+        }
+    }
+    let _comments = h.take();
+    let stop = h.take();
+    let start = h.take();
+    let _source = h.take();
+    let ghost entered = *h;
+    proof {
+        crate::buffer_rules::replay_limits();
+        assert(h.admissible());
+    }
+    let _ = h.op(12);
+    let ghost opened = *h;
+    let table = h.take();
+    let ghost saved = *h;
+    let _ = h.tick();
+    let ghost looped = *h;
+    let _ = h.p(start);
+    let ghost first = *h;
+    let _ = h.p(stop);
+    let ghost second = *h;
+    let _ = h.op(10);
+    let ghost equal = *h;
+    let done = h.take();
+    let ghost tested = *h;
+    proof { assert(done == 1); }
+    let _ = h.p(table);
+    let ghost states = seq![entered, opened, saved, looped, first, second, equal, tested, tested, *h];
+    (table, Ghost(states))
+}
+
+// Keep the original PC20 entry and all fifteen checkpoints for the first LF.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_zero_fields_read(
     h: &mut H,
@@ -2141,56 +2240,12 @@ pub(super) fn ordinary_zero_fields_read(
         &&& old(h).env(&s[6]) && old(h).empty_added(&s[6]) && s[6].heap@ == final(h).heap@
     }),
 {
-    proof {
-        let (fs, bytes, files, parse, fields, caller, child) = site;
-        let args = seq![1u64, 0, 0, 1];
-        render::entry_step(child, fs, bytes, files, fields, args, 499999737, 0);
-        render::entry_step(child, fs, bytes, files, fields, args, 499999737, 1);
-        render::entry_step(child, fs, bytes, files, fields, args, 499999737, 2);
-        render::entry_step(child, fs, bytes, files, fields, args, 499999737, 3);
-        assert(child.at[0].live);
-        render::flow::follow(child, fs, bytes, files, fields, 0, 1);
-        render::flow::follow(child, fs, bytes, files, fields, 1, 2);
-        render::flow::follow(child, fs, bytes, files, fields, 2, 3);
-        render::flow::follow(child, fs, bytes, files, fields, 3, 4);
-        render::flow::follow(child, fs, bytes, files, fields, 4, 5);
-        render::flow::follow(child, fs, bytes, files, fields, 5, 6);
-        render::flow::follow(child, fs, bytes, files, fields, 6, 7);
-        render::flow::follow(child, fs, bytes, files, fields, 7, 83);
-        render::flow::follow(child, fs, bytes, files, fields, 83, 84);
-        assert forall |pc: int| 0 <= pc <= 7 || 83 <= pc <= 84 implies #[trigger] child.emit[pc] by {
-            assert(child.at[pc].live);
-            render::flow::emitted(child, fs, bytes, files, fields, pc);
-            ordinary_guard_statement(child, fs, bytes, files, fields, pc);
-        }
-    }
-    let (_end, Ghost(arguments)) = ordinary_fields_arguments(h, 1, 0,
+    let (end, Ghost(arguments)) = ordinary_fields_arguments(h, 1, 0,
         Ghost((site.0, site.1, site.2, site.3, site.4, site.5)));
-    let _comments = h.take();
-    let stop = h.take();
-    let start = h.take();
-    let _source = h.take();
-    let ghost entered = *h;
-    proof { assert(h.admissible()); }
-    let _ = h.op(12);
-    let ghost opened = *h;
-    let table = h.take();
-    let ghost saved = *h;
-    let _ = h.tick();
-    let ghost looped = *h;
-    let _ = h.p(start);
-    let ghost first = *h;
-    let _ = h.p(stop);
-    let ghost second = *h;
-    let _ = h.op(10);
-    let ghost equal = *h;
-    let done = h.take();
-    let ghost tested = *h;
-    proof { assert(done == 1); }
-    let _ = h.p(table);
-    let ghost states = arguments + seq![entered, opened, saved, looped,
-        first, second, equal, tested, tested, *h];
-    ((start, stop), Ghost(states))
+    proof { crate::buffer_rules::replay_limits(); }
+    let (_, Ghost(child)) = ordinary_zero_fields_read_at(h, 1, 0, end, Ghost(site));
+    let ghost states = arguments + child;
+    ((0, end), Ghost(states))
 }
 
 // The empty-table branch uses the length read by the same receiver.
