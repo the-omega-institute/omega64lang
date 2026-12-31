@@ -87592,6 +87592,7 @@ pub(crate) use mode_launch::{
     ordinary_space_measured, ordinary_space_round_path, ordinary_space_visit_start,
     ordinary_space_prefix_state,
     ordinary_field_space_path,
+    ordinary_field_space_witness_sites, ordinary_field_inner_visit_witness, ordinary_parse_row_frame,
     ordinary_field_blank_code, ordinary_field_blank_record, ordinary_field_blank_path, ordinary_field_blank_edges, ordinary_field_blank_mask,
     ordinary_field_blank_prefix_at, ordinary_field_blank_prefix_record, ordinary_field_blank_prefix_edges,
     ordinary_field_inner_mask_code, ordinary_field_inner_mask_path,

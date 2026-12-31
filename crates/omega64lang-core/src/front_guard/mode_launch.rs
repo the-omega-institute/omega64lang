@@ -1943,6 +1943,11 @@ proof fn ordinary_space_visit(
         let exit = visit[17];
         &&& visit.len() == 19 && visit[0] == a && visit[1] == call && visit[2] == child
         &&& call.id == fields && call.vm.frame.pc == a.vm.frame.pc+1
+        &&& call.slots == a.slots
+        &&& forall |i: int| 2 <= i <= 17 ==> ({
+            let p = #[trigger] visit[i];
+            p.id == child.id && p.vm.frame.pc == i-2 && p.slots == child.slots
+        })
         &&& exit == digits.3.last() && exit.id == child.id && exit.vm.frame.pc == 15
         &&& b == (ModeMachine { vm: b.vm, segment: exit.segment, ..a })
         &&& b.vm.frame == (crate::control::ReplayFrame { pc: (a.vm.frame.pc+2) as usize, ..a.vm.frame })
@@ -2000,6 +2005,10 @@ proof fn ordinary_space_visit(
     assert forall |i: int| 2 <= i <= 17 implies (#[trigger] visit[i]).callers.len() > visit[1].callers.len() by {
         assert(visit[i] == body[i-2] && body[i-2].callers == child.callers);
     }
+    assert forall |i: int| 2 <= i <= 17 implies ({
+        let p = #[trigger] visit[i];
+        p.id == child.id && p.vm.frame.pc == i-2 && p.slots == child.slots
+    }) by { assert(visit[i] == body[i-2]); }
     visit
 }
 
@@ -2105,6 +2114,12 @@ pub(crate) proof fn ordinary_field_space_path(
         &&& ext.start == path.start && ext.budget == path.budget && v.len() == turns.len()
         &&& ext.seg.len() == turns.len() && v.take(w.len() as int) == path.v && ext.seg.take(w.len() as int) == path.seg
         &&& turns[j+1] == call && turns[j+2] == child && turns[j+17] == exit
+        &&& turns[j+1].id == fields && turns[j+1].vm.frame.pc == a.vm.frame.pc+1
+        &&& turns[j+1].slots == a.slots
+        &&& forall |i: int| j+2 <= i <= j+17 ==> ({
+            let p = #[trigger] turns[i];
+            p.id == child.id && p.vm.frame.pc == i-j-2 && p.slots == child.slots
+        })
         &&& v[j+1].call(fs, v[j+2]) && v[j+17].resume(fs, v[j+18])
         &&& v[j+17].callers == v[j+1].callers.push(v[j+1].active)
         &&& RowTrace::ordinary_shallower(v, j+2).index_of_first(true) == Some(16)
@@ -2129,6 +2144,10 @@ pub(crate) proof fn ordinary_field_space_path(
     assert(ext.v[j] == path.v.last());
     ordinary_space_project_return(fs, bytes, turns, ext, j, fields, child.id, visit);
     assert(turns.last() == b);
+    assert forall |i: int| j+2 <= i <= j+17 implies ({
+        let p = #[trigger] turns[i];
+        p.id == child.id && p.vm.frame.pc == i-j-2 && p.slots == child.slots
+    }) by { assert(turns[i] == visit[i-j]); }
     (turns, answers, ext)
 }
 
@@ -2263,7 +2282,7 @@ proof fn ordinary_field_space_witness(
     s
 }
 
-spec fn ordinary_field_space_witness_sites(
+pub(crate) open spec fn ordinary_field_space_witness_sites(
     fs: Seq<Function>, v: Seq<RowPoint>, fields: usize, child: usize, j: int, pc: int,
 ) -> bool {
     let c = fs[fields as int].code@;
@@ -2284,7 +2303,7 @@ spec fn ordinary_field_space_witness_sites(
 
 // Join the guard, At, f4, and decision from this visit's contiguous ordinary path.
 #[verifier::spinoff_prover]
-proof fn ordinary_field_inner_visit_witness(
+pub(crate) proof fn ordinary_field_inner_visit_witness(
     fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, path: DrivePath,
     fields: usize, child: usize, i: int,
     canonical: RowPoint, guard: FieldGuard, read: Seq<ReplayState>, at: Seq<ReplayState>, jump: Option<ReplayState>,
@@ -3576,6 +3595,10 @@ pub(crate) proof fn ordinary_field_inner_mask_path(
         &&& v.len() == turns.len() && s.len() == turns.len()
         &&& v.take(w.len() as int) == path.v && s.take(path.seg.len() as int) == path.seg
         &&& ordinary_field_blank_prefix_edges(fs, fields, v, j)
+        &&& forall |i: int| j <= i <= j+4 ==> ({
+            let p = #[trigger] turns[i];
+            p.id == fields && p.vm.frame.pc == 48+i-j && p.slots == a.slots
+        })
         &&& v.last().heaps == path.v.last().heaps && v.last().callers == path.v.last().callers
         &&& turns[j+1].vm.stack == seq![space, byte]
         &&& turns[j+2].vm.stack == seq![space, byte, expansion::lit(12)]
@@ -3608,9 +3631,9 @@ pub(crate) proof fn ordinary_field_inner_mask_path(
         assert(i == 0 || i == 1 || i == 2 || i == 3);
     }
     let (turns, answers, extended) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
-    assert forall |i: int| j <= i < j+4 implies ({
+    assert forall |i: int| j <= i <= j+4 implies ({
         let x = #[trigger] turns[i];
-        &&& x.id == fields && x.vm.frame.pc == 48+i-j && x.slots == turns[j].slots
+        &&& x.id == fields && x.vm.frame.pc == 48+i-j && x.slots == a.slots
     }) by {
         assert(turns[i] == visit[i-j] && turns[j] == a);
     }
@@ -7561,6 +7584,17 @@ pub(crate) proof fn ordinary_parse_path_heap(
     reveal(projected_launch);
     let i = path.v.len() - 1;
     assert(path.v.last() == path.v[i] && path.seg.last() == path.seg[i]);
+}
+
+pub(crate) proof fn ordinary_parse_row_frame(
+    fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, path: DrivePath, i: int,
+)
+    requires mode_zero_parse_prefix(fs, bytes, w, path), 0 <= i < path.v.len(),
+    ensures path.v[i].active == (RowFrame { id: w[i].id, vm: w[i].vm, slots: w[i].slots }),
+        path.seg[i] == w[i].segment, path.v[i].files == w[i].files,
+{
+    ordinary_line_project_record_at(fs, bytes, w, path, i);
+    reveal(ModeMachine::launch_point);
 }
 
 pub(crate) proof fn ordinary_parse_keeps_word(

@@ -4684,6 +4684,12 @@ fn ordinary_field_space_model(
             &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, ext)
             &&& turns[j+1].vm.frame.pc == a.vm.frame.pc+1 && turns[j+1].vm.stack == seq![byte]
             &&& turns[j+2].slots == seq![byte]
+            &&& turns[j+1].id == a.id && turns[j+1].slots == a.slots
+            &&& turns[j+2].id == crate::front_guard::ordinary_field_space_id(fs, sites.fields)
+            &&& forall |i: int| j+2 <= i <= j+17 ==> ({
+                let p = #[trigger] turns[i];
+                p.id == turns[j+2].id && p.vm.frame.pc == i-j-2 && p.slots == turns[j+2].slots
+            })
             &&& v[j+1].call(fs, v[j+2]) && v[j+17].resume(fs, v[j+18])
             &&& v[j+17].callers == v[j+1].callers.push(v[j+1].active)
             &&& RowTrace::ordinary_shallower(v, j+2).index_of_first(true) == Some(16)
@@ -4872,6 +4878,11 @@ fn ordinary_field_inner_mask_model(
             &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
             &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, extended)
             &&& crate::front_guard::ordinary_field_blank_prefix_edges(fs, sites.fields, v, j)
+            &&& forall |i: int| j <= i <= j+4 ==> ({
+                let p = #[trigger] turns[i];
+                p.id == sites.fields && p.vm.frame.pc == 48+i-j && p.slots == a.slots
+            })
+            &&& mask.value == (space.value | (byte.value == 12) as u64)
             &&& turns[j+1].vm.stack == seq![space, byte]
             &&& turns[j+2].vm.stack == seq![space, byte, expansion::lit(12)]
             &&& turns[j+3].vm.stack.len() == 2 && turns[j+3].vm.stack[0] == space
@@ -5155,6 +5166,9 @@ fn ordinary_field_inner_skip_after_comment(
             &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, extended)
             &&& at == Seq::new(7, |i: int| v[j+i].active.vm)
             &&& b.slots == a.slots.update(1, next) && b.vm.fuel == final(h).fuel && b.vm.stack.len() == 0
+            &&& b == (ModeMachine { vm: b.vm, slots: b.slots, segment: *final(segment), ..a })
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: if taken { 66 } else { 36 }, ..a.vm.frame })
+            &&& p.at[b.vm.frame.pc as int].live
             &&& b.segment == *final(segment) && v.last().heaps == path.v.last().heaps
             &&& v.last().callers == path.v.last().callers && expansion::sourced(final(segment), next)
             &&& if taken {
@@ -5210,6 +5224,154 @@ fn ordinary_field_inner_skip_after_comment(
             fs, sites.fields, a.vm, path.v.last(), at, jump, v[j+7]));
     }
     Ok((taken, next, Ghost(end), Ghost((at, jump, Some(skip)))))
+}
+
+// Put the returned f4 frame and its mask instructions on the same projected path.
+#[verifier::spinoff_prover]
+proof fn ordinary_field_inner_mask_visit_sites(
+    fs: Seq<procedure::Function>, bytes: Seq<u8>, w: Seq<ModeMachine>,
+    path: crate::front_guard::DrivePath, sites: OrdinaryParseSites, j: int,
+)
+    requires crate::front_guard::mode_zero_parse_prefix(fs, bytes, w, path),
+        crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@), 0 <= j && j+22 < path.v.len() == w.len(),
+        ({
+            let fields = sites.fields;
+            let child = crate::front_guard::ordinary_field_space_id(fs, fields);
+            &&& w[j].id == fields && w[j].vm.frame.pc == 46
+            &&& w[j+1].id == fields && w[j+1].vm.frame.pc == 47 && w[j+1].slots == w[j].slots
+            &&& forall |i: int| j+2 <= i <= j+17 ==> ({
+                let p = #[trigger] w[i];
+                p.id == child && p.vm.frame.pc == i-j-2 && p.slots == w[j+2].slots
+            })
+            &&& forall |i: int| j+18 <= i <= j+22 ==> ({
+                let p = #[trigger] w[i];
+                p.id == fields && p.vm.frame.pc == 46+i-j-16 && p.slots == w[j].slots
+            })
+        }),
+    ensures crate::front_guard::ordinary_field_space_witness_sites(fs, path.v, sites.fields,
+        crate::front_guard::ordinary_field_space_id(fs, sites.fields), j, 46),
+{
+    let fields = sites.fields;
+    let child = crate::front_guard::ordinary_field_space_id(fs, fields);
+    let v = path.v;
+    crate::front_guard::ordinary_field_space_site_code(fs, sites.parse, sites.line, fields, sites.row, 46);
+    crate::front_guard::ordinary_field_inner_mask_code(fs, sites.parse, sites.line, fields, sites.row);
+    crate::front_guard::ordinary_parse_row_frame(fs, bytes, w, path, j);
+    crate::front_guard::ordinary_parse_row_frame(fs, bytes, w, path, j+2);
+    assert forall |i: int| j+2 <= i <= j+17 implies ({
+        let r = #[trigger] v[i];
+        r.active.id == child && r.active.vm.frame.pc == i-j-2 && r.active.slots == v[j+2].active.slots
+    }) by {
+        crate::front_guard::ordinary_parse_row_frame(fs, bytes, w, path, i);
+        assert(w[i].id == child && w[i].vm.frame.pc == i-j-2 && w[i].slots == w[j+2].slots);
+    }
+    assert forall |i: int| (j <= i <= j+1 || j+18 <= i <= j+22) implies ({
+        let r = #[trigger] v[i];
+        r.active.id == fields && r.active.vm.frame.pc == 46+(if i < j+2 {i-j} else {i-j-16})
+            && r.active.slots == v[j].active.slots
+    }) by {
+        crate::front_guard::ordinary_parse_row_frame(fs, bytes, w, path, i);
+        if i < j+2 { assert(i == j || i == j+1); }
+        else {
+            assert(w[i].id == fields && w[i].vm.frame.pc == 46+i-j-16 && w[i].slots == w[j].slots);
+        }
+    }
+}
+
+// Take the original byte, run f4, and retain the two original mask writes.
+#[verifier::spinoff_prover]
+fn ordinary_field_inner_mask_visit(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, source: ReplayWord, cursor: ReplayWord,
+    compiler: &[u8], Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(q): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>,
+    Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<(ReplayWord, ReplayWord, Ghost<(OrdinaryLineTrace, Seq<procedure::ReplayState>)>),
+    crate::scalar_closure::SealFault>)
+    requires
+        crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        p.located(fs, compiler@, sites.fields, files) && p.at[42].live
+            && q.located(fs, compiler@, crate::front_guard::ordinary_field_space_id(fs, sites.fields), files),
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& crate::front_guard::ordinary_field_inner_byte_start(a, sites.fields)
+            &&& a.slots[0] == source && a.slots[1] == cursor
+            &&& a.vm.fuel == old(h).fuel && a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.segment == *old(segment)
+        }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0
+            && old(h).stack@.len() == 0 && old(h).fuel >= 55,
+    ensures
+        old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0,
+        final(segment).shaped(),
+        forall |word: ReplayWord| #[trigger] expansion::sourced(old(segment), word)
+            ==> expansion::sourced(final(segment), word),
+        out.is_ok() ==> ({
+            let (byte, mask, evidence) = out.unwrap();
+            let (next, read) = evidence@;
+            let a = trace.0.last();
+            let b = next.0.last();
+            let v = next.2.v;
+            let i = trace.0.len()-1;
+            let j = i+4;
+            &&& byte == expansion::lit(old(h).view_cells(source.value)[cursor.value as int])
+            &&& mask.value == (byte.value == 32 || byte.value == 9 || byte.value == 10 || byte.value == 13 || byte.value == 12) as u64
+            &&& ordinary_line_extends(trace, next)
+            &&& next.0.len() == trace.0.len()+26 && next.1.len()+1 == next.0.len()
+            &&& v.len() == next.0.len() && next.2.seg.len() == v.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, next.0, next.1, 5, next.1.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, next.0, next.2)
+            &&& read == Seq::new(5, |k: int| v[i+k].active.vm)
+            &&& crate::front_guard::byte_steps(fs, sites.fields, v[i], read, v[j].active.slots)
+            &&& v[j] == (RowPoint {
+                active: crate::front_guard::RowFrame { id: sites.fields, vm: read[4], slots: v[j].active.slots },
+                heaps: v[i].heaps.push(v[i].heaps.last()), ..v[i]
+            })
+            &&& crate::front_guard::ordinary_field_space_witness_sites(fs, v, sites.fields,
+                crate::front_guard::ordinary_field_space_id(fs, sites.fields), j, 46)
+            &&& b == (ModeMachine { vm: b.vm, slots: a.slots.update(5, byte), segment: *final(segment), ..a })
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: 52, ..a.vm.frame })
+            &&& b.vm.stack == seq![mask] && final(h).stack@ == seq![mask.value]
+            &&& b.vm.fuel == final(h).fuel && final(h).fuel + 55 == old(h).fuel
+            &&& next.2.seg.last() == *final(segment) && p.at[52].live
+            &&& expansion::sourced(final(segment), mask)
+        }),
+{
+    let (value, Ghost(loaded), Ghost(read)) = ordinary_field_inner_byte_model(
+        h, segment, source, cursor, compiler, Ghost(fs), Ghost(files), Ghost(p), Ghost(sites), Ghost(trace));
+    let byte = crate::control::literal(value);
+    let (space, Ghost(spaced)) = ordinary_field_space_model(
+        h, segment, byte, compiler, Ghost(fs), Ghost(files), Ghost(p), Ghost(q), Ghost(sites), Ghost(loaded))?;
+    let ghost middle = *segment;
+    let (mask, Ghost(next)) = ordinary_field_inner_mask_model(
+        h, segment, byte, space, compiler, Ghost(fs), Ghost(files), Ghost(p), Ghost(sites), Ghost(spaced))?;
+    proof {
+        ordinary_field_space_source_chain(*old(segment), middle, *segment);
+        ordinary_line_chain(loaded, spaced, next);
+        ordinary_line_chain(trace, loaded, next);
+        let i = trace.0.len()-1;
+        let j = i+4;
+        let v = next.2.v;
+        let rows = loaded.2.v;
+        let child = crate::front_guard::ordinary_field_space_id(fs, sites.fields);
+        assert(rows[i] == trace.2.v.last() && rows[j] == rows.last());
+        assert(loaded.0.last().slots == trace.0.last().slots.update(5, byte));
+        crate::front_guard::ordinary_parse_row_frame(fs, compiler@, trace.0, trace.2, i);
+        crate::front_guard::ordinary_parse_row_frame(fs, compiler@, loaded.0, loaded.2, j);
+        assert forall |k: int| i <= k <= j implies #[trigger] v[k] == rows[k] by {}
+        assert(read == Seq::new(5, |k: int| v[i+k].active.vm));
+        assert forall |k: int| j <= k <= j+18 implies #[trigger] next.0[k] == spaced.0[k] by {}
+        assert(spaced.0[j+2].id == child);
+        ordinary_field_inner_mask_visit_sites(fs, compiler@, next.0, next.2, sites, j);
+        crate::front_guard::ordinary_field_blank_mask(byte.value);
+        assert(mask.value == (space.value | (byte.value == 12) as u64));
+    }
+    Ok((byte, mask, Ghost((next, read))))
 }
 
 // The physical token start is the current cursor; its checked origin comes
@@ -5348,6 +5510,440 @@ fn ordinary_field_inner_guard_model(
         assert((guard.test.stack.last().value != 0) == equal);
     }
     Ok((equal, Ghost((turns, answers, extended)), Ghost(guard)))
+}
+
+spec fn ordinary_field_inner_stops(byte: u64, comments: u64) -> bool {
+    byte == 32 || byte == 9 || byte == 10 || byte == 13 || byte == 12
+        || ((byte == 35) as u64 & comments) != 0
+}
+
+// Run one inner iteration on the same H and return the visit used by FieldBody.
+#[verifier::spinoff_prover]
+fn ordinary_field_inner_visit_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, source: ReplayWord, cursor: ReplayWord,
+    stop: ReplayWord, comments: ReplayWord, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(q): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>,
+    Ghost(trace): Ghost<OrdinaryLineTrace>, Ghost(canonical): Ghost<RowPoint>,
+) -> (out: Result<(bool, ReplayWord, Ghost<(OrdinaryLineTrace, crate::front_guard::FieldInnerVisit)>),
+    crate::scalar_closure::SealFault>)
+    requires
+        crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        p.located(fs, compiler@, sites.fields, files) && p.at[36].live
+            && q.located(fs, compiler@, crate::front_guard::ordinary_field_space_id(fs, sites.fields), files),
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            let raw = path.v.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == sites.fields && a.vm.frame == (crate::control::ReplayFrame { pc: 36, base: 0, depth: 4 })
+            &&& a.slots.len() == 7 && a.slots[0] == source && a.slots[1] == cursor && a.slots[2] == stop
+            &&& a.slots[3] == comments && a.vm.stack.len() == 0 && a.heap.handle(source.value as int)
+            &&& !crate::buffer_rules::is_stream_spec(0, source.value)
+            &&& cursor.value <= stop.value <= old(h).view_cells(source.value).len() <= 524288
+            &&& a.vm.fuel == old(h).fuel && a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.segment == *old(segment)
+            &&& expansion::sourced(old(segment), cursor) && expansion::sourced(old(segment), stop)
+            &&& expansion::sourced(old(segment), comments)
+            &&& canonical == (RowPoint { heaps: canonical.heaps, ..raw })
+            &&& canonical.heaps.len() > 0 && raw.heaps.len() > 0 && canonical.heaps.last() == raw.heaps.last()
+        }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0 && old(h).stack@.len() == 0,
+        old(h).fuel >= if cursor.value == stop.value { 7int } else {
+            let byte = old(h).view_cells(source.value)[cursor.value as int];
+            if ordinary_field_inner_stops(byte, comments.value) { 78int } else { 86int }
+        },
+    ensures
+        old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0,
+        final(segment).shaped(),
+        forall |word: ReplayWord| #[trigger] expansion::sourced(old(segment), word)
+            ==> expansion::sourced(final(segment), word),
+        out.is_ok() ==> ({
+            let (done, next_cursor, evidence) = out.unwrap();
+            let (next, visit) = evidence@;
+            let a = trace.0.last();
+            let b = next.0.last();
+            let passed = cursor.value == stop.value;
+            let byte = old(h).view_cells(source.value)[cursor.value as int];
+            let raw = trace.2.v.last();
+            let endpoint = next.2.v.last();
+            let n = if passed { 5int } else if done { 38int } else { 43int };
+            &&& done == (passed || ordinary_field_inner_stops(byte, comments.value))
+            &&& ordinary_line_extends(trace, next)
+            &&& next.0.len() == trace.0.len()+n && next.1.len()+1 == next.0.len()
+            &&& next.2.v.len() == next.0.len() && next.2.seg.len() == next.2.v.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, next.0, next.1, 5, next.1.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, next.0, next.2)
+            &&& visit.steps(fs, sites.fields, canonical, RowPoint { heaps: canonical.heaps, ..endpoint })
+            &&& visit.read.len() == if passed { 0int } else { 5int }
+            &&& endpoint.heaps == if passed { raw.heaps } else { raw.heaps.push(raw.heaps.last()) }
+            &&& b == (ModeMachine { vm: b.vm, slots: b.slots, segment: *final(segment), ..a })
+            &&& b.slots == if passed { a.slots } else { a.slots.update(5, expansion::lit(byte)).update(1, next_cursor) }
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: if done { 66 } else { 36 }, ..a.vm.frame })
+            &&& b.vm.stack.len() == 0 && final(h).stack@.len() == 0 && b.vm.fuel == final(h).fuel
+            &&& p.at[b.vm.frame.pc as int].live
+            &&& expansion::sourced(final(segment), next_cursor)
+            &&& if done { next_cursor == cursor } else { next_cursor.value as int == cursor.value as int+1 && next_cursor.origin.is_some() }
+            &&& final(h).fuel + (if passed { 7int } else if done { 78int } else { 86int }) == old(h).fuel
+            &&& next.2.seg.last() == *final(segment)
+        }),
+{
+    let (equal, Ghost(checked), Ghost(guard)) = ordinary_field_inner_guard_model(
+        h, segment, cursor, stop, compiler, Ghost(fs), Ghost(files), Ghost(p), Ghost(sites), Ghost(trace))?;
+    let ghost raw = trace.2.v.last();
+    if equal {
+        proof {
+            crate::front_guard::ordinary_parse_row_frame(
+                fs, compiler@, checked.0, checked.2, checked.2.v.len()-1);
+            assert(guard.next.active.vm.frame.pc == 66);
+        }
+        let ghost visit = crate::front_guard::FieldInnerVisit::ordinary_inner_visit_at_limit(
+            fs, sites.fields, raw, canonical, guard);
+        return Ok((true, cursor, Ghost((checked, visit))));
+    }
+    let ghost checked_segment = *segment;
+    proof {
+        let a = checked.0.last();
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, checked.0, checked.2);
+        crate::front_guard::ordinary_parse_row_frame(fs, compiler@, checked.0, checked.2, checked.2.v.len()-1);
+        assert(guard.next.active.vm.frame.pc == 42);
+        assert(h.view_cells(source.value) == old(h).view_cells(source.value));
+        crate::front_guard::ordinary_space_prefix_state(fs, compiler@, checked.0, checked.2);
+        assert(crate::front_guard::ordinary_field_inner_byte_start(a, sites.fields));
+    }
+    let (byte, mask, Ghost(observed)) = ordinary_field_inner_mask_visit(h, segment, source, cursor, compiler,
+        Ghost(fs), Ghost(files), Ghost(p), Ghost(q), Ghost(sites), Ghost(checked))?;
+    let ghost (masked, read) = observed;
+    let ghost masked_segment = *segment;
+    proof {
+        ordinary_field_space_source_chain(*old(segment), checked_segment, masked_segment);
+        let m = mask.value;
+        let flag = (byte.value == 35) as u64 & comments.value;
+        assert((m | flag) == 0 <==> m == 0 && flag == 0) by (bit_vector);
+        assert((m | flag) == 0 <==> !ordinary_field_inner_stops(byte.value, comments.value));
+        assert(h.fuel + 62 == old(h).fuel);
+    }
+    let (done, next_cursor, Ghost(next), Ghost(decision)) = ordinary_field_inner_skip_after_comment(
+        h, segment, cursor, byte, comments, mask, compiler,
+        Ghost(fs), Ghost(files), Ghost(p), Ghost(sites), Ghost(masked))?;
+    let ghost (at, jump, skip) = decision;
+    let ghost i = trace.0.len()-1;
+    let ghost j = i+8;
+    proof {
+        ordinary_field_space_source_chain(*old(segment), masked_segment, *segment);
+        ordinary_line_chain(checked, masked, next);
+        ordinary_line_chain(trace, checked, next);
+        let v = next.2.v;
+        let entry = masked.2.v;
+        assert(entry.len() == i+31 && checked.2.v.len() == i+5);
+        assert(v[i] == raw && v[i+4] == guard.next && v[j] == entry[j] && v[j+22] == entry.last());
+        let child = crate::front_guard::ordinary_field_space_id(fs, sites.fields);
+        assert forall |k: int| i <= k < entry.len() implies #[trigger] v[k] == entry[k] by {}
+        assert(read == Seq::new(5, |k: int| v[i+4+k].active.vm));
+        assert(crate::front_guard::byte_steps(fs, sites.fields, guard.next, read, v[j].active.slots));
+        assert(v[j] == (RowPoint {
+            active: crate::front_guard::RowFrame { id: sites.fields, vm: read[4], slots: v[j].active.slots },
+            heaps: guard.next.heaps.push(guard.next.heaps.last()), ..guard.next
+        }));
+        assert forall |k: int| j+2 <= k <= j+17 implies ({
+            let r = #[trigger] v[k];
+            r.active.id == child && r.active.vm.frame.pc == k-j-2 && r.active.slots == v[j+2].active.slots
+        }) by { assert(v[k] == entry[k]); }
+        assert forall |k: int| (j <= k <= j+1 || j+18 <= k <= j+22) implies ({
+            let r = #[trigger] v[k];
+            r.active.id == sites.fields && r.active.vm.frame.pc == 46+(if k < j+2 {k-j} else {k-j-16})
+                && r.active.slots == v[j].active.slots
+        }) by { assert(v[k] == entry[k]); }
+        assert(crate::front_guard::ordinary_field_space_witness_sites(fs, v, sites.fields, child, j, 46));
+        let t = j+22;
+        let end = if done { t+8 } else { t+13 };
+        let branch = if done { end } else { t+7 };
+        assert(end == v.len()-1 && v[end] == v.last());
+        assert(guard.steps(fs, sites.fields, v[i]) && guard.next == v[i+4] && guard.next.active.vm.frame.pc == 42);
+        assert(canonical == (RowPoint { heaps: canonical.heaps, ..v[i] }));
+        assert(v[i].heaps.len() > 0 && canonical.heaps.len() > 0
+            && canonical.heaps.last() == v[i].heaps.last());
+        crate::front_guard::ordinary_parse_row_frame(fs, compiler@, next.0, next.2, end);
+        crate::front_guard::ordinary_parse_row_frame(fs, compiler@, masked.0, masked.2, t);
+        assert(crate::front_guard::FieldInnerBlank::suffix_steps(
+            fs, sites.fields, v[t].active.vm, v[t], at, jump, v[branch]));
+        if done {
+            assert(skip is None && v[branch].active.vm.frame.pc == 66);
+        } else {
+            assert(skip is Some && v[branch].active.vm.frame.pc == 61);
+            assert(skip.unwrap().steps(fs, sites.fields) && skip.unwrap().start == v[branch] && skip.unwrap().next == v[end]);
+        }
+    }
+    let ghost visit = crate::front_guard::ordinary_field_inner_visit_witness(
+        fs, compiler@, next.0, next.2, sites.fields, crate::front_guard::ordinary_field_space_id(fs, sites.fields),
+        i, canonical, guard, read, at, jump, skip);
+    proof {
+        let old_byte = old(h).view_cells(source.value)[cursor.value as int];
+        assert(byte.value == old_byte && cursor.value < stop.value);
+        assert(done == ordinary_field_inner_stops(old_byte, comments.value));
+        assert(next.2.seg.last() == *segment);
+        assert(h.fuel + (if done { 78int } else { 86int }) == old(h).fuel);
+        assert(next.0.last().slots == trace.0.last().slots.update(5, byte).update(1, next_cursor));
+        let b = next.0.last();
+        let a = trace.0.last();
+        let end = next.2.v.last();
+        assert(b == (ModeMachine { vm: b.vm, slots: b.slots, segment: *segment, ..a }));
+        assert(b.vm.frame == (crate::control::ReplayFrame { pc: if done { 66 } else { 36 }, ..a.vm.frame }));
+        assert(next.0.len() == trace.0.len() + (if done {38int} else {43int}));
+        assert(visit.read.len() == 5 && end.heaps == raw.heaps.push(raw.heaps.last()));
+        assert(visit.steps(fs, sites.fields, canonical, RowPoint { heaps: canonical.heaps, ..end }));
+        assert(done ==> next_cursor == cursor);
+        assert(!done ==> next_cursor.origin.is_some() && next_cursor.value as int == cursor.value as int+1);
+    }
+    Ok((done, next_cursor, Ghost((next, visit))))
+}
+
+// The physical points keep their At snapshots. Body certificates use the
+// same logical history at each visit boundary.
+spec fn ordinary_field_body_visits(
+    fs: Seq<procedure::Function>, fields: usize, path: crate::front_guard::DrivePath, initial: RowPoint,
+    points: Seq<int>, visits: Seq<crate::front_guard::FieldInnerVisit>,
+) -> bool {
+    &&& crate::front_guard::ordinary_field_body_visit_heaps(path.v, points, visits)
+    &&& forall |k: int| 0 <= k < visits.len() ==> ({
+        let visit = #[trigger] visits[k];
+        let start = path.v[points[k]];
+        let end = path.v[points[k+1]];
+        &&& start.active.id == fields && start.active.vm.frame.pc == 36
+        &&& visit.steps(fs, fields, RowPoint { heaps: initial.heaps, ..start },
+            RowPoint { heaps: initial.heaps, ..end })
+    })
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_field_body_add_visit(
+    fs: Seq<procedure::Function>, fields: usize, current: OrdinaryLineTrace, next: OrdinaryLineTrace,
+    initial: RowPoint, points: Seq<int>, visits: Seq<crate::front_guard::FieldInnerVisit>,
+    visit: crate::front_guard::FieldInnerVisit,
+)
+    requires ordinary_line_extends(current, next),
+        ordinary_field_body_visits(fs, fields, current.2, initial, points, visits),
+        points.len() == visits.len()+1 && 0 < current.2.v.len() < next.2.v.len(),
+        points.last() == current.2.v.len()-1,
+        ({
+            let start = current.2.v.last();
+            let end = next.2.v.last();
+            &&& start.active.id == fields && start.active.vm.frame.pc == 36
+            &&& visit.steps(fs, fields, RowPoint { heaps: initial.heaps, ..start },
+                RowPoint { heaps: initial.heaps, ..end })
+            &&& end.heaps == if visit.read.len() == 0 { start.heaps } else { start.heaps.push(start.heaps.last()) }
+        }),
+    ensures ordinary_field_body_visits(fs, fields, next.2, initial, points.push(next.2.v.len()-1), visits.push(visit)),
+{
+    let v = next.2.v;
+    let prev = current.2.v;
+    let pp = points.push(v.len()-1);
+    let vv = visits.push(visit);
+    assert forall |k: int| 0 <= k < prev.len() implies #[trigger] v[k] == prev[k] by {}
+    assert forall |k: int| 0 <= k < vv.len() implies ({
+        let one = #[trigger] vv[k];
+        let start = v[pp[k]];
+        let end = v[pp[k+1]];
+        &&& 0 <= pp[k] < pp[k+1] < v.len()
+        &&& end.heaps == if one.read.len() == 0 { start.heaps } else { start.heaps.push(start.heaps.last()) }
+        &&& start.active.id == fields && start.active.vm.frame.pc == 36
+        &&& one.steps(fs, fields, RowPoint { heaps: initial.heaps, ..start },
+            RowPoint { heaps: initial.heaps, ..end })
+    }) by {
+        if k < visits.len() {
+            assert(vv[k] == visits[k] && pp[k] == points[k] && pp[k+1] == points[k+1]);
+        } else {
+            assert(k == visits.len() && points[k] == prev.len()-1 && vv[k] == visit);
+        }
+    }
+}
+
+// Run the inner loop until its actual terminating visit, then fold exactly
+// the visits observed on this receiver.
+#[verifier::spinoff_prover]
+fn ordinary_field_body_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, source: ReplayWord, start: ReplayWord,
+    stop: ReplayWord, comments: ReplayWord, compiler: &[u8], Ghost(bound): Ghost<int>,
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(q): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>,
+    Ghost(trace): Ghost<OrdinaryLineTrace>, Ghost(initial): Ghost<RowPoint>,
+) -> (out: Result<(ReplayWord, Ghost<(OrdinaryLineTrace, crate::front_guard::FieldBody)>),
+    crate::scalar_closure::SealFault>)
+    requires
+        crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        p.located(fs, compiler@, sites.fields, files) && p.at[33].live
+            && q.located(fs, compiler@, crate::front_guard::ordinary_field_space_id(fs, sites.fields), files),
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            let raw = path.v.last();
+            let cells = old(h).view_cells(source.value);
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == sites.fields && a.vm.frame == (crate::control::ReplayFrame { pc: 33, base: 0, depth: 4 })
+            &&& a.slots.len() == 7 && a.slots[0] == source && a.slots[1] == start && a.slots[2] == stop
+            &&& a.slots[3] == comments && a.vm.stack.len() == 0 && a.heap.handle(source.value as int)
+            &&& !crate::buffer_rules::is_stream_spec(0, source.value)
+            &&& start.value < bound <= stop.value <= cells.len() <= 524288
+            &&& forall |i: int| start.value <= i < bound ==> !ordinary_field_inner_stops(#[trigger] cells[i], comments.value)
+            &&& bound < stop.value ==> ordinary_field_inner_stops(cells[bound], comments.value)
+            &&& a.vm.fuel == old(h).fuel && a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.segment == *old(segment)
+            &&& expansion::sourced(old(segment), start) && expansion::sourced(old(segment), stop)
+            &&& expansion::sourced(old(segment), comments)
+            &&& initial == (RowPoint { heaps: initial.heaps, ..raw })
+            &&& initial.heaps.len() > 0 && raw.heaps.len() > 0 && initial.heaps.last() == raw.heaps.last()
+        }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0 && old(h).stack@.len() == 0,
+        old(h).fuel >= 3 + 86*(bound-start.value) + (if bound == stop.value { 7int } else { 78int }),
+    ensures
+        old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0 && final(segment).shaped(),
+        forall |word: ReplayWord| #[trigger] expansion::sourced(old(segment), word)
+            ==> expansion::sourced(final(segment), word),
+        out.is_ok() ==> ({
+            let (cursor, evidence) = out.unwrap();
+            let (next, body) = evidence@;
+            let a = trace.0.last();
+            let b = next.0.last();
+            let end = next.2.v.last();
+            &&& cursor.value == bound && expansion::sourced(final(segment), cursor)
+            &&& ordinary_line_extends(trace, next)
+            &&& next.0.len() == next.1.len()+1 && next.2.v.len() == next.0.len() && next.2.seg.len() == next.0.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, next.0, next.1, 5, next.1.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, next.0, next.2)
+            &&& body.steps(fs, sites.fields, initial)
+            &&& body.heads.len() > 0 && body.heads.last() == (RowPoint { heaps: initial.heaps, ..end })
+            &&& end.heaps.len() > 0 && end.heaps.last() == initial.heaps.last()
+            &&& b.id == a.id && b.vm.frame == (crate::control::ReplayFrame { pc: 66, ..a.vm.frame })
+            &&& b.vm.stack.len() == 0 && final(h).stack@.len() == 0 && b.vm.fuel == final(h).fuel
+            &&& b.slots.len() == 7 && b.slots[0] == source && b.slots[1] == cursor && b.slots[2] == stop
+            &&& b.slots[3] == comments && b.slots[4] == a.slots[4] && b.slots[6] == start
+            &&& b.heap == a.heap && b.segment == *final(segment) && p.at[66].live
+            &&& final(h).fuel + 3 + 86*(bound-start.value) + (if bound == stop.value {7int} else {78int}) == old(h).fuel
+        }),
+{
+    let ghost beginning = *segment;
+    let ghost previous = *h;
+    let ghost first = trace.0.len()-1;
+    let (_, Ghost(entered)) = ordinary_field_body_enter_model(
+        h, segment, start, compiler, Ghost(fs), Ghost(files), Ghost(p), Ghost(sites), Ghost(trace));
+    proof {
+        crate::front_guard::ordinary_space_prefix_state(fs, compiler@, entered.0, entered.2);
+        crate::front_guard::ordinary_field_body_entry_code(fs, sites.parse, sites.line, sites.fields, sites.row);
+        crate::front_guard::ordinary_parse_row_frame(fs, compiler@, trace.0, trace.2, first);
+    }
+    let ghost mut current = entered;
+    let ghost mut points = seq![first+3];
+    let ghost mut visits = Seq::<crate::front_guard::FieldInnerVisit>::empty();
+    let mut cursor = start;
+    loop
+        invariant
+            crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+            procedure::valid_program(fs, procedure::PRIMITIVES@),
+            p.located(fs, compiler@, sites.fields, files) && p.at[36].live
+                && q.located(fs, compiler@, crate::front_guard::ordinary_field_space_id(fs, sites.fields), files),
+            beginning == *old(segment) && previous == *old(h),
+            previous.env(h) && h.heap@ == previous.heap@ && h.fault == 0 && h.stack@.len() == 0 && segment.shaped(),
+            expansion::sourced(segment, cursor) && expansion::sourced(segment, stop) && expansion::sourced(segment, comments),
+            forall |word: ReplayWord| #[trigger] expansion::sourced(&beginning, word) ==> expansion::sourced(segment, word),
+            old(h).view_cells(source.value) == h.view_cells(source.value),
+            start.value <= cursor.value <= bound <= stop.value <= h.view_cells(source.value).len() <= 524288,
+            forall |i: int| start.value <= i < bound ==> !ordinary_field_inner_stops(#[trigger] h.view_cells(source.value)[i], comments.value),
+            bound < stop.value ==> ordinary_field_inner_stops(h.view_cells(source.value)[bound], comments.value),
+            h.fuel + 3 + 86*(cursor.value-start.value) == previous.fuel,
+            previous.fuel >= 3 + 86*(bound-start.value) + (if bound == stop.value { 7int } else { 78int }),
+            h.mode == 0 && h.table == 0 && !crate::buffer_rules::is_stream_spec(0, source.value),
+            ordinary_line_extends(trace, current), current.0.len() == current.1.len()+1,
+            current.0.len() >= 121 && current.2.v.len() == current.0.len() && current.2.seg.len() == current.0.len(),
+            crate::front_guard::ordinary_after_second_mode(fs, compiler@, current.0, current.1, 5, current.1.len() as int),
+            crate::front_guard::mode_zero_parse_prefix(fs, compiler@, current.0, current.2),
+            crate::front_guard::ordinary_field_body_entry_edges(fs, sites.fields, current.2.v, first),
+            sites.fields < fs.len(),
+            trace.0.last().id == sites.fields && trace.0.last().slots.len() == 7,
+            trace.0.last().vm.frame == (crate::control::ReplayFrame { pc: 33, base: 0, depth: 4 }),
+            trace.2.v[first].active.id == sites.fields && trace.2.v[first].active.vm.frame.pc == 33,
+            first == trace.0.len()-1 && trace.2.v.len() == trace.0.len(),
+            120 <= first && first+3 < current.2.v.len(), points.len() == visits.len()+1,
+            points[0] == first+3 && points.last() == current.2.v.len()-1,
+            initial == (RowPoint { heaps: initial.heaps, ..current.2.v[first] }),
+            initial.heaps.len() > 0 && current.2.v[first].heaps.len() > 0
+                && initial.heaps.last() == current.2.v[first].heaps.last(),
+            current.2.v.last().heaps.len() > 0 && current.2.v.last().heaps.last() == initial.heaps.last(),
+            ordinary_field_body_visits(fs, sites.fields, current.2, initial, points, visits),
+            ({
+                let a = current.0.last();
+                &&& a.id == sites.fields && a.vm.frame == (crate::control::ReplayFrame { pc: 36, base: 0, depth: 4 })
+                &&& a.vm.stack.len() == 0 && a.slots.len() == 7 && a.slots[0] == source && a.slots[1] == cursor
+                &&& a.slots[2] == stop && a.slots[3] == comments && a.slots[4] == trace.0.last().slots[4] && a.slots[6] == start
+                &&& a.heap == trace.0.last().heap && a.heap.handle(source.value as int)
+                &&& a.vm.fuel == h.fuel && a.heap.words() == h.heap@ && a.heap.free() == h.memory && a.segment == *segment
+            }),
+        decreases bound-cursor.value,
+    {
+        let ghost fuel = h.fuel;
+        let ghost current_segment = *segment;
+        let ghost canonical = RowPoint { heaps: initial.heaps, ..current.2.v.last() };
+        proof {
+            let byte = h.view_cells(source.value)[cursor.value as int];
+            if cursor.value < bound {
+                assert(!ordinary_field_inner_stops(byte, comments.value));
+                assert(h.fuel >= 86);
+            } else if cursor.value == stop.value {
+                assert(h.fuel >= 7);
+            } else {
+                assert(ordinary_field_inner_stops(byte, comments.value));
+                assert(h.fuel >= 78);
+            }
+        }
+        let observed = ordinary_field_inner_visit_model(h, segment, source, cursor, stop, comments, compiler,
+            Ghost(fs), Ghost(files), Ghost(p), Ghost(q), Ghost(sites), Ghost(current), Ghost(canonical));
+        proof { ordinary_field_space_source_chain(beginning, current_segment, *segment); }
+        let (done, next_cursor, Ghost(receipts)) = observed?;
+        let ghost (next, visit) = receipts;
+        proof {
+            ordinary_line_chain(trace, current, next);
+            crate::front_guard::ordinary_parse_row_frame(
+                fs, compiler@, current.0, current.2, current.2.v.len()-1);
+            ordinary_field_body_add_visit(fs, sites.fields, current, next, initial, points, visits, visit);
+        }
+        proof {
+            points = points.push(next.2.v.len()-1);
+            visits = visits.push(visit);
+            assert(next.2.v.last().heaps.last() == canonical.heaps.last());
+        }
+        if done {
+            proof {
+                let v = next.2.v;
+                let before = current.2.v;
+                assert(v[first] == before[first] && v[first+1] == before[first+1]
+                    && v[first+2] == before[first+2] && v[first+3] == before[first+3]);
+                assert(crate::front_guard::ordinary_field_body_entry_edges(fs, sites.fields, v, first));
+                crate::front_guard::ordinary_parse_row_frame(fs, compiler@, next.0, next.2, v.len()-1);
+                assert(v[points.last()] == v.last() && v.last().active.vm.frame.pc == 66);
+                assert(cursor.value == bound) by {
+                    if cursor.value < bound {
+                        let b = previous.view_cells(source.value)[cursor.value as int];
+                        assert(!ordinary_field_inner_stops(b, comments.value));
+                        assert(cursor.value < stop.value);
+                    }
+                }
+                assert(next_cursor == cursor);
+                assert(h.fuel + (if bound == stop.value {7int} else {78int}) == fuel);
+                assert(h.fuel + 3 + 86*(bound-start.value) + (if bound == stop.value {7int} else {78int}) == previous.fuel);
+                assert(next.0.last().heap == trace.0.last().heap && next.0.last().vm.fuel == h.fuel);
+            }
+            let ghost body = crate::front_guard::ordinary_field_body_fold(
+                fs, sites.fields, next.2, first, initial, points, visits);
+            return Ok((next_cursor, Ghost((next, body))));
+        }
+        proof { current = next; }
+        cursor = next_cursor;
+    }
 }
 
 // Take the byte returned by this H and carry the five adjacent states to FieldInnerVisit.
