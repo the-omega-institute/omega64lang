@@ -11157,8 +11157,12 @@ fn ordinary_row_first_field_model(
     let ghost a = w.last();
     proof {
         crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
-        assert(locals[2] == a.slots[0].value);
-        assert(h.valid(locals[2]));
+        crate::buffer_rules::replay_limits();
+        let table = locals[2];
+        assert(table == a.slots[0].value);
+        assert(0 < table < a.heap.size() <= crate::buffer_rules::HANDLE_LIMIT+1 <= usize::MAX);
+        assert(h.view_cells(table) == h.heap@[table as int]@);
+        assert(h.valid(table));
     }
     let (field, Ghost(measured)) = binary::ordinary_row_first_field_read(
         h, locals, Ghost((fs, compiler@, files, row, p)));
