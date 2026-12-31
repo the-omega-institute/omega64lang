@@ -57100,6 +57100,140 @@ impl ColumnCall {
         }
     }
 
+    /// Tie the observed clock entry to the selected operation in the original source.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_clock_source_operands(
+        self, fs: Seq<Function>, parent: usize, id: usize, bytes: Seq<u8>,
+        run: RowTrace, extra: usize, tail: SumSuffix, path: RowTrace, clock: usize, child: RowPoint,
+        parsed: ParsedColumns, k: int, pos: int, source: Seq<u8>,
+        nodes: Seq<crate::business_graph::RawNode>, obs: Seq<crate::business_graph::Observation>,
+        views: Seq<Layout>, i: int, writes: RowTrace, expected: Seq<u64>, writer: usize,
+        visits: Seq<ParseVisits>, scan: ParseLines,
+    )
+        requires self.expansion(fs,parent,id,bytes,run,extra,tail),
+            parsed.selected(fs,bytes,parent,self.buffers.start,path,pos),
+            writes.points.last() == parsed.trace.points[0],
+            writes.parse_write_shape(fs,parsed.rows(),writer,visits,expected),
+            writes.parse_line_input(fs,bytes,parsed.rows(),writer,source,visits,scan),
+            crate::business_input::bound_rows(source,expected,nodes,obs,views),
+            i == parsed.advances.len(), i < nodes.len(), nodes[i].op == 14,
+            parsed.nodes_site(fs,k), path.clock_scope(fs,parent,clock,pos),
+            path.points[0] == tail.exit(), tail.exit().heaps.len() > 0,
+            path.table_path(fs,bytes,self.next.active.slots[25].value),
+            path.points.last().call(fs,child), fs[clock as int].args == 8 && fs[clock as int].slots == 15,
+        ensures ({
+            let g = obs[i];
+            let c = path.points.last();
+            let l = child.active.slots;
+            &&& l[1].value > 0 && l[6].value == g.out
+            &&& l[6].value == crate::native_k5::divisions(l[0].value,l[1].value)
+            &&& c.heaps.len() > 0 && c.heaps.last().valid()
+            &&& 0 < l[7].value < c.heaps.last().words().len()
+        }),
+    {
+        let g = obs[i];
+        parsed.source_rows(fs,bytes,parent,self.buffers.start,path,pos,source,nodes,obs,views,
+            i,writes,expected,writer,visits,scan);
+        crate::business_input::bound_row(source,parsed.cells(),nodes,obs,views,i);
+        assert(crate::business_graph::closed_row(nodes,obs,i));
+        assert(g.op == 14 && g.y > 0 && g.out == crate::native_k5::divisions(g.x,g.y)) by {
+            reveal(crate::native_k5::meaning);
+        }
+        assert(parsed.row(14,g.x,g.y,g.out));
+        self.clock_input(fs,parent,id,bytes,run,extra,tail,path,clock,child,parsed,k,pos,g.x,g.y,g.out);
+    }
+
+    /// Use the clock call and its own observed Finish to discharge the original source-row consumer.
+    #[verifier::spinoff_prover]
+    pub(super) proof fn ordinary_source_clock_output(
+        self, fs: Seq<Function>, parent: usize, id: usize, bytes: Seq<u8>,
+        run: RowTrace, extra: usize, tail: SumSuffix, path: RowTrace, drive: DrivePath,
+        call: int, finish: int, clock: usize, reader: usize, board: usize, inc: usize,
+        neg: usize, word: usize, trial: usize, guard: usize, parsed: ParsedColumns, k: int, pos: int,
+        source: Seq<u8>, nodes: Seq<crate::business_graph::RawNode>,
+        obs: Seq<crate::business_graph::Observation>, views: Seq<Layout>, i: int,
+        writes: RowTrace, expected: Seq<u64>, writer: usize, visits: Seq<ParseVisits>, scan: ParseLines,
+        completed: Option<SelectorVisit>,
+    )
+        requires self.expansion(fs,parent,id,bytes,run,extra,tail),
+            vm_prefix(fs,bytes,drive.v), RowTrace::ordinary_edges(fs,bytes,drive.v,drive.seg),
+            clock_graph(fs,clock,neg,word,trial,guard,inc,reader,board),
+            0 <= call && call+1 < finish < drive.v.len(),
+            path.points.last() == drive.v[call],
+            drive.v[call].active.kind(fs) == Kind::Call(clock),
+            ({
+                let v = drive.v;
+                let a = v[call+1];
+                &&& matches!(v.index(finish).active.kind(fs), Kind::Return | Kind::Finish)
+                &&& v[finish].callers == a.callers
+                &&& forall |j: int| call+1 <= j <= finish ==>
+                    (#[trigger] v[j]).callers.len() >= a.callers.len()
+            }),
+            match completed {
+                Some(v) => v.observed(fs,bytes,parent,path,drive.v[finish]) &&
+                    selector_prices(fs,parent,v.fields,v.head,path.points.last().active.vm.frame.pc as int,
+                        v.end,v.fees,v.before,v.after),
+                None => true,
+            },
+            parsed.selected(fs,bytes,parent,self.buffers.start,path,pos),
+            writes.points.last() == parsed.trace.points[0],
+            writes.parse_write_shape(fs,parsed.rows(),writer,visits,expected),
+            writes.parse_line_input(fs,bytes,parsed.rows(),writer,source,visits,scan),
+            crate::business_input::bound_rows(source,expected,nodes,obs,views),
+            i == parsed.advances.len(), i < nodes.len(), nodes[i].op == 14,
+            parsed.nodes_site(fs,k), path.clock_scope(fs,parent,clock,pos),
+            path.points[0] == tail.exit(), tail.exit().heaps.len() > 0,
+            path.table_path(fs,bytes,self.next.active.slots[25].value),
+            19 <= obs[i].out < 28 ==> low_checked(),
+            22 <= obs[i].out < 28 ==> top_checked(),
+        ensures ({
+            let c = path.points.last();
+            let result = drive.v[finish];
+            let start = path.points[path.ready.len()-12].active.vm.fuel;
+            let left = result.active.vm.fuel;
+            let g = obs[i];
+            let l = self.next.active.slots;
+            let h = c.heaps.last();
+            let e = result.heaps.last();
+            let dst = parsed.trace.points[k].heaps.last().words().len() as int;
+            let sound = l[24].value as int;
+            let text = board_text(expected_clock_keys(g.x,g.y),21);
+            &&& result.active.id == clock && result.active.vm.frame.pc == 122
+            &&& e.words()[dst]@ == h.words()[dst]@ + euclid_text(g.x,g.y)
+            &&& e.words()[sound]@ == h.words()[sound]@ + text && text.len() <= 624
+            &&& e.used() <= h.used()+3824 && e.active() <= h.active()+3824
+            &&& c.active.vm.fuel <= left+CLOCK_COVERED_FUEL
+            &&& forall |rest: u64| #[trigger] clock_row_space(rest) ==>
+                start+rest <= left+crate::business_bounds::FUEL_PER_ROW
+            &&& match completed {
+                Some(v) => {
+                    &&& v.records(fs,bytes,parent,path,result)
+                    &&& forall |outside: u64| #[trigger] v.fits(outside) ==>
+                        v.start(path).active.vm.fuel+outside
+                            <= v.next().active.vm.fuel+crate::business_bounds::FUEL_PER_ROW
+                },
+                None => true,
+            }
+        }),
+    {
+        let v = drive.v;
+        assert(fs[clock as int].args == 8 && fs[clock as int].slots == 15) by {
+            reveal(clock_graph);
+            reveal(euclid_code);
+        }
+        RowTrace::launch_vm_step(fs,bytes,v,call);
+        let entry = v[call+1];
+        assert(v[call].call(fs,entry));
+        self.ordinary_clock_source_operands(fs,parent,id,bytes,run,extra,tail,path,clock,entry,
+            parsed,k,pos,source,nodes,obs,views,i,writes,expected,writer,visits,scan);
+        let (p,q,d,w) = leaf_clock_hard::ordinary_clock_finish_on_path(
+            fs,bytes,drive,call,finish,clock,neg,word,trial,guard,inc,reader,board);
+        assert(q.start().active.slots[11].value == obs[i].out);
+        self.source_clock_output(fs,parent,id,bytes,run,extra,tail,path,clock,reader,board,
+            inc,d,w,neg,word,trial,guard,p,q,parsed,k,pos,source,nodes,obs,views,i,
+            writes,expected,writer,visits,scan,completed);
+    }
+
     /// From the selected source row through the actual tick arm to Finish.
     /// The dispatch starts before Get(op). Its 15 ticks do not include
     /// entered's eight pops, which clock_trace already counts.
