@@ -7416,7 +7416,7 @@ proof fn ordinary_parse_read_word(
                 word == cells.len() && fuel + 3 == a.vm.fuel
             } else {
                 let index = a.vm.stack.last().value;
-                index < cells.len() <= 524288
+                index <= usize::MAX && index < cells.len()
                     && word == cells[index as int] && fuel + 4 == a.vm.fuel
             }
         }),
@@ -13356,6 +13356,126 @@ pub(crate) proof fn ordinary_lookup_short_return_path(
     RowTrace::ordinary_call_wait(fs, bytes, v, call, call+1, j+1);
     let first = RowTrace::ordinary_walk_call_return(fs, bytes, v, call, j+2);
     assert(first == j+2);
+    (turns, answers, extended)
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_lookup_long_first_code(fs: Seq<Function>, row: usize, lookup: usize)
+    requires lookup < row < fs.len(), lookup_body(fs, row), 17 < fs[row as int].code@.len(),
+        fs[row as int].code@[17].kind == Kind::Call(lookup), valid_program(fs, PRIMITIVES@),
+    ensures crate::procedure::valid_function(fs, PRIMITIVES@, lookup as int),
+        fs[lookup as int].code@.len() == 50, ({
+            let c = fs[lookup as int].code@;
+            &&& c[10].kind == Kind::Local(Local::Get(2)) && c[10].depth == 0
+            &&& c[11].kind == Kind::Local(Local::Push(0)) && c[11].depth == 1
+            &&& c[12].kind == Kind::Op(14) && c[12].depth == 2
+            &&& c[13].kind == Kind::Local(Local::Get(3)) && c[13].depth == 1
+        }),
+{
+    ordinary_lookup_first_branch_code(fs, row, lookup);
+    reveal(lookup_body);
+    assert(lookup == called_at(fs, row, 17));
+    crate::audit_rules::buffer_rows();
+    crate::procedure::next_depth(fs, PRIMITIVES@, lookup as int, 10, false, 0, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, lookup as int, 11, false, 1, 2);
+    crate::procedure::next_depth(fs, PRIMITIVES@, lookup as int, 12, false, 2, 1);
+}
+
+pub(crate) open spec fn ordinary_lookup_long_first_start(a: ModeMachine, lookup: usize) -> bool {
+    let word = a.slots[2].value;
+    let cells = a.heap.words()[word as int]@;
+    &&& a.id == lookup && a.vm.frame.pc == 10 && a.vm.frame.base == 0 && a.vm.stack.len() == 0
+    &&& a.slots.len() == 6 && a.slots[3] == expansion::lit(cells.len() as u64)
+    &&& a.heap.handle(word as int) && !crate::buffer_rules::is_stream_spec(0, word)
+    &&& 2 <= cells.len() <= u64::MAX
+}
+
+pub(crate) open spec fn ordinary_lookup_long_first_measured(
+    a: ModeMachine, measures: Seq<(Seq<u64>, u64)>,
+) -> bool {
+    let word = a.slots[2].value;
+    let first = a.heap.words()[word as int]@[0];
+    &&& measures.len() == 3
+    &&& measures[0].0 == seq![word] && measures[0].1+1 == a.vm.fuel
+    &&& measures[1].0 == seq![word, 0u64] && measures[1].1+2 == a.vm.fuel
+    &&& measures[2].0 == seq![first] && measures[2].1+6 == a.vm.fuel
+}
+
+// Read the first word cell used by the original slot calculation.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_lookup_long_first_path(
+    fs: Seq<Function>, bytes: Seq<u8>, row: usize, lookup: usize,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, measures: Seq<(Seq<u64>, u64)>,
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires lookup < row < fs.len(), lookup_body(fs, row), 17 < fs[row as int].code@.len(),
+        fs[row as int].code@[17].kind == Kind::Call(lookup), valid_program(fs, PRIMITIVES@),
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
+        mode_zero_parse_prefix(fs, bytes, w, path),
+        ordinary_lookup_long_first_start(w.last(), lookup),
+        ordinary_lookup_long_first_measured(w.last(), measures),
+    ensures ({
+        let (turns, answers, extended) = out;
+        let j = w.len()-1;
+        let a = w.last();
+        let b = turns.last();
+        let first = a.heap.words()[a.slots[2].value as int]@[0];
+        let v = extended.v;
+        &&& turns.len() == w.len()+3 && answers.len() == o.len()+3
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& extended.start == path.start && extended.budget == path.budget
+        &&& v.len() == turns.len() && extended.seg.len() == turns.len()
+        &&& v.take(path.v.len() as int) == path.v && extended.seg.take(path.seg.len() as int) == path.seg
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
+        &&& turns[j+2].vm.stack == seq![a.slots[2], expansion::lit(0)]
+        &&& b == (ModeMachine { vm: b.vm, ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 13, ..a.vm.frame })
+        &&& b.vm.stack == seq![expansion::lit(first)] && b.vm.fuel == measures[2].1
+        &&& b.vm.fuel+6 == a.vm.fuel
+        &&& v[j+2].heaps == path.v.last().heaps && v.last().heaps == v[j+2].heaps.push(v[j+2].heaps.last())
+        &&& extended.seg.last() == path.seg.last()
+    }),
+{
+    ordinary_lookup_long_first_code(fs, row, lookup);
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    crate::buffer_rules::replay_limits();
+    let j = w.len()-1;
+    let a = w.last();
+    let heaps = path.v.last().heaps;
+    let (got, _) = ordinary_launch_tail_get(fs, bytes, a, heaps, 2, measures[0].1 as usize);
+    let zero = ordinary_parse_push(fs, bytes, got, heaps, 0, measures[1].1 as usize);
+    assert(zero.vm.stack =~= seq![a.slots[2], expansion::lit(0)]);
+    let first = measures[2].0[0];
+    let read = ordinary_parse_read_word(fs, bytes, zero, heaps, 14, first, measures[2].1 as usize);
+    assert(read.vm.stack =~= seq![expansion::lit(first)]);
+    let visit = seq![a, got, zero, read];
+    assert forall |i: int| 0 <= i < 3 implies #[trigger] mode_turn(fs, bytes, visit[i], visit[i+1], moved()) by {
+        assert(i == 0 || i == 1 || i == 2);
+    }
+    assert forall |i: int| 0 <= i < 3 implies ({
+        let p = #[trigger] visit[i];
+        &&& p.id < fs.len() && p.vm.frame.pc < fs[p.id as int].code@.len()
+        &&& projected_parse_kind(fs, bytes, p)
+        &&& projected_buffer_growth(fs[p.id as int].code@[p.vm.frame.pc as int].kind, p.vm.stack) == 0
+        &&& p.callers == visit[0].callers
+    }) by { assert(i == 0 || i == 1 || i == 2); }
+    let (turns, answers, extended) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
+    assert(turns[j+2] == zero && turns[j+3] == read && turns.last() == read);
+    let v = extended.v;
+    reveal(mode_zero_parse_prefix);
+    ordinary_line_project_record_at(fs, bytes, turns, extended, j+2);
+    ordinary_line_project_record_at(fs, bytes, turns, extended, j+3);
+    assert(v[j] == path.v.last());
+    assert(v[j+2].active.kind(fs) == Kind::Op(14));
+    assert forall |i: int| j <= i < j+2 implies !buffer_kind((#[trigger] v[i]).active.kind(fs)) by {
+        assert(i == j || i == j+1);
+        ordinary_line_project_record_at(fs, bytes, turns, extended, i);
+        assert(turns[i] == visit[i-j]);
+    }
+    ordinary_parse_count_history(fs, bytes, v, j, j+2);
+    RowTrace::launch_vm_step(fs, bytes, v, j+2);
+    ordinary_field_byte_history(fs, bytes, v[j+2], v[j+3]);
     (turns, answers, extended)
 }
 
