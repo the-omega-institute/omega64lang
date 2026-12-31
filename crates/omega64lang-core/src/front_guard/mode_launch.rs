@@ -5239,7 +5239,7 @@ pub(crate) proof fn ordinary_observed_fields_path(
             &&& turned(fs, bytes, turns, answers, i) && answers[i] == moved()
             &&& x.id < fs.len() && x.vm.frame.pc < fs[x.id as int].code@.len()
             &&& projected_parse_kind(fs, bytes, x)
-            &&& projected_buffer_growth(fs[x.id as int].code@[x.vm.frame.pc as int].kind) == 0
+            &&& projected_buffer_growth(fs[x.id as int].code@[x.vm.frame.pc as int].kind, x.vm.stack) == 0
         }) by {
             assert(turns.subrange(j, j+6)[i-j] == visit[i-j] && turns[i] == visit[i-j]);
             ordinary_parse_turn_at(fs, bytes, turns, answers, i, j+5);
