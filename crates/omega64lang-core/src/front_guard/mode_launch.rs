@@ -11935,25 +11935,29 @@ pub(crate) proof fn ordinary_empty_skip_code(
 }
 
 #[verifier::spinoff_prover]
-proof fn ordinary_empty_skip_turns(
+proof fn ordinary_parse_fields_gate_turns(
     fs: Seq<Function>, bytes: Seq<u8>, a: ModeMachine, heaps: Seq<ReplayHeap>,
     parse: usize, line: usize, fields: usize, row: usize,
-    table: u64, steps: Seq<(Seq<u64>, u64)>, next: ReplaySegment,
+    table: ReplayWord, steps: Seq<(Seq<u64>, u64)>, next: ReplaySegment,
     recorded: (Option<crate::scalar_closure::Seal>, expansion::Written),
 ) -> (out: Seq<ModeMachine>)
     requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
         fs[parse as int].code@.len() <= usize::MAX,
         a.id == parse && a.vm.frame.pc == 26 && a.vm.frame.base == 0
-            && a.vm.stack == seq![expansion::lit(table)] && a.vm.fuel >= 6 && a.slots.len() == 8,
-        a.heap.kind() == 0 && a.heap.valid() && a.heap.handle(table as int) && !crate::buffer_rules::is_stream_spec(0, table)
-            && a.heap.words()[table as int]@.len() == 0,
+            && a.vm.stack == seq![table] && a.vm.fuel >= 6 && a.slots.len() == 8,
+        a.heap.kind() == 0 && a.heap.valid() && a.heap.handle(table.value as int) && !crate::buffer_rules::is_stream_spec(0, table.value)
+            && a.heap.words()[table.value as int]@.len() <= 524288,
         a.segment.shaped() && next.shaped(),
         heaps.len() > 0 && heaps.last().valid() && heaps.last().words() == a.heap.words(),
         crate::mode_heap::covered(&heaps.last(), &a.heap), heaps.last().used() <= quota(),
-        steps.len() == 4 && steps[0].1 + 1 == a.vm.fuel && steps[1].1 + 2 == a.vm.fuel
-            && steps[2].1 + 5 == a.vm.fuel && steps[3].1 + 6 == a.vm.fuel && steps[1].0 == seq![table] && steps[2].0 == seq![0u64],
-        expansion::transition(&a.segment, &next, expansion::Expansion::Condition(expansion::lit(0)),
-            Ok((recorded.0, Some(recorded.1)))),
+        ({
+            let len = a.heap.words()[table.value as int]@.len() as u64;
+            &&& steps.len() == 4 && steps[0].1 + 1 == a.vm.fuel && steps[1].1 + 2 == a.vm.fuel
+            &&& steps[2].1 + 5 == a.vm.fuel && steps[3].1 + 6 == a.vm.fuel
+            &&& steps[1].0 == seq![table.value] && steps[2].0 == seq![len]
+            &&& expansion::transition(&a.segment, &next, expansion::Expansion::Condition(expansion::lit(len)),
+                Ok((recorded.0, Some(recorded.1))))
+        }),
     ensures ({
         let b = out[4];
         &&& out.len() == 5 && out[0] == a
@@ -11962,16 +11966,17 @@ proof fn ordinary_empty_skip_turns(
             let x = #[trigger] out[i];
             &&& x.id == parse && x.vm.frame.pc == 26+i
         })
-        &&& b == (ModeMachine { slots: a.slots.update(6, expansion::lit(table)),
+        &&& b == (ModeMachine { slots: a.slots.update(6, table),
             vm: b.vm, segment: next, ..a })
-        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 38, ..a.vm.frame })
+        &&& b.vm.frame == (crate::control::ReplayFrame {
+            pc: if a.heap.words()[table.value as int]@.len() == 0 { 38 } else { 30 }, ..a.vm.frame })
         &&& b.vm.stack.len() == 0 && b.vm.fuel + 6 == a.vm.fuel && next.shaped()
     }),
 {
     ordinary_empty_skip_code(fs, parse, line, fields, row);
     let (store, _) = ordinary_parse_init_store(fs, bytes, a, heaps, 6, steps[0].1 as usize);
     let (read, _) = ordinary_launch_tail_get(fs, bytes, store, heaps, 6, steps[1].1 as usize);
-    assert(read.vm.stack =~= seq![expansion::lit(table)]);
+    assert(read.vm.stack =~= seq![table]);
     crate::buffer_rules::byte_units();
     assert(read.heap == a.heap && read.segment == a.segment);
     assert(read.heap.size() <= usize::MAX);
@@ -11990,11 +11995,50 @@ proof fn ordinary_empty_skip_turns(
     out
 }
 
+// Len appends a read receipt with the same heap. The write here is to a
+// local slot, so it does not change the field table or any other buffer.
 #[verifier::spinoff_prover]
-pub(crate) proof fn ordinary_empty_skip_path(
+proof fn ordinary_parse_fields_gate_history(
+    fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, path: DrivePath,
+    j: int, parse: usize, line: usize, fields: usize, row: usize, table: ReplayWord,
+)
+    requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
+        fs[parse as int].code@.len() <= usize::MAX,
+        mode_zero_parse_prefix(fs, bytes, w, path), 0 <= j && j+5 == path.v.len(),
+        path.v[j].heaps.len() > 0, expansion::sourced(&w[j].segment, table),
+        forall |i:int| j <= i < j+4 ==> ({
+            let a = #[trigger] w[i];
+            a.id == parse && a.vm.frame.pc == 26+i-j
+        }),
+    ensures path.v.last().heaps == path.v[j].heaps.push(path.v[j].heaps.last()),
+        expansion::sourced(&path.seg.last(), table),
+{
+    ordinary_empty_skip_code(fs, parse, line, fields, row);
+    reveal(mode_zero_parse_prefix);
+    reveal(projected_launch);
+    let v = path.v;
+    assert(path.seg[j] == w[j].segment);
+    ordinary_parse_keeps_word(fs, bytes, w, path, j, table);
+    assert forall |k:int| j <= k < j+4 implies {
+        let point = #[trigger] v[k];
+        let kind = point.active.kind(fs);
+        if k == j+2 { kind == Kind::Op(13) } else { !buffer_kind(kind) }
+    } by { assert(v[k] == w[k].launch_point(v[k].heaps)); }
+    RowTrace::launch_vm_step(fs, bytes, v, j);
+    ordinary_parse_guard_heap_step(fs, bytes, v[j], v[j+1]);
+    RowTrace::launch_vm_step(fs, bytes, v, j+1);
+    ordinary_parse_guard_heap_step(fs, bytes, v[j+1], v[j+2]);
+    RowTrace::launch_vm_step(fs, bytes, v, j+2);
+    ordinary_parse_guard_heap_step(fs, bytes, v[j+2], v[j+3]);
+    RowTrace::launch_vm_step(fs, bytes, v, j+3);
+    ordinary_parse_guard_heap_step(fs, bytes, v[j+3], v[j+4]);
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_parse_fields_gate_path(
     fs: Seq<Function>, bytes: Seq<u8>, parse: usize, line: usize, fields: usize, row: usize,
     w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath,
-    table: u64, steps: Seq<(Seq<u64>, u64)>, next: ReplaySegment,
+    table: ReplayWord, steps: Seq<(Seq<u64>, u64)>, next: ReplaySegment,
     recorded: (Option<crate::scalar_closure::Seal>, expansion::Written),
 ) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
     requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
@@ -12004,14 +12048,17 @@ pub(crate) proof fn ordinary_empty_skip_path(
         mode_zero_parse_prefix(fs, bytes, w, path),
         ({
             let a = w.last();
+            let len = a.heap.words()[table.value as int]@.len() as u64;
             &&& a.id == parse && a.vm.frame.pc == 26 && a.vm.frame.base == 0
-            &&& a.vm.stack == seq![expansion::lit(table)] && a.vm.fuel >= 6 && a.slots.len() == 8
-            &&& a.heap.handle(table as int) && !crate::buffer_rules::is_stream_spec(0, table)
-            &&& a.heap.words()[table as int]@.len() == 0
+            &&& a.vm.stack == seq![table] && a.vm.fuel >= 6 && a.slots.len() == 8
+            &&& expansion::sourced(&a.segment, table)
+            &&& a.heap.handle(table.value as int) && !crate::buffer_rules::is_stream_spec(0, table.value)
+            &&& a.heap.words()[table.value as int]@.len() <= 524288
             &&& next.shaped()
             &&& steps.len() == 4 && steps[0].1 + 1 == a.vm.fuel && steps[1].1 + 2 == a.vm.fuel
-            &&& steps[2].1 + 5 == a.vm.fuel && steps[3].1 + 6 == a.vm.fuel && steps[1].0 == seq![table] && steps[2].0 == seq![0u64]
-            &&& expansion::transition(&a.segment, &next, expansion::Expansion::Condition(expansion::lit(0)),
+            &&& steps[2].1 + 5 == a.vm.fuel && steps[3].1 + 6 == a.vm.fuel
+            &&& steps[1].0 == seq![table.value] && steps[2].0 == seq![len]
+            &&& expansion::transition(&a.segment, &next, expansion::Expansion::Condition(expansion::lit(len)),
             Ok((recorded.0, Some(recorded.1))))
         }),
     ensures ({
@@ -12024,19 +12071,22 @@ pub(crate) proof fn ordinary_empty_skip_path(
         &&& extended.v.take(w.len() as int) == path.v && extended.seg.take(w.len() as int) == path.seg
         &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
         &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
-        &&& b == (ModeMachine { slots: w.last().slots.update(6, expansion::lit(table)),
+        &&& b == (ModeMachine { slots: w.last().slots.update(6, table),
             vm: b.vm, segment: next, ..w.last() })
-        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 38, ..w.last().vm.frame })
+        &&& b.vm.frame == (crate::control::ReplayFrame {
+            pc: if w.last().heap.words()[table.value as int]@.len() == 0 { 38 } else { 30 },
+            ..w.last().vm.frame })
         &&& b.vm.stack.len() == 0 && b.vm.fuel + 6 == w.last().vm.fuel
         &&& extended.v.last() == b.launch_point(extended.v.last().heaps)
-        &&& extended.seg.last() == next
+        &&& extended.v.last().heaps == path.v.last().heaps.push(path.v.last().heaps.last())
+        &&& extended.seg.last() == next && expansion::sourced(&next, table)
     }),
 {
     ordinary_parse_path_heap(fs, bytes, w, path);
     reveal(mode_zero_parse_prefix);
     let j = w.len()-1;
     let a = w.last();
-    let visit = ordinary_empty_skip_turns(fs, bytes, a, path.v.last().heaps, parse, line, fields, row,
+    let visit = ordinary_parse_fields_gate_turns(fs, bytes, a, path.v.last().heaps, parse, line, fields, row,
         table, steps, next, recorded);
     assert(w.last() == a);
     let (turns, answers) = ordinary_parse_append_visit(fs, bytes, w, o, visit);
@@ -12057,6 +12107,12 @@ pub(crate) proof fn ordinary_empty_skip_path(
     assert(turns[j+4] == visit[4]) by { assert(turns.subrange(j, j+5)[4] == visit[4]); }
     let extended = mode_zero_parse_project_guard(fs, bytes, turns, answers, path, 4);
     reveal(projected_launch);
+    assert(extended.v[j] == path.v.last() && turns[j] == a);
+    assert forall |k:int| j <= k < j+4 implies ({
+        let b = #[trigger] turns[k];
+        b.id == parse && b.vm.frame.pc == 26+k-j
+    }) by { assert(turns[k] == visit[k-j]); }
+    ordinary_parse_fields_gate_history(fs, bytes, turns, extended, j, parse, line, fields, row, table);
     (turns, answers, extended)
 }
 
