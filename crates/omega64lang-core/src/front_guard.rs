@@ -56213,6 +56213,7 @@ pub closed spec fn clock_graph(fs:Seq<Function>,clock:usize,neg:usize,word:usize
     &&& clock_increment_code(fs,clock,inc) && clock_sum_code(fs,clock,reader,board)
     &&& trial_graph(fs,trial,neg,called_at(fs,trial,75),called_at(fs,trial,146),called_at(fs,trial,156))
     &&& clock_slots_closed(fs,called_at(fs,trial,146))
+    &&& clock_slots_closed(fs,called_at(fs,trial,156))
 }
 }
 
@@ -56240,23 +56241,25 @@ fn check_slot_child_code(c:&[crate::procedure::Instruction],checked:&[bool]) -> 
     true
 }
 
-// A decoded function calls only earlier declarations. Build the closed
-// set from the same table used to check and replay the trial.
+// A decoded function calls only earlier declarations. Build one closed set
+// for both roots from the table used to check and replay the trial.
 #[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
-    ensures ok ==> clock_slots_closed(fs@,slots),
+    ensures ok.0 ==> clock_slots_closed(fs@,slots),
+        ok.1 ==> clock_slots_closed(fs@,hard),
 ))]
-fn check_slot_child_graph(fs:&[Function],slots:usize) -> bool {
-    if slots >= fs.len() { return false; }
+fn check_slot_child_graph(fs:&[Function],slots:usize,hard:usize) -> (bool,bool) {
+    if slots >= fs.len() || hard >= fs.len() { return (false,false); }
+    let last = if slots >= hard { slots } else { hard };
     let mut checked = Vec::new();
     let mut id = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant id <= slots+1 <= fs.len(), checked.len() == id,
+        invariant id <= last+1 <= fs.len(), checked.len() == id,
             forall |j:int| 0 <= j < id && #[trigger] checked@[j] ==>
                 slot_child_code(fs@,j,checked@),
-        decreases slots+1-id,
+        decreases last+1-id,
     ))]
-    while id <= slots {
+    while id <= last {
         let ok = check_slot_child_code(&fs[id].code,&checked);
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -56276,15 +56279,44 @@ fn check_slot_child_graph(fs:&[Function],slots:usize) -> bool {
         checked.push(ok);
         id += 1;
     }
-    let ok = checked[slots];
+    let slots_ok = checked[slots];
+    let hard_ok = checked[hard];
     #[cfg(verus_keep_ghost)]
     proof! {
-        if ok {
-            reveal(clock_slots_closed);
+        reveal(clock_slots_closed);
+        if slots_ok {
             assert(ordinary_slot_call_graph(fs@,slots,checked@));
         }
+        if hard_ok {
+            assert(ordinary_slot_call_graph(fs@,hard,checked@));
+        }
     }
-    ok
+    (slots_ok,hard_ok)
+}
+
+#[cfg(test)]
+#[test]
+fn clock_child_graph_checks_each_root_and_its_calls() {
+    let function = |kind| Function {
+        pos: 0,
+        args: 0,
+        slots: 0,
+        code: alloc::vec![
+            crate::procedure::Instruction {pos: 0, depth: 0, kind},
+            crate::procedure::Instruction {pos: 1, depth: 0, kind: Kind::Finish},
+        ],
+    };
+    let functions = alloc::vec![
+        function(Kind::Local(Local::Push(0))),
+        function(Kind::Call(0)),
+        function(Kind::Op(12)),
+        function(Kind::Call(2)),
+        function(Kind::Call(0)),
+    ];
+    assert_eq!(check_slot_child_graph(&functions,1,4),(true,true));
+    assert_eq!(check_slot_child_graph(&functions,1,3),(true,false));
+    assert_eq!(check_slot_child_graph(&functions,3,1),(false,true));
+    assert_eq!(check_slot_child_graph(&functions,1,5),(false,false));
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
@@ -56297,10 +56329,11 @@ pub fn check_clock_graph(fs:&[Function],clock:usize,neg:usize,word:usize,trial:u
         || !check_clock_increment(fs,clock,inc) || !check_clock_sum(fs,clock,reader,board)
         || !check_trial_start(fs,trial,neg) || !check_final_scan(fs,trial,neg,used)
         || !check_proper_scan(fs,trial,neg) || !check_trial_dispatch(fs,trial,slots,hard)
-        || !check_slots_run(fs,slots,neg) || !check_slots_ones(fs,slots,neg,used)
-        || !check_slot_child_graph(fs,slots) {
+        || !check_slots_run(fs,slots,neg) || !check_slots_ones(fs,slots,neg,used) {
         return false;
     }
+    let (slots_ok,hard_ok) = check_slot_child_graph(fs,slots,hard);
+    if !slots_ok || !hard_ok { return false; }
     #[cfg(verus_keep_ghost)]
     proof! {
         reveal(clock_graph);
@@ -80734,7 +80767,9 @@ pub(crate) use mode_launch::{
     ordinary_loaded_launch_path,
     mode_zero_parse_prefix, ordinary_parse_init_code, ordinary_parse_init_set,
     ordinary_parse_init, ordinary_parse_init_edges, ordinary_parse_init_path,
-    ordinary_parse_index_call,
+    ordinary_parse_index_call, ordinary_parse_guard_code, ordinary_parse_guard_head,
+    ordinary_parse_guard_test, ordinary_parse_guard_path,
+    ordinary_parse_count_code, ordinary_parse_count_turns, ordinary_parse_count_path, ordinary_parse_path_heap,
 };
 #[cfg(verus_keep_ghost)]
 pub(crate) use replay_link::{ModeAnswer, ModeMachine};
