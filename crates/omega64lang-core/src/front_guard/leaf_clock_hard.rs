@@ -16484,6 +16484,398 @@ pub(super) proof fn ordinary_trial_final_short_from_entry(fs: Seq<Function>, byt
     (next,scan,idx,calls,resumes)
 }
 
+// Insert with trial-final-scan-ordinary.part.rs in leaf_clock_hard's verus! block.
+// Reuse ordinary_trial_final_short_code, ordinary_trial_final_keep_flag and
+// ordinary_trial_final_guard from that fragment. For a nonzero guard, the returned
+// PC116 index and ClockFinal are the inputs to ordinary_trial_final_round_tail.
+// Scope: one long round on the original DrivePath. Full long-mode acceptance still
+// needs the ordered FinalScan, the outer first resume and the PC132 long dispatch.
+
+spec fn ordinary_trial_final_long_scalar_table(lo: int, hi: int) -> bool
+    decreases hi-lo,
+{
+    if lo < hi {
+        ordinary_final_scalar(CLOCK_FINAL@[lo-52]) && ordinary_trial_final_long_scalar_table(lo+1,hi)
+    } else {
+        true
+    }
+}
+
+proof fn ordinary_trial_final_long_scalar_at(lo: int, hi: int, pc: int)
+    requires 52 <= lo <= pc < hi <= 116, ordinary_trial_final_long_scalar_table(lo,hi),
+    ensures ordinary_final_scalar(CLOCK_FINAL@[pc-52]),
+    decreases pc-lo,
+{
+    if lo < pc {
+        ordinary_trial_final_long_scalar_at(lo+1,hi,pc);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_trial_final_long_code(fs: Seq<Function>, id: usize, neg: usize, used: usize)
+    requires final_scan_code(fs,id,neg,used),
+    ensures id < fs.len(), fs[id as int].code@.len() > 132,
+        ({
+            let c = fs[id as int].code@;
+            &&& c[78].kind == Kind::Local(Local::Get(6))
+            &&& c[91].kind == Kind::If(97) && c[96].kind == Kind::End(None)
+            &&& c[100].kind == Kind::If(106) && c[105].kind == Kind::End(None)
+            &&& c[109].kind == Kind::If(115) && c[114].kind == Kind::End(None)
+            &&& c[115].kind == Kind::End(None) && c[116].kind == Kind::Local(Local::Get(8))
+        }),
+        forall |p: int| 78 <= p < 91 || 92 <= p < 96 || 97 <= p < 100
+            || 101 <= p < 105 || 106 <= p < 109 || 110 <= p < 114 ==> {
+            let op = (#[trigger] fs[id as int].code@[p]).kind;
+            matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+        },
+{
+    reveal(final_scan_code);
+    reveal(clock_final_code);
+    assert(CLOCK_FINAL@[78-52] == Kind::Local(Local::Get(6))
+        && CLOCK_FINAL@[91-52] == Kind::If(97) && CLOCK_FINAL@[96-52] == Kind::End(None)
+        && CLOCK_FINAL@[100-52] == Kind::If(106) && CLOCK_FINAL@[105-52] == Kind::End(None)
+        && CLOCK_FINAL@[109-52] == Kind::If(115) && CLOCK_FINAL@[114-52] == Kind::End(None)
+        && CLOCK_FINAL@[115-52] == Kind::End(None)) by(compute);
+    assert(ordinary_trial_final_long_scalar_table(78,91) && ordinary_trial_final_long_scalar_table(92,96)
+        && ordinary_trial_final_long_scalar_table(97,100) && ordinary_trial_final_long_scalar_table(101,105)
+        && ordinary_trial_final_long_scalar_table(106,109) && ordinary_trial_final_long_scalar_table(110,114)) by(compute);
+    let c = fs[id as int].code@;
+    assert forall |p: int| 78 <= p < 91 || 92 <= p < 96 || 97 <= p < 100
+        || 101 <= p < 105 || 106 <= p < 109 || 110 <= p < 114 implies {
+        let op = (#[trigger] c[p]).kind;
+        matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+    } by {
+        let (lo,hi) = if p < 92 {(78int,91int)} else if p < 97 {(92int,96int)}
+            else if p < 101 {(97int,100int)} else if p < 106 {(101int,105int)}
+            else if p < 110 {(106int,109int)} else {(110int,114int)};
+        ordinary_trial_final_long_scalar_at(lo,hi,p);
+        assert(c[p].kind == CLOCK_FINAL@[p-52]);
+    }
+}
+
+spec fn ordinary_trial_final_long_table(at: Seq<RowPoint>) -> SumPart {
+    SumPart {at, ready: Seq::new(at.len(), |p: int| at[p].active.vm)}
+}
+
+spec fn ordinary_trial_final_long_head_rows(v: Seq<RowPoint>, first: int, arm: int, code: SumPart) -> bool {
+    &&& 0 <= first && arm == first+18 && arm < v.len() && code.at.len() > 78
+    &&& forall |p: int| 52 <= p <= 69 ==> (#[trigger] code.at[p]) == v[first+p-52]
+    &&& code.at[78] == v[arm] && !code.trial_start_taken(69)
+}
+
+/// PC68 loads the still-zero slot 10. Project the actual false edge at PC69.
+#[verifier::spinoff_prover]
+proof fn ordinary_trial_final_long_head(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize, used: usize) -> (out: (int, SumPart))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        final_scan_code(fs,id,neg,used), 0 <= first <= limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        path.v[first].active.id == id && path.v[first].active.vm.frame.pc == 52,
+        path.v[first].active.slots.len() == 14 && path.v[first].active.slots[10].value == 0,
+    ensures ({
+        let (arm,code) = out;
+        let v = path.v;
+        &&& first < arm < limit && ordinary_trial_final_long_head_rows(v,first,arm,code)
+        &&& code.at.len() == 132 && code == ordinary_trial_final_long_table(code.at)
+        &&& code.steps(fs,id,52,69) && string_dispatch(fs,id,code.at[69],code.at[78])
+        &&& v[arm].active.id == id && v[arm].active.vm.frame.pc == 78
+        &&& v[arm].callers == v[first].callers && v[arm].heaps == v[first].heaps
+    }),
+{
+    ordinary_trial_final_short_code(fs,id,neg,used);
+    ordinary_trial_final_long_code(fs,id,neg,used);
+    let v = path.v;
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,id,52,69);
+    ordinary_trial_final_keep_flag(fs,v,first,id,68);
+    let q68 = first+16;
+    let q69 = first+17;
+    assert(ordinary_proper_scalar_edge(fs,v,first,id,52,68));
+    assert(string_local(fs,id,v[q68],v[q69]));
+    assert(v[q69].active.vm.stack.last() == v[q68].active.slots[10]);
+    assert(v[q69].active.vm.stack.last().value == 0);
+    assert(v[q69].active.kind(fs) == Kind::If(78));
+    RowTrace::parse_recover_line_control(fs,bytes,v,q69,limit);
+    let arm = q69+1;
+    assert(v[arm].active.vm.frame.pc == 78 && v[arm].active.kind(fs) == Kind::Local(Local::Get(6)));
+    assert(arm < limit);
+    let at = Seq::new(132, |p: int| {
+        if 52 <= p <= 69 {v[first+p-52]}
+        else if p == 78 {v[arm]}
+        else {v[first]}
+    });
+    let code = ordinary_trial_final_long_table(at);
+    ordinary_short_shifted_line(fs,v,code,first,id,52,69);
+    assert(ordinary_trial_final_long_head_rows(v,first,arm,code));
+    (arm,code)
+}
+
+spec fn ordinary_trial_final_long_flag_rows(v: Seq<RowPoint>, first: int, next: int,
+    lo: int, pc: int, code: SumPart) -> bool
+{
+    let test = first+pc-lo;
+    let take = code.trial_start_taken(pc);
+    &&& 0 <= first <= test < next < v.len() && 0 <= lo <= pc && pc+6 < code.at.len()
+    &&& next == test + if take {6int} else {1int}
+    &&& code.at[pc+6] == v[next]
+    &&& forall |p: int| lo <= p <= pc || take && pc < p < pc+6
+        ==> (#[trigger] code.at[p]) == v[first+p-lo]
+}
+
+/// One scalar run followed by the actual selected four-op update and its join.
+#[verifier::spinoff_prover]
+proof fn ordinary_trial_final_long_flag(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize, used: usize, lo: int, pc: int)
+    -> (out: (int, SumPart))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        final_scan_code(fs,id,neg,used), 0 <= first <= limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        (lo == 78 && pc == 91) || (lo == 97 && pc == 100) || (lo == 106 && pc == 109),
+        path.v[first].active.id == id && path.v[first].active.vm.frame.pc == lo,
+    ensures ({
+        let (next,code) = out;
+        let v = path.v;
+        &&& first < next <= limit && ordinary_trial_final_long_flag_rows(v,first,next,lo,pc,code)
+        &&& code.at.len() == 132 && code == ordinary_trial_final_long_table(code.at)
+        &&& code.steps(fs,id,lo,pc) && ordinary_short_early_flag_steps(fs,id,code,pc)
+        &&& v[next].active.id == id && v[next].active.vm.frame.pc == pc+6
+        &&& v[next].callers == v[first].callers && v[next].heaps == v[first].heaps
+    }),
+{
+    ordinary_trial_final_long_code(fs,id,neg,used);
+    let v = path.v;
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,id,lo,pc);
+    let test = first+pc-lo;
+    let take = v[test].active.vm.stack.last().value != 0;
+    let next = ordinary_short_flag(fs,bytes,path,test,limit,id,pc);
+    ordinary_short_ones_flag_heap(fs,v,test,next,id,pc);
+    let at = Seq::new(132, |p: int| {
+        if lo <= p <= pc || take && pc < p < pc+6 {v[first+p-lo]}
+        else if p == pc+6 {v[next]}
+        else {v[first]}
+    });
+    let code = ordinary_trial_final_long_table(at);
+    ordinary_short_shifted_line(fs,v,code,first,id,lo,pc);
+    assert(code.trial_start_taken(pc) == take && code.trial_start_if(fs,id,pc,pc+6));
+    if take {
+        ordinary_short_shifted_line(fs,v,code,test+1,id,pc+1,pc+5);
+        assert(string_dispatch(fs,id,at[pc+5],at[pc+6]));
+    }
+    assert(ordinary_short_early_flag_steps(fs,id,code,pc));
+    assert(ordinary_trial_final_long_flag_rows(v,first,next,lo,pc,code));
+    (next,code)
+}
+
+spec fn ordinary_trial_final_long_join(head: SumPart, a: SumPart, b: SumPart, c: SumPart,
+    end: RowPoint) -> SumPart
+{
+    let at = Seq::new(132, |p: int| {
+        if p < 78 {head.at[p]}
+        else if p < 97 {a.at[p]}
+        else if p < 106 {b.at[p]}
+        else if p < 116 {c.at[p]}
+        else if p == 116 {end}
+        else {head.at[52]}
+    });
+    ordinary_trial_final_long_table(at)
+}
+
+/// Copy only the already proved long blocks into the original consumer.
+#[verifier::spinoff_prover]
+proof fn ordinary_trial_final_long_assemble(fs: Seq<Function>, id: usize, used: usize,
+    head: SumPart, a: SumPart, b: SumPart, c: SumPart, end: RowPoint) -> (r: ClockFinal)
+    requires head.at.len() == 132 && head == ordinary_trial_final_long_table(head.at),
+        a.at.len() == 132 && a == ordinary_trial_final_long_table(a.at),
+        b.at.len() == 132 && b == ordinary_trial_final_long_table(b.at),
+        c.at.len() == 132 && c == ordinary_trial_final_long_table(c.at),
+        head.steps(fs,id,52,69) && !head.trial_start_taken(69),
+        string_dispatch(fs,id,head.at[69],head.at[78]),
+        a.steps(fs,id,78,91) && ordinary_short_early_flag_steps(fs,id,a,91),
+        b.steps(fs,id,97,100) && ordinary_short_early_flag_steps(fs,id,b,100),
+        c.steps(fs,id,106,109) && ordinary_short_early_flag_steps(fs,id,c,109),
+        head.at[78] == a.at[78] && a.at[97] == b.at[97] && b.at[106] == c.at[106],
+        string_dispatch(fs,id,c.at[115],end),
+    ensures r.code == ordinary_trial_final_long_join(head,a,b,c,end),
+        r.steps(fs,id,used), r.long_steps(fs,id),
+        forall |p: int| 52 <= p <= 69 ==> (#[trigger] r.code.at[p]) == head.at[p],
+        forall |p: int| 78 <= p <= 97 ==> (#[trigger] r.code.at[p]) == a.at[p],
+        forall |p: int| 97 <= p <= 106 ==> (#[trigger] r.code.at[p]) == b.at[p],
+        forall |p: int| 106 <= p <= 115 ==> (#[trigger] r.code.at[p]) == c.at[p],
+{
+    let code = ordinary_trial_final_long_join(head,a,b,c,end);
+    assert forall |p: int| 52 <= p <= 69 implies (#[trigger] code.at[p]) == head.at[p] by { }
+    assert forall |p: int| 52 <= p < 69 implies (#[trigger] code.ready[p]) == head.ready[p] by { }
+    ordinary_short_ones_copy_steps(fs,id,head,code,52,69);
+
+    assert forall |p: int| 78 <= p <= 97 implies (#[trigger] code.at[p]) == a.at[p] by {
+        if p == 97 { assert(code.at[p] == b.at[p]); }
+    }
+    assert forall |p: int| 78 <= p < 97 implies (#[trigger] code.ready[p]) == a.ready[p] by { }
+    ordinary_short_ones_copy_flag(fs,id,a,code,78,91,97);
+    assert forall |p: int| 97 <= p <= 106 implies (#[trigger] code.at[p]) == b.at[p] by {
+        if p == 106 { assert(code.at[p] == c.at[p]); }
+    }
+    assert forall |p: int| 97 <= p < 106 implies (#[trigger] code.ready[p]) == b.ready[p] by { }
+    ordinary_short_ones_copy_flag(fs,id,b,code,97,100,106);
+    assert forall |p: int| 106 <= p <= 115 implies (#[trigger] code.at[p]) == c.at[p] by { }
+    assert forall |p: int| 106 <= p < 115 implies (#[trigger] code.ready[p]) == c.ready[p] by { }
+    ordinary_short_ones_copy_flag(fs,id,c,code,106,109,115);
+
+    // The long arm has no div_used call. ClockFinal's unused field has empty tables.
+    let point = head.at[52];
+    let unused = UsedCall {caller:point, entered:point, at:Seq::empty(), locals:Seq::empty(),
+        exit:point, next:point};
+    let r = ClockFinal {code,used:unused};
+    reveal(ClockFinal::write_steps);
+    assert(r.write_steps(fs,id,91) && r.write_steps(fs,id,100) && r.write_steps(fs,id,109));
+    reveal(ClockFinal::long_steps);
+    assert(r.long_steps(fs,id));
+    assert(!code.trial_start_taken(69) && string_dispatch(fs,id,code.at[69],code.at[78]));
+    reveal(ClockFinal::steps);
+    assert(r.steps(fs,id,used));
+    r
+}
+
+/// Within a single round, bind every visited flag row to the same DrivePath.
+pub(super) closed spec fn ordinary_trial_final_long_on_path(v: Seq<RowPoint>, first: int,
+    next: int, r: ClockFinal) -> bool
+{
+    let z = r.code;
+    let q78 = first+18;
+    let q91 = q78+13;
+    let q97 = q91 + if z.trial_start_taken(91) {6int} else {1int};
+    let q100 = q97+3;
+    let q106 = q100 + if z.trial_start_taken(100) {6int} else {1int};
+    let q109 = q106+3;
+    let q115 = q109 + if z.trial_start_taken(109) {6int} else {1int};
+    // This is 41 trace transitions from PC52, plus five for each taken flag.
+    &&& ordinary_trial_final_long_head_rows(v,first,q78,z)
+    &&& ordinary_trial_final_long_flag_rows(v,q78,q97,78,91,z)
+    &&& ordinary_trial_final_long_flag_rows(v,q97,q106,97,100,z)
+    &&& ordinary_trial_final_long_flag_rows(v,q106,q115,106,109,z)
+    &&& next == q115+1 && next < v.len() && z.at.len() > 116 && z.at[116] == v[next]
+}
+
+proof fn ordinary_trial_final_long_move_flag_rows(v: Seq<RowPoint>, first: int, next: int,
+    lo: int, pc: int, from: SumPart, to: SumPart)
+    requires ordinary_trial_final_long_flag_rows(v,first,next,lo,pc,from),
+        pc+6 < to.at.len(),
+        forall |p: int| lo <= p <= pc+6 ==> (#[trigger] to.at[p]) == from.at[p],
+    ensures ordinary_trial_final_long_flag_rows(v,first,next,lo,pc,to),
+{
+    assert(to.at[pc] == from.at[pc] && to.at[pc+6] == from.at[pc+6]);
+    let take = to.trial_start_taken(pc);
+    assert(take == from.trial_start_taken(pc));
+    assert forall |p: int| lo <= p <= pc || take && pc < p < pc+6
+        implies (#[trigger] to.at[p]) == v[first+p-lo] by {
+        assert(to.at[p] == from.at[p]);
+        assert(from.at[p] == v[first+p-lo]);
+    }
+}
+
+/// Project just one PC52→116 long body. Its end is the original round-tail input.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_trial_final_long_body(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize, used: usize) -> (out: (int, ClockFinal))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        final_scan_code(fs,id,neg,used), 0 <= first <= limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        ({
+            let a = path.v[first].active;
+            &&& a.id == id && a.vm.frame.pc == 52 && a.slots.len() == 14 && a.slots[4].value > 0
+            &&& 4 <= a.slots[2].value && a.slots[10].value == 0
+        }),
+    ensures ({
+        let (next,r) = out;
+        let v = path.v;
+        let a = v[first];
+        let b = v[next];
+        &&& first < next < limit && r.start() == a && r.end() == b && r.steps(fs,id,used)
+        &&& r.long_steps(fs,id) && !r.code.trial_start_taken(69)
+        &&& ordinary_trial_final_long_on_path(v,first,next,r)
+        &&& r.code.at.len() == 132 && r.code.ready.len() == 132
+        &&& b.active.id == id && b.active.vm.frame.pc == 116 && b.active.slots.len() == 14
+        &&& b.active.slots[2] == a.active.slots[2] && b.active.slots[4] == a.active.slots[4]
+        &&& b.active.slots[10] == a.active.slots[10] && b.callers == a.callers && b.heaps == a.heaps
+    }),
+{
+    let v = path.v;
+    let (q78,head) = ordinary_trial_final_long_head(fs,bytes,path,first,limit,id,neg,used);
+    let (q97,a) = ordinary_trial_final_long_flag(fs,bytes,path,q78,limit,id,neg,used,78,91);
+    let (q106,b) = ordinary_trial_final_long_flag(fs,bytes,path,q97,limit,id,neg,used,97,100);
+    let (q115,c) = ordinary_trial_final_long_flag(fs,bytes,path,q106,limit,id,neg,used,106,109);
+    ordinary_trial_final_long_code(fs,id,neg,used);
+    assert(v[q115].active.kind(fs) == Kind::End(None));
+    RowTrace::parse_recover_line_control(fs,bytes,v,q115,limit);
+    let next = q115+1;
+    assert(v[next].active.vm.frame.pc == 116 && v[next].active.kind(fs) == Kind::Local(Local::Get(8)));
+    assert(next < limit && string_dispatch(fs,id,v[q115],v[next]));
+
+    let r = ordinary_trial_final_long_assemble(fs,id,used,head,a,b,c,v[next]);
+    assert(r.start() == v[first] && r.end() == v[next]);
+    reveal(ordinary_trial_final_long_on_path);
+    assert forall |p: int| 52 <= p <= 69 implies (#[trigger] r.code.at[p]) == v[first+p-52] by {
+        assert(r.code.at[p] == head.at[p]);
+        assert(head.at[p] == v[first+p-52]);
+    }
+    assert(ordinary_trial_final_long_head_rows(v,first,q78,r.code));
+    ordinary_trial_final_long_move_flag_rows(v,q78,q97,78,91,a,r.code);
+    ordinary_trial_final_long_move_flag_rows(v,q97,q106,97,100,b,r.code);
+    ordinary_trial_final_long_move_flag_rows(v,q106,q115,106,109,c,r.code);
+    assert(ordinary_trial_final_long_on_path(v,first,next,r));
+    reveal(final_scan_code);
+    r.advance(fs,id,used,0);
+    (next,r)
+}
+
+/// The shared PC46 guard either exhausts the pass at PC132 or supplies this one long body.
+/// On Some, pass (next, r) directly to the existing ordinary_trial_final_round_tail.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_trial_final_long_guarded_body(fs: Seq<Function>, bytes: Seq<u8>,
+    path: DrivePath, first: int, limit: int, id: usize, neg: usize, used: usize)
+    -> (out: (int, EuclidGuard, Option<ClockFinal>))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        final_scan_code(fs,id,neg,used), 0 <= first <= limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        ({
+            let a = path.v[first];
+            &&& a.active.id == id && a.active.vm.frame.pc == 46 && a.active.slots.len() == 14
+            &&& 4 <= a.active.slots[2].value && a.active.slots[10].value == 0
+            &&& path.v[limit].callers.len() <= a.callers.len()
+        }),
+    ensures ({
+        let (next,g,body) = out;
+        let v = path.v;
+        let a = v[first];
+        let b = v[next];
+        &&& first < next < limit && g.head == a && b.active.id == id && b.active.slots.len() == 14
+        &&& b.callers == a.callers && b.heaps == a.heaps
+        &&& b.active.slots[2] == a.active.slots[2] && b.active.slots[4] == a.active.slots[4]
+        &&& b.active.slots[10] == a.active.slots[10]
+        &&& match body {
+            None => {
+                &&& a.active.slots[4].value == 0 && next == first+9
+                &&& b.active.vm.frame.pc == 132 && b.active.kind(fs) == Kind::Loop
+                &&& g.scan_steps(fs,id,neg,b,true,46)
+            },
+            Some(r) => {
+                &&& a.active.slots[4].value > 0 && b.active.vm.frame.pc == 116
+                &&& r.start() == v[first+8] && g.scan_steps(fs,id,neg,r.start(),false,46)
+                &&& r.end() == b && r.code.at.len() == 132 && r.code.ready.len() == 132
+                &&& r.steps(fs,id,used) && r.long_steps(fs,id)
+                &&& ordinary_trial_final_long_on_path(v,first+8,next,r)
+            },
+        }
+    }),
+{
+    let v = path.v;
+    let (start,g) = ordinary_trial_final_guard(fs,bytes,path,first,limit,id,neg,used);
+    if v[first].active.slots[4].value == 0 {
+        return (start,g,None);
+    }
+    let (next,r) = ordinary_trial_final_long_body(fs,bytes,path,start,limit,id,neg,used);
+    (next,g,Some(r))
+}
+
 /// Read every short scan round and the final output from the same path.
 /// Each continuing round starts the recursion at its actual PC132 edge.
 #[verifier::spinoff_prover]
