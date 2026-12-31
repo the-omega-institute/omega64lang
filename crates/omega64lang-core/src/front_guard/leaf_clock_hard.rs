@@ -4101,6 +4101,93 @@ impl ShortTrialVisit {
     }
 }
 
+/// The initial divisor test is shared by all four short child traces.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_short_child_start(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    round: TrialDispatch, visit: ShortTrialVisit, first: int, finish: int, slots: usize, neg: usize)
+    -> (out: (int, SlotsThreeStart))
+    requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        slots_three_code(fs, slots, neg), visit.on_path(fs, path.v, first, finish, round),
+        round.entered.active.id == slots,
+    ensures ({
+        let (next, start) = out;
+        let entry = path.v[visit.call + 1];
+        let three = entry.active.slots[2].value == 3;
+        &&& next == visit.call + 1 + if three {20int} else {8int}
+        &&& next <= visit.back - 1
+        &&& start.start() == round.entered && start.end == path.v[next]
+        &&& start.steps(fs, slots)
+        &&& start.end.active.vm.frame.pc == if three {
+            if slots_three_sparse(entry.active.slots[1].value >> 1) {20int} else {44int}
+        } else {103int}
+    }),
+{
+    reveal(slots_three_code);
+    let v = path.v;
+    let c = fs[slots as int].code@;
+    let entry = visit.call + 1;
+    let limit = visit.back - 1;
+    assert(v[visit.call].call(fs, v[entry]));
+    assert(v[entry].active.vm.frame.pc == 0);
+    assert(v[entry].active.slots.len() == 19);
+    let instructions = seq![
+        L(Get(1)), L(Push(1)), Op(6), L(Set(13)),
+        L(Get(2)), L(Push(3)), Op(10), If(103),
+        L(Get(13)), L(Push(0)), L(Get(13)), Op(1), Op(7), L(Set(7)),
+        L(Get(13)), L(Get(13)), L(Get(7)), Op(0), Op(7), If(44)
+    ];
+    assert(SLOTS_THREE_IN@ == instructions) by (compute);
+    assert forall |pc: int| 0 <= pc < 7 || 8 <= pc < 19 implies {
+        let op = (#[trigger] c[pc]).kind;
+        matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+    } by {
+        assert(c[pc].kind == SLOTS_THREE_IN@[pc]);
+        assert(SLOTS_THREE_IN@[pc] == instructions[pc]);
+    }
+    ordinary_proper_scalar_run(fs, bytes, path, entry, limit, slots, 0, 7);
+    assert(ordinary_proper_scalar_edge(fs, v, entry, slots, 0, 4));
+    assert(ordinary_proper_scalar_edge(fs, v, entry, slots, 0, 5));
+    assert(ordinary_proper_scalar_edge(fs, v, entry, slots, 0, 6));
+    let operands = v[entry + 6];
+    let choice = v[entry + 7];
+    let three = v[entry].active.slots[2].value == 3;
+    assert(ordinary_proper_scalar_edge(fs, v, entry, slots, 0, 0));
+    assert(ordinary_proper_scalar_edge(fs, v, entry, slots, 0, 1));
+    assert(ordinary_proper_scalar_edge(fs, v, entry, slots, 0, 2));
+    assert(ordinary_proper_scalar_edge(fs, v, entry, slots, 0, 3));
+    assert(v[entry + 4].active.slots[2] == v[entry].active.slots[2]);
+    reveal(blank_op);
+    assert(operands.active.vm.stack[operands.active.vm.stack.len() - 2].value
+        == v[entry].active.slots[2].value && operands.active.vm.stack.last().value == 3);
+    assert(crate::audit_rules::word_result(10, v[entry].active.slots[2].value, 3,
+        choice.active.vm.stack.last().value));
+    RowTrace::parse_recover_line_control(fs, bytes, v, entry + 7, limit);
+    let next = if three { entry + 20 } else { entry + 8 };
+    if three {
+        assert(v[entry + 8].active.vm.frame.pc == 8);
+        ordinary_proper_scalar_run(fs, bytes, path, entry + 8, limit, slots, 8, 19);
+        RowTrace::parse_recover_line_control(fs, bytes, v, entry + 19, limit);
+    }
+    let at = Seq::new(20, |pc: int| if pc <= 7 || three { v[entry + pc] } else { choice });
+    let code = SumPart { at, ready: Seq::new(20, |pc: int| at[pc].active.vm) };
+    reveal(SumPart::steps);
+    reveal(SumPart::edge);
+    assert forall |pc: int| 0 <= pc < 7 || three && 8 <= pc < 19
+        implies #[trigger] code.edge(fs, slots, pc) by {
+        if pc < 7 {
+            assert(ordinary_proper_scalar_edge(fs, v, entry, slots, 0, pc));
+        } else {
+            assert(ordinary_proper_scalar_edge(fs, v, entry + 8, slots, 8, pc));
+        }
+        assert(code.at[pc] == v[entry + pc] && code.at[pc + 1] == v[entry + pc + 1]);
+    }
+    let start = SlotsThreeStart { code, end: v[next] };
+    reveal(SlotsThreeStart::steps);
+    assert(start.steps(fs, slots));
+    start.advance(fs, slots, neg, v[visit.call]);
+    (next, start)
+}
+
 /// Read every short scan round and the final output from the same path.
 /// Each continuing round starts the recursion at its actual PC132 edge.
 #[verifier::spinoff_prover]
