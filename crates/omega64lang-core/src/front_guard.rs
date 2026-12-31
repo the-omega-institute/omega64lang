@@ -86691,7 +86691,7 @@ pub(crate) use mode_launch::{
     ordinary_parse_guard_test, ordinary_parse_guard_path,
     ordinary_parse_count_code, ordinary_parse_count_turns, ordinary_parse_count_path, ordinary_parse_path_heap,
     ordinary_parse_line_enter,
-    ordinary_line_lf_code, ordinary_line_lf_finish, ordinary_zero_fields_code, ordinary_zero_fields_finish,
+    ordinary_line_lf_code, ordinary_line_lf_finish, ordinary_line_head_path, ordinary_zero_fields_code, ordinary_zero_fields_finish,
     ordinary_fields_return_site, ordinary_observed_fields_path,
     ordinary_zero_fields_scan, ordinary_empty_skip_code, ordinary_empty_skip_path,
     ordinary_parse_advance_code, ordinary_parse_advance_path,

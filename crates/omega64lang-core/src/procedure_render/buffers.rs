@@ -4178,6 +4178,52 @@ fn ordinary_field_slice_model(
     Ghost(receipt)
 }
 
+// Use the original recorder for both rows, including any seal it returns.
+#[verifier::spinoff_prover]
+fn ordinary_record_line_compare(
+    segment: &mut crate::scalar_closure::ReplaySegment, left: ReplayWord, right: ReplayWord,
+) -> (out: (Ghost<crate::scalar_closure::ReplaySegment>, expansion::Receipt, Option<expansion::Receipt>))
+    requires old(segment).shaped(),
+    ensures ({
+        let (middle, equal, conditional) = out;
+        let request = expansion::Expansion::Numeric(10, left, right);
+        &&& expansion::transition(old(segment), &middle@, request, equal)
+        &&& middle@.shaped() && final(segment).shaped()
+        &&& forall |w: ReplayWord| #[trigger] expansion::sourced(old(segment), w)
+            ==> expansion::sourced(final(segment), w)
+        &&& match equal {
+            Err(_) => conditional.is_none() && *final(segment) == middle@,
+            Ok((_, Some(written))) => {
+                let branch = expansion::Expansion::Condition(written.0);
+                &&& written.0.value == if left.value == right.value { 1u64 } else { 0u64 }
+                &&& expansion::sourced(&middle@, written.0)
+                &&& conditional.is_some()
+                &&& expansion::transition(&middle@, final(segment), branch, conditional.unwrap())
+                &&& conditional.unwrap().is_ok() ==> {
+                    let branch_word = conditional.unwrap().unwrap().1;
+                    &&& branch_word.is_some() && branch_word.unwrap().0.value == written.0.value
+                }
+            }
+            Ok((_, None)) => false,
+        }
+    }),
+{
+    let equal = segment.expand(expansion::Expansion::Numeric(10, left, right));
+    let ghost middle = *segment;
+    let conditional = if let Ok((_, Some(written))) = equal {
+        Some(segment.expand(expansion::Expansion::Condition(written.0)))
+    } else {
+        None
+    };
+    proof {
+        assert forall |w: ReplayWord| #[trigger] expansion::sourced(old(segment), w)
+            implies expansion::sourced(segment, w) by {
+            assert(expansion::sourced(&middle, w));
+        }
+    }
+    (Ghost(middle), equal, conditional)
+}
+
 // Record the equality and the conditional that consumes its exact word.
 #[verifier::spinoff_prover]
 fn ordinary_line_compare(
@@ -4199,12 +4245,12 @@ fn ordinary_line_compare(
     let ghost start = *segment;
     let compare = expansion::Expansion::Numeric(10, ReplayWord { value: left, origin: None },
         ReplayWord { value: right, origin: None });
-    let receipt = segment.expand(compare);
-    let ghost middle = *segment;
+    let (Ghost(middle), receipt, conditional) = ordinary_record_line_compare(segment,
+        ReplayWord { value: left, origin: None }, ReplayWord { value: right, origin: None });
     proof { ordinary_guard_unsealed_rows(&start, &middle, compare, receipt); }
     let equal = receipt.unwrap().1.unwrap();
     let branch = expansion::Expansion::Condition(equal.0);
-    let receipt = segment.expand(branch);
+    let receipt = conditional.unwrap();
     proof { ordinary_guard_unsealed_rows(&middle, segment, branch, receipt); }
     (Ghost(middle), equal, receipt.unwrap().1.unwrap())
 }
