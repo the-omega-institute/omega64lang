@@ -11420,8 +11420,10 @@ fn ordinary_lookup_slot_prefix_model(
             &&& crate::audit_rules::word_result(2, length, 12, product.value)
             &&& crate::audit_rules::word_result(0, first, product.value, sum.value)
             &&& path.seg[j+2] == *old(segment) && path.seg.last() == *final(segment)
-            &&& RowTrace::ordinary_operation(fs, compiler@, path.v[j+2], path.v[j+3], path.seg[j+2], path.seg[j+3])
-            &&& RowTrace::ordinary_operation(fs, compiler@, path.v[j+3], path.v[j+4], path.seg[j+3], path.seg[j+4])
+            &&& crate::front_guard::record_result(Kind::Op(2), path.v[j+2].active.vm, path.v[j+3].active.vm,
+                &path.seg[j+2], &path.seg[j+3])
+            &&& crate::front_guard::record_result(Kind::Op(0), path.v[j+3].active.vm, path.v[j+4].active.vm,
+                &path.seg[j+3], &path.seg[j+4])
             &&& expansion::sourced(&path.seg[j+3], product) && expansion::sourced(final(segment), sum)
             &&& b == (ModeMachine { vm: b.vm, segment: *final(segment), ..a })
             &&& b.vm.frame == (crate::control::ReplayFrame { pc: 17, ..a.vm.frame }) && child.at[17].live

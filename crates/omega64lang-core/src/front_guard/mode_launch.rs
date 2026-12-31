@@ -13566,8 +13566,8 @@ pub(crate) proof fn ordinary_lookup_slot_prefix_path(
         &&& b.vm.stack == seq![add.1.0] && b.vm.fuel == steps[3].1 && b.vm.fuel+10 == a.vm.fuel
         &&& v.last().heaps == path.v.last().heaps
         &&& seg[j+2] == a.segment && seg[j+3] == mul.2 && seg.last() == add.2
-        &&& RowTrace::ordinary_operation(fs, bytes, v[j+2], v[j+3], seg[j+2], seg[j+3])
-        &&& RowTrace::ordinary_operation(fs, bytes, v[j+3], v[j+4], seg[j+3], seg[j+4])
+        &&& record_result(Kind::Op(2), v[j+2].active.vm, v[j+3].active.vm, &seg[j+2], &seg[j+3])
+        &&& record_result(Kind::Op(0), v[j+3].active.vm, v[j+4].active.vm, &seg[j+3], &seg[j+4])
     }),
 {
     ordinary_lookup_slot_prefix_code(fs, row, lookup);
@@ -13608,9 +13608,9 @@ pub(crate) proof fn ordinary_lookup_slot_prefix_path(
     ordinary_line_project_record_at(fs, bytes, turns, extended, j+2);
     ordinary_line_project_record_at(fs, bytes, turns, extended, j+3);
     ordinary_line_project_record_at(fs, bytes, turns, extended, j+4);
-    assert(RowTrace::ordinary_edges(fs, bytes, v, extended.seg));
-    assert(RowTrace::ordinary_operation(fs, bytes, v[j+2], v[j+3], extended.seg[j+2], extended.seg[j+3]));
-    assert(RowTrace::ordinary_operation(fs, bytes, v[j+3], v[j+4], extended.seg[j+3], extended.seg[j+4]));
+    assert(v[j+2].active.kind(fs) == Kind::Op(2) && v[j+3].active.kind(fs) == Kind::Op(0));
+    RowTrace::ordinary_operation_on(fs, bytes, v, extended.seg, j+2);
+    RowTrace::ordinary_operation_on(fs, bytes, v, extended.seg, j+3);
     (turns, answers, extended)
 }
 
