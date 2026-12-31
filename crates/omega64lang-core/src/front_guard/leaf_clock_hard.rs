@@ -5655,6 +5655,506 @@ pub(super) proof fn ordinary_short_child_late_trace(fs: Seq<Function>, bytes: Se
     (next,trace)
 }
 
+#[verifier::spinoff_prover]
+proof fn ordinary_short_early_code(fs: Seq<Function>, id: usize, neg: usize, used: usize)
+    requires slots_early_code(fs,id,neg,used),
+    ensures forall |p: int| 216 <= p < 219 || p == 221 || 223 <= p < 227 || 228 <= p < 231
+        || 233 <= p < 237 || 239 <= p < 242 || 244 <= p < 248 || 249 <= p < 252
+        || 253 <= p < 256 || p == 257 || 259 <= p < 274 || 276 <= p < 280
+        || 281 <= p < 284 || 286 <= p < 289 || 290 <= p < 293 || p == 294
+        || 296 <= p < 300 || 303 <= p < 308 || 310 <= p < 317 || p == 318
+        ==> {
+            let op = (#[trigger] fs[id as int].code@[p]).kind;
+            matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+        },
+{
+    reveal(slots_early_code);
+    let c = fs[id as int].code@;
+    let instructions = seq![
+        L(Get(4)),L(Push(1)),Op(10),Call(0),If(239),
+        L(Get(1)),If(228),L(Get(0)),L(Push(4096)),Op(8),L(Set(0)),End(None),
+        L(Get(13)),L(Push(9223372036854775807)),Op(10),Call(0),If(238),
+        L(Get(0)),L(Push(256)),Op(8),L(Set(0)),End(None),End(None),
+        L(Get(13)),L(Get(4)),Op(11),Call(0),If(249),
+        L(Get(0)),L(Push(16384)),Op(8),L(Set(0)),End(None),
+        L(Get(1)),L(Push(63)),Op(6),Call(0),
+        L(Get(4)),L(Push(1)),Op(10),Call(0),Op(8),If(303),
+        L(Get(0)),L(Push(1024)),Op(8),L(Set(0)),
+        L(Get(0)),L(Push(2048)),Op(8),L(Set(0)),
+        L(Get(2)),L(Get(2)),L(Push(1)),Op(1),Op(8),L(Push(u64::MAX)),Op(10),Call(0),If(281),
+        L(Get(0)),L(Push(512)),Op(8),L(Set(0)),End(None),
+        L(Get(4)),L(Push(2)),Op(11),Call(0),If(302),
+        L(Get(4)),L(Push(2)),Op(10),Call(0),L(Get(1)),L(Push(63)),Op(6),Call(0),Op(8),If(301),
+        L(Get(0)),L(Push(256)),Op(8),L(Set(0)),End(None),End(None),Kind::Else(321),
+        L(Get(0)),L(Push(20224)),Op(7),L(Push(20224)),Op(10),Call(0),If(320),
+        L(Get(0)),L(Push(1)),L(Get(2)),L(Push(1)),L(Get(2)),Op(1),L(Push(8)),Call(0),
+        L(Set(0)),End(None),End(None),End(None),
+    ];
+    assert(SLOTS_EARLY@ == instructions) by(compute);
+    assert forall |p: int| 216 <= p < 219 || p == 221 || 223 <= p < 227 || 228 <= p < 231
+        || 233 <= p < 237 || 239 <= p < 242 || 244 <= p < 248 || 249 <= p < 252
+        || 253 <= p < 256 || p == 257 || 259 <= p < 274 || 276 <= p < 280
+        || 281 <= p < 284 || 286 <= p < 289 || 290 <= p < 293 || p == 294
+        || 296 <= p < 300 || 303 <= p < 308 || 310 <= p < 317 || p == 318
+        implies {
+            let op = (#[trigger] c[p]).kind;
+            matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+        } by {
+        assert(c[p].kind == instructions[p-216]);
+    }
+}
+
+spec fn ordinary_short_early_neg_steps(fs: Seq<Function>, neg: usize, code: SumPart,
+    inv: Seq<NegCall>, pc: int) -> bool {
+    inv.len() > pc && inv[pc].caller == code.at[pc] && inv[pc].steps(fs,neg)
+        && inv[pc].next == code.at[pc+1]
+}
+
+spec fn ordinary_short_early_flag_steps(fs: Seq<Function>, id: usize, code: SumPart, pc: int) -> bool {
+    &&& code.trial_start_if(fs,id,pc,pc+6)
+    &&& code.trial_start_taken(pc) ==> code.steps(fs,id,pc+1,pc+5)
+        && string_dispatch(fs,id,code.at[pc+5],code.at[pc+6])
+}
+
+spec fn ordinary_short_early_reach_head_steps(fs: Seq<Function>, id: usize, neg: usize,
+    code: SumPart, inv: Seq<NegCall>) -> bool {
+    &&& code.steps(fs,id,216,219) && ordinary_short_early_neg_steps(fs,neg,code,inv,219)
+    &&& code.trial_start_if(fs,id,220,239)
+    &&& code.trial_start_taken(220) ==> {
+        &&& code.steps(fs,id,221,222) && ordinary_short_early_flag_steps(fs,id,code,222)
+        &&& code.steps(fs,id,228,231) && ordinary_short_early_neg_steps(fs,neg,code,inv,231)
+        &&& ordinary_short_early_flag_steps(fs,id,code,232) && string_dispatch(fs,id,code.at[238],code.at[239])
+    }
+}
+
+/// Project the first early-pair guard and its optional nested updates.
+#[verifier::spinoff_prover]
+proof fn ordinary_short_early_reach_head(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize, used: usize) -> (out: (int, SumPart, Seq<NegCall>))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        slots_early_code(fs,id,neg,used), 0 <= first <= limit < path.v.len(),
+        ({
+            let a = path.v[first];
+            &&& a.active.id == id && a.active.vm.frame.pc == 216
+            &&& path.v[limit].callers.len() <= a.callers.len()
+            &&& matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish)
+        }),
+    ensures ({
+        let (next, code, inv) = out;
+        &&& first < next <= limit && ordinary_short_early_reach_head_steps(fs,id,neg,code,inv)
+        &&& code.at.len() == 240 && code.ready.len() == 240 && inv.len() == 240
+        &&& code.at[216] == path.v[first] && code.at[239] == path.v[next]
+        &&& path.v[next].active.id == id && path.v[next].active.vm.frame.pc == 239
+        &&& path.v[next].callers == path.v[first].callers
+    }),
+{
+    reveal(slots_early_code);
+    ordinary_short_early_code(fs,id,neg,used);
+    let v = path.v;
+    let a = v[first];
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,id,216,219);
+    let q219 = first+3;
+    let n219 = ordinary_short_child_not(fs,bytes,path,q219,limit,neg);
+    n219.advance(fs,neg);
+    let q220 = q219+5;
+    let take220 = v[q220].active.vm.stack.last().value != 0;
+    RowTrace::parse_recover_line_control(fs,bytes,v,q220,limit);
+    let q221 = q220+1;
+    let mut q222 = q221;
+    let mut q228 = q221;
+    let mut q231 = q221;
+    let mut q232 = q221;
+    let mut q238 = q221;
+    let mut take222 = false;
+    let mut take232 = false;
+    let mut n231 = n219;
+    let next = if take220 {
+        ordinary_proper_scalar_run(fs,bytes,path,q221,limit,id,221,222);
+        q222 = q221+1;
+        take222 = v[q222].active.vm.stack.last().value != 0;
+        q228 = ordinary_short_flag(fs,bytes,path,q222,limit,id,222);
+        ordinary_proper_scalar_run(fs,bytes,path,q228,limit,id,228,231);
+        q231 = q228+3;
+        n231 = ordinary_short_child_not(fs,bytes,path,q231,limit,neg);
+        n231.advance(fs,neg);
+        q232 = q231+5;
+        take232 = v[q232].active.vm.stack.last().value != 0;
+        q238 = ordinary_short_flag(fs,bytes,path,q232,limit,id,232);
+        RowTrace::parse_recover_line_control(fs,bytes,v,q238,limit);
+        q238+1
+    } else {
+        q221
+    };
+    let at = Seq::new(240, |pc: int| {
+        if 216 <= pc <= 219 {v[first+pc-216]}
+        else if pc == 220 {v[q220]}
+        else if take220 && 221 <= pc <= 222 {v[q221+pc-221]}
+        else if take220 && take222 && 223 <= pc <= 227 {v[q222+pc-222]}
+        else if take220 && 228 <= pc <= 231 {v[q228+pc-228]}
+        else if take220 && pc == 232 {v[q232]}
+        else if take220 && take232 && 233 <= pc <= 237 {v[q232+pc-232]}
+        else if take220 && pc == 238 {v[q238]}
+        else if pc == 239 {v[next]}
+        else {a}
+    });
+    let code = SumPart {at, ready: Seq::new(240, |pc: int| at[pc].active.vm)};
+    let inv = Seq::new(240, |pc: int| if pc == 231 {n231} else {n219});
+    reveal(SumPart::steps);
+    reveal(SumPart::edge);
+    assert forall |pc: int| 216 <= pc < 219 || take220 && (pc == 221
+        || take222 && 223 <= pc < 227 || 228 <= pc < 231 || take232 && 233 <= pc < 237)
+        implies #[trigger] code.edge(fs,id,pc) by {
+        let (base,lo) = if pc < 219 {(first,216int)}
+            else if pc == 221 {(q221,221int)}
+            else if pc < 227 {(q222+1,223int)}
+            else if pc < 231 {(q228,228int)}
+            else {(q232+1,233int)};
+        assert(ordinary_proper_scalar_edge(fs,v,base,id,lo,pc));
+        let i = base+pc-lo;
+        assert(at[pc] == v[i] && at[pc+1] == v[i+1]);
+    }
+    assert(ordinary_short_early_reach_head_steps(fs,id,neg,code,inv));
+    (next,code,inv)
+}
+
+spec fn ordinary_short_early_reach_tail_steps(fs: Seq<Function>, id: usize, neg: usize,
+    code: SumPart, inv: Seq<NegCall>) -> bool {
+    &&& code.steps(fs,id,239,242) && ordinary_short_early_neg_steps(fs,neg,code,inv,242)
+    &&& ordinary_short_early_flag_steps(fs,id,code,243)
+    &&& code.steps(fs,id,249,252) && ordinary_short_early_neg_steps(fs,neg,code,inv,252)
+    &&& code.steps(fs,id,253,256) && ordinary_short_early_neg_steps(fs,neg,code,inv,256)
+    &&& code.steps(fs,id,257,258)
+}
+
+/// Project the remaining reach tests through the PC258 branch decision.
+#[verifier::spinoff_prover]
+proof fn ordinary_short_early_reach_tail(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize, used: usize) -> (out: (int, SumPart, Seq<NegCall>))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        slots_early_code(fs,id,neg,used), 0 <= first <= limit < path.v.len(),
+        ({
+            let a = path.v[first];
+            &&& a.active.id == id && a.active.vm.frame.pc == 239
+            &&& path.v[limit].callers.len() <= a.callers.len()
+            &&& matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish)
+        }),
+    ensures ({
+        let (next, code, inv) = out;
+        &&& first < next <= limit && ordinary_short_early_reach_tail_steps(fs,id,neg,code,inv)
+        &&& code.at.len() == 259 && code.ready.len() == 259 && inv.len() == 259
+        &&& code.at[239] == path.v[first] && code.at[258] == path.v[next]
+        &&& path.v[next].active.id == id && path.v[next].active.vm.frame.pc == 258
+        &&& path.v[next].callers == path.v[first].callers
+    }),
+{
+    reveal(slots_early_code);
+    ordinary_short_early_code(fs,id,neg,used);
+    let v = path.v;
+    let a = v[first];
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,id,239,242);
+    let q242 = first+3;
+    let n242 = ordinary_short_child_not(fs,bytes,path,q242,limit,neg);
+    n242.advance(fs,neg);
+    let q243 = q242+5;
+    let take = v[q243].active.vm.stack.last().value != 0;
+    let q249 = ordinary_short_flag(fs,bytes,path,q243,limit,id,243);
+    ordinary_proper_scalar_run(fs,bytes,path,q249,limit,id,249,252);
+    let q252 = q249+3;
+    let n252 = ordinary_short_child_not(fs,bytes,path,q252,limit,neg);
+    n252.advance(fs,neg);
+    let q253 = q252+5;
+    ordinary_proper_scalar_run(fs,bytes,path,q253,limit,id,253,256);
+    let q256 = q253+3;
+    let n256 = ordinary_short_child_not(fs,bytes,path,q256,limit,neg);
+    n256.advance(fs,neg);
+    let q257 = q256+5;
+    ordinary_proper_scalar_run(fs,bytes,path,q257,limit,id,257,258);
+    let next = q257+1;
+    let at = Seq::new(259, |pc: int| {
+        if 239 <= pc <= 242 {v[first+pc-239]}
+        else if pc == 243 {v[q243]}
+        else if take && 244 <= pc <= 248 {v[q243+pc-243]}
+        else if 249 <= pc <= 252 {v[q249+pc-249]}
+        else if 253 <= pc <= 256 {v[q253+pc-253]}
+        else if 257 <= pc <= 258 {v[q257+pc-257]}
+        else {a}
+    });
+    let code = SumPart {at, ready: Seq::new(259, |pc: int| at[pc].active.vm)};
+    let inv = Seq::new(259, |pc: int| if pc == 252 {n252} else if pc == 256 {n256} else {n242});
+    reveal(SumPart::steps);
+    reveal(SumPart::edge);
+    assert forall |pc: int| 239 <= pc < 242 || take && 244 <= pc < 248
+        || 249 <= pc < 252 || 253 <= pc < 256 || pc == 257
+        implies #[trigger] code.edge(fs,id,pc) by {
+        let (base,lo) = if pc < 242 {(first,239int)}
+            else if pc < 248 {(q243+1,244int)}
+            else if pc < 252 {(q249,249int)}
+            else if pc < 256 {(q253,253int)}
+            else {(q257,257int)};
+        assert(ordinary_proper_scalar_edge(fs,v,base,id,lo,pc));
+        let i = base+pc-lo;
+        assert(at[pc] == v[i] && at[pc+1] == v[i+1]);
+    }
+    assert(ordinary_short_early_reach_tail_steps(fs,id,neg,code,inv));
+    (next,code,inv)
+}
+
+/// Join the early-pair reach tests and recover the actual low/high successor.
+#[verifier::spinoff_prover]
+proof fn ordinary_short_early_reach(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize, used: usize) -> (out: (int, SumPart, Seq<NegCall>))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        slots_early_code(fs,id,neg,used), 0 <= first <= limit < path.v.len(),
+        ({
+            let a = path.v[first];
+            &&& a.active.id == id && a.active.vm.frame.pc == 216
+            &&& path.v[limit].callers.len() <= a.callers.len()
+            &&& matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish)
+        }),
+    ensures ({
+        let (next, code, inv) = out;
+        let v = path.v;
+        &&& first < next <= limit && code.at.len() == 259 && code.ready.len() == 259 && inv.len() == 259
+        &&& code.at[216] == v[first]
+        &&& ordinary_short_early_reach_head_steps(fs,id,neg,code,inv)
+        &&& ordinary_short_early_reach_tail_steps(fs,id,neg,code,inv)
+        &&& string_dispatch(fs,id,code.at[258],v[next])
+        &&& v[next].active.id == id && v[next].callers == v[first].callers
+        &&& v[next].active.vm.frame.pc == if code.trial_start_taken(258) {259int} else {303int}
+    }),
+{
+    reveal(slots_early_code);
+    let (mid, head, pre) = ordinary_short_early_reach_head(fs,bytes,path,first,limit,id,neg,used);
+    let (test, tail, post) = ordinary_short_early_reach_tail(fs,bytes,path,mid,limit,id,neg,used);
+    let code = SumPart {at: head.at + tail.at.skip(240), ready: head.ready.take(239) + tail.ready.skip(239)};
+    let inv = pre.take(239) + post.skip(239);
+    reveal(SumPart::steps);
+    reveal(SumPart::edge);
+    assert forall |pc: int| 216 <= pc < 239 && head.edge(fs,id,pc)
+        || 239 <= pc < 258 && tail.edge(fs,id,pc) implies #[trigger] code.edge(fs,id,pc) by {
+        if pc < 239 {
+            assert(code.at[pc] == head.at[pc] && code.at[pc+1] == head.at[pc+1]);
+            assert(code.ready[pc] == head.ready[pc]);
+        } else {
+            assert(head.at[239] == tail.at[239]);
+            assert(code.at[pc] == tail.at[pc] && code.at[pc+1] == tail.at[pc+1]);
+            assert(code.ready[pc] == tail.ready[pc]);
+        }
+    }
+    assert(ordinary_short_early_reach_head_steps(fs,id,neg,code,inv));
+    assert(ordinary_short_early_reach_tail_steps(fs,id,neg,code,inv));
+    RowTrace::parse_recover_line_control(fs,bytes,path.v,test,limit);
+    (test+1,code,inv)
+}
+
+spec fn ordinary_short_early_low_head_steps(fs: Seq<Function>, id: usize, neg: usize,
+    code: SumPart, inv: Seq<NegCall>) -> bool {
+    &&& code.steps(fs,id,259,274) && ordinary_short_early_neg_steps(fs,neg,code,inv,274)
+    &&& ordinary_short_early_flag_steps(fs,id,code,275)
+    &&& code.steps(fs,id,281,284) && ordinary_short_early_neg_steps(fs,neg,code,inv,284)
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_short_early_low_head(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize, used: usize) -> (out: (int, SumPart, Seq<NegCall>))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        slots_early_code(fs,id,neg,used), 0 <= first <= limit < path.v.len(),
+        ({
+            let a = path.v[first];
+            &&& a.active.id == id && a.active.vm.frame.pc == 259
+            &&& path.v[limit].callers.len() <= a.callers.len()
+            &&& matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish)
+        }),
+    ensures ({
+        let (next, code, inv) = out;
+        &&& first < next <= limit && ordinary_short_early_low_head_steps(fs,id,neg,code,inv)
+        &&& code.at.len() == 286 && code.ready.len() == 286 && inv.len() == 286
+        &&& code.at[259] == path.v[first] && code.at[285] == path.v[next]
+        &&& path.v[next].active.id == id && path.v[next].active.vm.frame.pc == 285
+        &&& path.v[next].callers == path.v[first].callers
+    }),
+{
+    reveal(slots_early_code);
+    ordinary_short_early_code(fs,id,neg,used);
+    let v = path.v;
+    let a = v[first];
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,id,259,274);
+    let q274 = first+15;
+    let n274 = ordinary_short_child_not(fs,bytes,path,q274,limit,neg);
+    n274.advance(fs,neg);
+    let q275 = q274+5;
+    let take = v[q275].active.vm.stack.last().value != 0;
+    let q281 = ordinary_short_flag(fs,bytes,path,q275,limit,id,275);
+    ordinary_proper_scalar_run(fs,bytes,path,q281,limit,id,281,284);
+    let q284 = q281+3;
+    let n284 = ordinary_short_child_not(fs,bytes,path,q284,limit,neg);
+    n284.advance(fs,neg);
+    let next = q284+5;
+    let at = Seq::new(286, |pc: int| {
+        if 259 <= pc <= 274 {v[first+pc-259]}
+        else if pc == 275 {v[q275]}
+        else if take && 276 <= pc <= 280 {v[q275+pc-275]}
+        else if 281 <= pc <= 284 {v[q281+pc-281]}
+        else if pc == 285 {v[next]}
+        else {a}
+    });
+    let code = SumPart {at, ready: Seq::new(286, |pc: int| at[pc].active.vm)};
+    let inv = Seq::new(286, |pc: int| if pc == 284 {n284} else {n274});
+    reveal(SumPart::steps);
+    reveal(SumPart::edge);
+    assert forall |pc: int| 259 <= pc < 274 || take && 276 <= pc < 280 || 281 <= pc < 284
+        implies #[trigger] code.edge(fs,id,pc) by {
+        let (base,lo) = if pc < 274 {(first,259int)}
+            else if pc < 280 {(q275+1,276int)}
+            else {(q281,281int)};
+        assert(ordinary_proper_scalar_edge(fs,v,base,id,lo,pc));
+        let i = base+pc-lo;
+        assert(at[pc] == v[i] && at[pc+1] == v[i+1]);
+    }
+    assert(ordinary_short_early_low_head_steps(fs,id,neg,code,inv));
+    (next,code,inv)
+}
+
+spec fn ordinary_short_early_low_tail_steps(fs: Seq<Function>, id: usize, neg: usize,
+    code: SumPart, inv: Seq<NegCall>) -> bool {
+    &&& code.trial_start_if(fs,id,285,302)
+    &&& code.trial_start_taken(285) ==> {
+        &&& code.steps(fs,id,286,289) && ordinary_short_early_neg_steps(fs,neg,code,inv,289)
+        &&& code.steps(fs,id,290,293) && ordinary_short_early_neg_steps(fs,neg,code,inv,293)
+        &&& code.steps(fs,id,294,295) && ordinary_short_early_flag_steps(fs,id,code,295)
+        &&& string_dispatch(fs,id,code.at[301],code.at[302])
+    }
+    &&& string_dispatch(fs,id,code.at[302],code.at[321])
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_short_early_low_tail(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize, used: usize, prior: Seq<NegCall>)
+    -> (out: (int, SumPart, Seq<NegCall>))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        slots_early_code(fs,id,neg,used), 0 <= first <= limit < path.v.len(),
+        ({
+            let a = path.v[first];
+            &&& a.active.id == id && a.active.vm.frame.pc == 285
+            &&& path.v[limit].callers.len() <= a.callers.len()
+            &&& matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish)
+        }),
+    ensures ({
+        let (next, code, inv) = out;
+        &&& first < next <= limit && ordinary_short_early_low_tail_steps(fs,id,neg,code,inv)
+        &&& code.at.len() == 322 && code.ready.len() == 322 && inv.len() == 322
+        &&& code.at[285] == path.v[first] && code.at[321] == path.v[next]
+        &&& path.v[next].active.id == id && path.v[next].active.vm.frame.pc == 321
+        &&& path.v[next].callers == path.v[first].callers
+    }),
+{
+    reveal(slots_early_code);
+    ordinary_short_early_code(fs,id,neg,used);
+    let v = path.v;
+    let a = v[first];
+    let take = a.active.vm.stack.last().value != 0;
+    RowTrace::parse_recover_line_control(fs,bytes,v,first,limit);
+    let q286 = first+1;
+    let mut q290 = q286;
+    let mut q294 = q286;
+    let mut q295 = q286;
+    let mut q301 = q286;
+    let mut take295 = false;
+    let mut n289 = prior[284];
+    let mut n293 = prior[284];
+    let q302 = if take {
+        ordinary_proper_scalar_run(fs,bytes,path,q286,limit,id,286,289);
+        n289 = ordinary_short_child_not(fs,bytes,path,q286+3,limit,neg);
+        n289.advance(fs,neg);
+        q290 = q286+8;
+        ordinary_proper_scalar_run(fs,bytes,path,q290,limit,id,290,293);
+        n293 = ordinary_short_child_not(fs,bytes,path,q290+3,limit,neg);
+        n293.advance(fs,neg);
+        q294 = q290+8;
+        ordinary_proper_scalar_run(fs,bytes,path,q294,limit,id,294,295);
+        q295 = q294+1;
+        take295 = v[q295].active.vm.stack.last().value != 0;
+        q301 = ordinary_short_flag(fs,bytes,path,q295,limit,id,295);
+        RowTrace::parse_recover_line_control(fs,bytes,v,q301,limit);
+        q301+1
+    } else {
+        q286
+    };
+    assert(v[q302].active.kind(fs) == Kind::Else(321) && q302 < limit);
+    RowTrace::launch_vm_step(fs,bytes,v,q302);
+    let next = q302+1;
+    let at = Seq::new(322, |pc: int| {
+        if pc == 285 {a}
+        else if take && 286 <= pc <= 289 {v[q286+pc-286]}
+        else if take && 290 <= pc <= 293 {v[q290+pc-290]}
+        else if take && 294 <= pc <= 295 {v[q294+pc-294]}
+        else if take && take295 && 296 <= pc <= 300 {v[q295+pc-295]}
+        else if take && pc == 301 {v[q301]}
+        else if pc == 302 {v[q302]}
+        else if pc == 321 {v[next]}
+        else {a}
+    });
+    let code = SumPart {at, ready: Seq::new(322, |pc: int| at[pc].active.vm)};
+    let inv = Seq::new(322, |pc: int| if pc == 293 {n293} else {n289});
+    reveal(SumPart::steps);
+    reveal(SumPart::edge);
+    assert forall |pc: int| take && (286 <= pc < 289 || 290 <= pc < 293
+        || pc == 294 || take295 && 296 <= pc < 300) implies #[trigger] code.edge(fs,id,pc) by {
+        let (base,lo) = if pc < 289 {(q286,286int)}
+            else if pc < 293 {(q290,290int)}
+            else if pc == 294 {(q294,294int)}
+            else {(q295+1,296int)};
+        assert(ordinary_proper_scalar_edge(fs,v,base,id,lo,pc));
+        let i = base+pc-lo;
+        assert(at[pc] == v[i] && at[pc+1] == v[i+1]);
+    }
+    assert(ordinary_short_early_low_tail_steps(fs,id,neg,code,inv));
+    (next,code,inv)
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_short_early_low(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize, used: usize) -> (out: (int, SumPart, Seq<NegCall>))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        slots_early_code(fs,id,neg,used), 0 <= first <= limit < path.v.len(),
+        ({
+            let a = path.v[first];
+            &&& a.active.id == id && a.active.vm.frame.pc == 259
+            &&& path.v[limit].callers.len() <= a.callers.len()
+            &&& matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish)
+        }),
+    ensures ({
+        let (next, code, inv) = out;
+        &&& first < next <= limit && code.at.len() == 322 && code.ready.len() == 322 && inv.len() == 322
+        &&& code.at[259] == path.v[first] && code.at[321] == path.v[next]
+        &&& ordinary_short_early_low_head_steps(fs,id,neg,code,inv)
+        &&& ordinary_short_early_low_tail_steps(fs,id,neg,code,inv)
+        &&& path.v[next].active.id == id && path.v[next].active.vm.frame.pc == 321
+        &&& path.v[next].callers == path.v[first].callers
+    }),
+{
+    let (mid, head, pre) = ordinary_short_early_low_head(fs,bytes,path,first,limit,id,neg,used);
+    let (next, tail, post) = ordinary_short_early_low_tail(fs,bytes,path,mid,limit,id,neg,used,pre);
+    let code = SumPart {at: head.at + tail.at.skip(286), ready: head.ready.take(285)+tail.ready.skip(285)};
+    let inv = pre.take(285)+post.skip(285);
+    reveal(SumPart::steps);
+    reveal(SumPart::edge);
+    assert forall |pc: int| 259 <= pc < 285 && head.edge(fs,id,pc)
+        || 285 <= pc < 321 && tail.edge(fs,id,pc) implies #[trigger] code.edge(fs,id,pc) by {
+        if pc < 285 {
+            assert(code.at[pc] == head.at[pc] && code.at[pc+1] == head.at[pc+1]);
+            assert(code.ready[pc] == head.ready[pc]);
+        } else {
+            assert(head.at[285] == tail.at[285]);
+            assert(code.at[pc] == tail.at[pc] && code.at[pc+1] == tail.at[pc+1]);
+            assert(code.ready[pc] == tail.ready[pc]);
+        }
+    }
+    assert(ordinary_short_early_low_head_steps(fs,id,neg,code,inv));
+    assert(ordinary_short_early_low_tail_steps(fs,id,neg,code,inv));
+    (next,code,inv)
+}
+
 /// Read every short scan round and the final output from the same path.
 /// Each continuing round starts the recursion at its actual PC132 edge.
 #[verifier::spinoff_prover]
