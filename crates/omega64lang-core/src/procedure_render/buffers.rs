@@ -11304,7 +11304,11 @@ fn ordinary_lookup_short_return_model(
     let ghost (w, o, path) = trace;
     let ghost next = crate::front_guard::ordinary_lookup_short_return_path(
         fs, compiler@, row, lookup, w, o, path, h.fuel as usize);
-    proof { assert(ordinary_line_extends(trace, next)); }
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+        assert(path.seg.len() == w.len());
+        assert(ordinary_line_extends(trace, next));
+    }
     Ghost(next)
 }
 
