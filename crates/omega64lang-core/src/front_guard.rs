@@ -85995,6 +85995,93 @@ impl FieldScan {
         &&& current.active.vm.frame.pc == if n == 5 { 83usize } else { 3usize }
     }
 
+    /// Find the next ordinary word from the actual committed field prefix.
+    #[verifier::spinoff_prover]
+    pub(crate) proof fn ordinary_next_range(
+        self, fs: Seq<Function>, parse: usize, line: usize, fields: usize, row: usize,
+        start: RowPoint, current: RowPoint, run: FieldTrace, s: Seq<u8>, p: int, src: u64, t: u64,
+    ) -> (range: (int, int))
+        requires
+            field_sites(fs, parse, line, fields, row),
+            self.ordinary_prefix(fs, fields, start, current, run, s, p, src, t),
+            current.active.vm.frame.pc == 3,
+        ensures ({
+            let n = self.words.len();
+            let c = current.active.slots[1].value as int;
+            let lf = run.stop as int;
+            let (q, r) = range;
+            &&& n == run.log.len() && n < 5
+            &&& FieldLead::ready_mode(current, fields, s, c, lf) && current.active.slots[3].value == 1
+            &&& current.active.slots[0].value == src && current.active.slots[4].value == t
+            &&& run.stop == line_limit(s,p) && lf == line_limit(s,c)
+            &&& p <= c <= q <= r <= lf <= s.len()
+            &&& q == leading_end(s,c) && (q,r) == field_at(s,p,stop(s,p,lf,Scan::Content),n)
+            &&& s.subrange(q,r) == source_field(s,p,n) && s.subrange(q,r) == source_field(s,c,0)
+            &&& forall |i:int| c <= i < q ==> crate::business_input::continues(#[trigger] s[i],Scan::Blank)
+            &&& q < lf ==> !crate::business_input::continues(s[q],Scan::Blank) && s[q] != 10
+            &&& (q == r) == (q == lf || (q < lf && s[q] == 35))
+            &&& forall |i:int| q <= i < r ==> (#[trigger] s[i]) != 35 && s[i] != 10
+                && !crate::business_input::continues(s[i],Scan::Blank)
+            &&& r < lf ==> s[r] == 35 || crate::business_input::continues(s[r],Scan::Blank)
+            &&& q < r ==> first_scan_cost(s,c) == 3 + 86*(r-q) + (if r == lf { 7int } else { 78 })
+            &&& current.active.vm.fuel + run.field_ticks(p) == start.active.vm.fuel
+        }),
+    {
+        reveal(field_sites);
+        reveal(FieldScan::ordinary_prefix);
+        reveal(FieldScan::rounds);
+        reveal(FieldTrace::field_ticks);
+        reveal(line_limit);
+        reveal(leading_end);
+        reveal(source_field);
+        reveal(first_scan_cost);
+        let n = self.words.len();
+        self.prefix(fs, fields, start, run, s, p, src, t, n);
+        let c = current.active.slots[1].value as int;
+        let lf = run.stop as int;
+        let end = content_limit(s,p);
+        assert(n == run.log.len() && n < 5);
+        assert(FieldLead::ready_mode(current, fields, s, c, lf) && current.active.slots[3].value == 1);
+        extent(s, p, s.len() as int, Scan::Line);
+        suffix_stop(s, p, c, s.len() as int, Scan::Line);
+        suffix_stop(s, p, c, lf, Scan::Content);
+        let (q, r) = field(s,c,end);
+        scan_field(s, p, c, lf, end);
+        extent(s, c, lf, Scan::Blank);
+        let leading = leading_end(s,c);
+        if leading < q {
+            assert(s[leading] != 10 && separator(s,leading));
+        }
+        if q < leading {
+            assert(crate::business_input::continues(s[q],Scan::Blank));
+            if q < end {
+                assert(!separator(s,q));
+            } else {
+                assert(q == end && s[q] == 35);
+            }
+        }
+        assert(q == leading);
+        assert((q,r) == field_at(s,p,end,n));
+        assert((q,r) == field_at(s,c,content_limit(s,c),0));
+        assert(q < lf ==> !crate::business_input::continues(s[q],Scan::Blank) && s[q] != 10);
+        assert((q == r) == (q == lf || (q < lf && s[q] == 35)));
+        assert forall |i:int| q <= i < r implies (#[trigger] s[i]) != 35 && s[i] != 10
+            && !crate::business_input::continues(s[i],Scan::Blank) by {
+            assert(i < lf && !separator(s,i));
+        }
+        if r < lf {
+            if q < r {
+                assert(s[r] != 10 && (s[r] == 35 || separator(s,r)));
+            } else {
+                assert(q == end && s[q] == 35);
+            }
+        }
+        assert(s.subrange(q,r).len() == r-q);
+        assert(q < r ==> first_scan_cost(s,c) == 3 + 86*(r-q) + (if r == lf { 7int } else { 78 }));
+        assert(current.active.vm.fuel + run.field_ticks(p) == start.active.vm.fuel);
+        (q,r)
+    }
+
     /// Start with the actual line scan and the allocated field table.
     #[verifier::spinoff_prover]
     pub(crate) proof fn ordinary_begin(
