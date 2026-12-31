@@ -9346,6 +9346,13 @@ fn ordinary_field_scan_step_model(
             let (next, head, run, scan) = receipt@;
             let fs = site.0;
             let a = next.0.last();
+            let charge = crate::front_guard::FieldTrace::ordinary_remaining(
+                input, cursor.value as int, stop.value as int, progress.3.words.len()).0;
+            let remaining = if let Some(word) = following {
+                crate::front_guard::FieldTrace::ordinary_remaining(
+                    input, word.value as int, stop.value as int, scan.words.len()).0
+            } else { 0int };
+            &&& final(h).fuel + charge == old(h).fuel + 7 + remaining
             &&& ordinary_line_extends(progress.0, next)
             &&& next.0.len() == next.1.len()+1 && next.2.v.len() == next.0.len() && next.2.seg.len() == next.0.len()
             &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, next.0, next.1, 5, next.1.len() as int)
@@ -9417,6 +9424,10 @@ fn ordinary_field_scan_step_model(
     if !has_word {
         let ghost (run, scan, end) = scan.ordinary_end(fs, sites.parse, sites.line, sites.fields, sites.row,
             initial, head, run, &before, input, first, source.value, table.value, Some(lead));
+        proof {
+            assert(r == q);
+            assert(h.fuel + crate::front_guard::FieldTrace::ordinary_remaining(input, c, lf, n).0 == old(h).fuel+7);
+        }
         return Ok((None, Ghost((led, end, run, scan))));
     }
     proof {
@@ -9454,6 +9465,9 @@ fn ordinary_field_scan_step_model(
         initial, head, run, input, first, source.value, table.value, lead, body, append, count);
     proof {
         ordinary_line_chain(trace, led, next);
+        assert(r > q && word.value == r && full == (n == 4));
+        assert(h.fuel + crate::front_guard::FieldTrace::ordinary_remaining(input, c, lf, n).0
+            == old(h).fuel+7+crate::front_guard::FieldTrace::ordinary_remaining(input, r, lf, n+1).0);
         assert(committed.heap[0] == run.heap[0]);
         assert(next.2.seg.len() == next.2.v.len());
         assert(count.next == (RowPoint { heaps: count.next.heaps, ..next.2.v.last() }));
@@ -9515,6 +9529,8 @@ fn ordinary_field_scan_loop_model(
             let (next, end, run, scan) = out.unwrap()@;
             let fs = site.0;
             let a = next.0.last();
+            &&& final(h).fuel + crate::front_guard::FieldTrace::ordinary_remaining(
+                input, start.value as int, stop.value as int, entry.3.words.len()).0 == old(h).fuel+7
             &&& ordinary_line_extends(entry.0, next)
             &&& next.0.len() == next.1.len()+1 && next.2.v.len() == next.0.len() && next.2.seg.len() == next.0.len()
             &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, next.0, next.1, 5, next.1.len() as int)
@@ -9573,6 +9589,10 @@ fn ordinary_field_scan_loop_model(
             current.0.0.last().heap.balanced() && current.0.0.last().heap.handle(table.value as int),
             current.0.0.last().heap.words()[table.value as int]@.len() == current.3.words.len(),
             ordinary_field_scan_funded(h, current.0, input, cursor.value as int, stop.value as int, current.3.words.len(), 7),
+            h.fuel + crate::front_guard::FieldTrace::ordinary_remaining(
+                input, first, stop.value as int, entry.3.words.len()).0 == old(h).fuel
+                + crate::front_guard::FieldTrace::ordinary_remaining(
+                    input, cursor.value as int, stop.value as int, current.3.words.len()).0,
             ordinary_line_extends(entry.0, current.0),
             current.0.0.last().callers == entry.0.0.last().callers,
             h.mode == 0 && h.table == 0 && h.fault == 0 && h.stack@.len() == 0,
@@ -9684,6 +9704,8 @@ fn ordinary_nonempty_field_scan_model(
             &&& final(h).fault == 0 && final(h).mode == 0 && final(h).table == 0
             &&& final(h).stack@ == seq![table.value]
             &&& table == expansion::lit(old(h).heap@.len() as u64)
+            &&& final(h).fuel + 9 + crate::front_guard::FieldTrace::ordinary_remaining(
+                input, cursor.value as int, stop.value as int, 0).0 == old(h).fuel
             &&& scan.steps(fs, sites.fields, (RowPoint { heaps: seq![run.heap[0]], ..next.2.v[call+4] }), end, run)
             &&& crate::front_guard::front_execution(fs, sites.line, sites.fields, input,
                 cursor.value as int, source.value, table.value, &trace.2.v.last().heaps.last(), run)
