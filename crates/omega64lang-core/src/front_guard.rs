@@ -70223,6 +70223,1617 @@ mod general_prefix {
 use super::*;
 
 verus! {
+// GeneralPrefix entry, reduction, and suffix composition.
+use super::leaf_clock_hard::{
+    LongTrialVisit, ordinary_proper_scalar_edge, ordinary_proper_scalar_run,
+    ordinary_short_child_not, ordinary_short_shifted_line,
+};
+
+#[verifier::spinoff_prover]
+proof fn ordinary_general_head_code(fs: Seq<Function>, hard: usize, neg: usize)
+    requires last_code(fs,hard), fs[hard as int].code@[60].kind == Kind::Call(neg),
+    ensures ({
+        let c = fs[hard as int].code@;
+        &&& hard < fs.len() && fs[hard as int].slots == 16 && c.len() > 119
+        &&& c[0].kind == Kind::Local(Local::Get(0)) && c[1].kind == Kind::Local(Local::Push(61184))
+        &&& c[2].kind == Kind::Op(10) && c[3].kind == Kind::If(11)
+        &&& c[11].kind == Kind::Local(Local::Get(0)) && c[12].kind == Kind::Local(Local::Push(32512))
+        &&& c[13].kind == Kind::Op(10) && c[14].kind == Kind::If(22)
+        &&& c[25].kind == Kind::If(29) && c[28].kind == Kind::Else(34)
+        &&& c[33].kind == Kind::End(None) && c[43].kind == Kind::If(49)
+        &&& c[48].kind == Kind::End(None)
+        &&& c[60].kind == Kind::Call(neg) && c[61].kind == Kind::If(74)
+        &&& c[69].kind == Kind::If(73) && c[71].kind == Kind::Return
+        &&& c[73].kind == Kind::End(None) && c[74].kind == Kind::Loop
+        &&& forall |pc: int| 0 <= pc < 3 || 11 <= pc < 14 || 22 <= pc < 25
+            || 26 <= pc < 28 || 29 <= pc < 33 || 34 <= pc < 43 || 44 <= pc < 48
+            || 49 <= pc < 60 || 62 <= pc < 69 || pc == 70 ==> {
+                let op = (#[trigger] c[pc]).kind;
+                matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+            }
+    }),
+{
+    use Kind::{Local as L, Op, If, Else, End, Return, Loop};
+    use Local::{Get, Push, Set};
+    reveal(last_code);
+    let c = fs[hard as int].code@;
+    let selectors = seq![L(Get(0)), L(Push(61184)), Op(10), If(11)];
+    let second = seq![L(Get(0)), L(Push(32512)), Op(10), If(22)];
+    let entry = seq![
+        L(Get(2)), L(Push(63)), Op(6), If(29),
+        L(Push(u64::MAX)), L(Set(3)), Else(34), L(Get(2)), L(Push(1)), Op(5), L(Set(3)), End(None),
+        L(Get(2)), L(Push(0)), L(Get(2)), Op(1), Op(7), L(Set(9)), L(Push(1)), L(Get(9)), Op(11),
+        If(49), L(Get(0)), L(Push(4096)), Op(8), L(Set(0)), End(None),
+        L(Get(1)), L(Push(1)), Op(6), L(Set(4)), L(Get(2)), L(Get(9)), Op(0), L(Set(10)),
+        L(Get(2)), L(Get(10)), Op(7), Kind::Call(1), If(74),
+        L(Get(4)), L(Get(4)), L(Get(9)), Op(0), Op(7), L(Get(9)), Op(11), If(73),
+        L(Get(0)), Return, End(None), End(None), Loop,
+    ];
+    assert(HARD_LAST@.subrange(0,4) == selectors) by (compute);
+    assert(HARD_LAST@.subrange(11,15) == second) by (compute);
+    assert(HARD_LAST@.subrange(22,75) == entry) by (compute);
+    assert forall |pc: int| 0 <= pc < 3 || 11 <= pc < 14 || 22 <= pc < 25
+        || 26 <= pc < 28 || 29 <= pc < 33 || 34 <= pc < 43 || 44 <= pc < 48
+        || 49 <= pc < 60 || 62 <= pc < 69 || pc == 70 implies {
+            let op = (#[trigger] c[pc]).kind;
+            matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+        } by {
+        assert(c[pc].kind == if pc < 4 {selectors[pc]}
+            else if pc < 15 {second[pc-11]} else {entry[pc-22]});
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_general_false_selector(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, hard: usize, pc: int, key: u64)
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        0 <= first <= limit < path.v.len(), hard < fs.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        ({
+            let a = path.v[first];
+            let c = fs[hard as int].code@;
+            &&& (pc == 0 && key == 61184 || pc == 11 && key == 32512)
+            &&& pc+11 < c.len() && a.active.id == hard && a.active.vm.frame.pc == pc
+            &&& a.active.slots.len() == 16 && a.active.slots[0].value != key
+            &&& c[pc].kind == Kind::Local(Local::Get(0))
+            &&& c[pc+1].kind == Kind::Local(Local::Push(key)) && c[pc+2].kind == Kind::Op(10)
+            &&& c[pc+3].kind == Kind::If((pc+11) as usize)
+        }),
+    ensures ({
+        let v = path.v;
+        &&& first+4 <= limit && v[first+4].active.vm.frame.pc == pc+11
+        &&& v[first+4].active.id == hard && v[first+4].active.slots == v[first].active.slots
+        &&& v[first+4].callers == v[first].callers && v[first+4].heaps == v[first].heaps
+        &&& v[first+3].active.vm.stack.last().value == 0
+        &&& string_dispatch(fs,hard,v[first+3],v[first+4])
+        &&& forall |p: int| pc <= p < pc+3 ==>
+            #[trigger] ordinary_proper_scalar_edge(fs,v,first,hard,pc,p)
+    }),
+{
+    let v = path.v;
+    let c = fs[hard as int].code@;
+    assert forall |p: int| pc <= p < pc+3 implies {
+        let op = (#[trigger] c[p]).kind;
+        matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+    } by {}
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,hard,pc,pc+3);
+    assert(ordinary_proper_scalar_edge(fs,v,first,hard,pc,pc));
+    assert(ordinary_proper_scalar_edge(fs,v,first,hard,pc,pc+1));
+    assert(ordinary_proper_scalar_edge(fs,v,first,hard,pc,pc+2));
+    let a = v[first];
+    let x = v[first+2].active.vm;
+    let y = v[first+3].active.vm;
+    assert(x.stack == a.active.vm.stack.push(a.active.slots[0]).push(arg(key)));
+    vm_project(fs,bytes,v,first as nat);
+    assert(x.frame.base == a.active.vm.frame.base && x.frame.base <= a.active.vm.stack.len());
+    blank_binary(fs,hard,x,y,a.active.vm.stack,a.active.slots[0],arg(key),10);
+    assert(y.stack.last().value == 0 && y.stack.len() > 0);
+    RowTrace::parse_recover_line_control(fs,bytes,v,first+3,limit);
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_general_init_path(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    round: TrialDispatch, first: int, limit: int, hard: usize, neg: usize, seed: GeneralPrefix)
+    -> (out: (int, GeneralPrefix))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        last_code(fs,hard), fs[hard as int].code@[60].kind == Kind::Call(neg),
+        0 <= first <= limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        ({
+            let a = path.v[first];
+            &&& a == round.entered && a.active.id == hard && a.active.vm.frame.pc == 0
+            &&& a.active.slots.len() == 16
+            &&& a.active.slots[0].value != 61184 && a.active.slots[0].value != 32512
+        }),
+    ensures ({
+        let (next,t) = out;
+        let v = path.v;
+        &&& first < next <= limit
+        &&& t == (GeneralPrefix {code:t.code,..seed})
+        &&& t.init_steps(round,fs,hard) && t.code.at.len() == 120 && t.code.ready.len() == 120
+        &&& t.code.at[22] == v[first+8] && t.code.at[49] == v[next]
+        &&& v[next].active.id == hard && v[next].active.vm.frame.pc == 49
+        &&& v[next].callers == round.entered.callers && v[next].heaps == round.entered.heaps
+    }),
+{
+    ordinary_general_head_code(fs,hard,neg);
+    let v = path.v;
+    let a = v[first];
+    ordinary_general_false_selector(fs,bytes,path,first,limit,hard,0,61184);
+    let q11 = first+4;
+    ordinary_general_false_selector(fs,bytes,path,q11,limit,hard,11,32512);
+    let q22 = q11+4;
+    // PC14's false edge jumps over both PC20 Return and PC21 End.
+    ordinary_proper_scalar_run(fs,bytes,path,q22,limit,hard,22,25);
+    let q25 = q22+3;
+    let take25 = v[q25].active.vm.stack.last().value != 0;
+    RowTrace::parse_recover_line_control(fs,bytes,v,q25,limit);
+    let arm25 = q25+1;
+    assert(v[arm25].active.vm.frame.pc == if take25 {26int} else {29int});
+    let q34 = if take25 {
+        ordinary_proper_scalar_run(fs,bytes,path,arm25,limit,hard,26,28);
+        let q28 = arm25+2;
+        assert(v[q28].active.kind(fs) == Kind::Else(34) && q28 < limit);
+        RowTrace::launch_vm_step(fs,bytes,v,q28);
+        assert(string_dispatch(fs,hard,v[q28],v[q28+1]));
+        q28+1
+    } else {
+        ordinary_proper_scalar_run(fs,bytes,path,arm25,limit,hard,29,33);
+        let q33 = arm25+4;
+        RowTrace::parse_recover_line_control(fs,bytes,v,q33,limit);
+        q33+1
+    };
+    assert(v[q34].active.vm.frame.pc == 34);
+    ordinary_proper_scalar_run(fs,bytes,path,q34,limit,hard,34,43);
+    let q43 = q34+9;
+    let take43 = v[q43].active.vm.stack.last().value != 0;
+    RowTrace::parse_recover_line_control(fs,bytes,v,q43,limit);
+    let arm43 = q43+1;
+    assert(v[arm43].active.vm.frame.pc == if take43 {44int} else {49int});
+    let next = if take43 {
+        ordinary_proper_scalar_run(fs,bytes,path,arm43,limit,hard,44,48);
+        RowTrace::parse_recover_line_control(fs,bytes,v,arm43+4,limit);
+        arm43+5
+    } else {arm43};
+
+    let at = Seq::new(120, |pc: int| {
+        if 0 <= pc <= 3 {v[first+pc]}
+        else if 11 <= pc <= 14 {v[q11+pc-11]}
+        else if 22 <= pc <= 25 {v[q22+pc-22]}
+        else if take25 && 26 <= pc <= 28 {v[arm25+pc-26]}
+        else if !take25 && 29 <= pc <= 33 {v[arm25+pc-29]}
+        else if 34 <= pc <= 43 {v[q34+pc-34]}
+        else if take43 && 44 <= pc <= 48 {v[arm43+pc-44]}
+        else if pc == 49 {v[next]}
+        else {a}
+    });
+    let code = SumPart {at,ready:Seq::new(120, |pc: int| at[pc].active.vm)};
+    ordinary_short_shifted_line(fs,v,code,first,hard,0,3);
+    ordinary_short_shifted_line(fs,v,code,q11,hard,11,14);
+    ordinary_short_shifted_line(fs,v,code,q22,hard,22,25);
+    if take25 {
+        ordinary_short_shifted_line(fs,v,code,arm25,hard,26,28);
+    } else {
+        ordinary_short_shifted_line(fs,v,code,arm25,hard,29,33);
+    }
+    ordinary_short_shifted_line(fs,v,code,q34,hard,34,43);
+    if take43 {
+        ordinary_short_shifted_line(fs,v,code,arm43,hard,44,48);
+    }
+    let t = GeneralPrefix {code,..seed};
+    assert(t.init_steps(round,fs,hard)) by { reveal(GeneralPrefix::init_steps); }
+    (next,t)
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_general_keep_init(fs: Seq<Function>, hard: usize, r: TrialDispatch,
+    before: GeneralPrefix, after: GeneralPrefix)
+    requires before.init_steps(r,fs,hard), after.code.at.len() > 119, after.code.ready.len() >= 49,
+        forall |pc: int| 0 <= pc <= 49 ==> (#[trigger] after.code.at[pc]) == before.code.at[pc],
+        forall |pc: int| 0 <= pc < 49 ==> (#[trigger] after.code.ready[pc]) == before.code.ready[pc],
+    ensures after.init_steps(r,fs,hard),
+{
+    reveal(GeneralPrefix::init_steps);
+    reveal(SumPart::steps);
+    reveal(SumPart::edge);
+    assert forall |pc: int| 0 <= pc < 49 && before.code.edge(fs,hard,pc)
+        implies #[trigger] after.code.edge(fs,hard,pc) by {
+        assert(after.code.at[pc] == before.code.at[pc]);
+        assert(after.code.at[pc+1] == before.code.at[pc+1]);
+        assert(after.code.ready[pc] == before.code.ready[pc]);
+    }
+}
+
+/// The true early arm ends at the enclosing hard frame's actual first return.
+#[verifier::spinoff_prover]
+proof fn ordinary_general_guard_path(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    r: TrialDispatch, visit: LongTrialVisit, root: int, first: int, finish: int,
+    hard: usize, neg: usize, init: GeneralPrefix) -> (out: (int, GeneralPrefix))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        last_code(fs,hard), neg_code(fs,neg), fs[hard as int].code@[60].kind == Kind::Call(neg),
+        visit.on_path(fs,path.v,root,finish,r), visit.call+1 <= first < visit.back,
+        init.init_steps(r,fs,hard), init.code.at.len() == 120 && init.code.ready.len() == 120,
+        ({
+            let a = path.v[first];
+            &&& init.code.at[49] == a && a.active.id == hard && a.active.vm.frame.pc == 49
+            &&& a.callers == r.entered.callers && r.exit.callers == r.entered.callers
+        }),
+    ensures ({
+        let (next,t) = out;
+        let v = path.v;
+        &&& first < next < visit.back
+        &&& t == (GeneralPrefix {code:t.code,neg:t.neg,..init})
+        &&& t.init_steps(r,fs,hard) && t.guard_steps(r,fs,hard,neg)
+        &&& t.code.at[22] == init.code.at[22]
+        &&& t.code.at.len() == 120 && t.code.ready.len() == 120
+        &&& t.neg.caller == v[first+11] && t.neg.next == v[first+16]
+        &&& t.code.at[60] == t.neg.caller && t.code.at[61] == t.neg.next
+        &&& v[next].active.id == hard && v[next].callers == v[first].callers
+        &&& v[next].heaps == v[first].heaps
+        &&& if t.early() {
+            &&& next == visit.back-1 && t.code.at[71] == r.exit && v[next] == r.exit
+            &&& v[next].active.vm.frame.pc == 71 && v[next].active.kind(fs) == Kind::Return
+            &&& v[next].resume(fs,v[visit.back])
+        } else {
+            &&& next < visit.back-1 && t.code.at[74] == v[next]
+            &&& v[next].active.vm.frame.pc == 74 && v[next].active.kind(fs) == Kind::Loop
+        }
+    }),
+{
+    ordinary_general_head_code(fs,hard,neg);
+    let v = path.v;
+    let limit = visit.back-1;
+    RowTrace::ordinary_first_shallow(fs,bytes,v,visit.call+1);
+    assert(matches!(v.index(limit).active.kind(fs), Kind::Return | Kind::Finish));
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,hard,49,60);
+    let q60 = first+11;
+    assert(q60 < limit && v[q60].active.kind(fs) == Kind::Call(neg));
+    let inv = ordinary_short_child_not(fs,bytes,path,q60,limit,neg);
+    inv.advance(fs,neg);
+    let q61 = q60+5;
+    let take61 = v[q61].active.vm.stack.last().value != 0;
+    RowTrace::parse_recover_line_control(fs,bytes,v,q61,limit);
+    let arm61 = q61+1;
+    assert(v[arm61].active.vm.frame.pc == if take61 {62int} else {74int});
+    let q69 = arm61+7;
+    let arm69 = q69+1;
+    let take69 = if take61 {
+        ordinary_proper_scalar_run(fs,bytes,path,arm61,limit,hard,62,69);
+        RowTrace::parse_recover_line_control(fs,bytes,v,q69,limit);
+        let take = v[q69].active.vm.stack.last().value != 0;
+        assert(v[arm69].active.vm.frame.pc == if take {70int} else {73int});
+        take
+    } else {false};
+    let next = if !take61 {
+        arm61
+    } else if take69 {
+        ordinary_proper_scalar_run(fs,bytes,path,arm69,limit,hard,70,71);
+        arm69+1
+    } else {
+        RowTrace::parse_recover_line_control(fs,bytes,v,arm69,limit);
+        arm69+1
+    };
+    assert(next <= limit && v[next].callers == r.entered.callers);
+    if take69 {
+        assert(v[next].active.kind(fs) == Kind::Return);
+        if next < limit {
+            assert(!matches!(v.index(next).active.kind(fs), Kind::Return | Kind::Finish));
+        }
+        assert(next == limit && v[next] == r.exit);
+    } else {
+        assert(v[next].active.kind(fs) == Kind::Loop && next < limit);
+    }
+
+    let at = Seq::new(120, |pc: int| {
+        if pc < 49 {init.code.at[pc]}
+        else if 49 <= pc <= 60 {v[first+pc-49]}
+        else if pc == 61 {v[q61]}
+        else if take61 && 62 <= pc <= 69 {v[arm61+pc-62]}
+        else if take69 && 70 <= pc <= 71 {v[arm69+pc-70]}
+        else if take61 && !take69 && pc == 73 {v[arm69]}
+        else if !take69 && pc == 74 {v[next]}
+        else {init.code.at[pc]}
+    });
+    let ready = Seq::new(120, |pc: int| if pc < 49 {init.code.ready[pc]} else {at[pc].active.vm});
+    let code = SumPart {at,ready};
+    let t = GeneralPrefix {code,neg:inv,..init};
+    assert(code.at[22] == init.code.at[22]);
+    assert(code.at[49] == init.code.at[49]);
+    ordinary_general_keep_init(fs,hard,r,init,t);
+    ordinary_short_shifted_line(fs,v,code,first,hard,49,60);
+    if take61 {
+        ordinary_short_shifted_line(fs,v,code,arm61,hard,62,69);
+        if take69 {
+            ordinary_short_shifted_line(fs,v,code,arm69,hard,70,71);
+        }
+    }
+    assert(t.early() == take69);
+    assert(t.guard_steps(r,fs,hard,neg)) by { reveal(GeneralPrefix::guard_steps); }
+    (next,t)
+}
+
+impl GeneralPrefix {
+    pub(super) closed spec fn ordinary_head_steps(self,r: TrialDispatch,fs: Seq<Function>,
+        hard: usize, neg: usize, early: bool) -> bool
+    {
+        self.init_steps(r,fs,hard) && self.guard_steps(r,fs,hard,neg) && self.early() == early
+    }
+}
+
+/// Continue a general PC156 visit through the real early Return or the PC74 Loop.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_general_prefix_head(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    r: TrialDispatch, visit: LongTrialVisit, root: int, finish: int,
+    hard: usize, slots: usize, neg: usize, seed: GeneralPrefix) -> (out: (int, GeneralPrefix))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        visit.on_path(fs,path.v,root,finish,r),
+        last_code(fs,hard), neg_code(fs,neg), fs[hard as int].code@[60].kind == Kind::Call(neg),
+        r.entered.active.id == hard, r.exit.callers == r.entered.callers,
+        r.entered.active.slots[0].value != 61184 && r.entered.active.slots[0].value != 32512,
+    ensures ({
+        let (next,t) = out;
+        let v = path.v;
+        let early = next == visit.back-1;
+        &&& visit.call+1 < next < visit.back
+        &&& t == (GeneralPrefix {code:t.code,neg:t.neg,..seed})
+        &&& t.ordinary_head_steps(r,fs,hard,neg,early)
+        &&& t.code.at.len() == 120 && t.code.ready.len() == 120
+        &&& t.code.at[0] == r.entered && t.code.at[22] == v[visit.call+9]
+        &&& t.code.at[60] == t.neg.caller && t.code.at[61] == t.neg.next
+        &&& v[next].active.id == hard && v[next].callers == r.entered.callers
+        &&& v[next].heaps == r.entered.heaps
+        &&& if early {
+            &&& t.steps(r,fs,hard,slots,neg)
+            &&& t.code.at[71] == v[next] && v[next] == r.exit && v[next].active.vm.frame.pc == 71
+            &&& v[next].active.kind(fs) == Kind::Return
+            &&& v[next].resume(fs,v[visit.back])
+        } else {
+            &&& next < visit.back-1 && t.code.at[74] == v[next]
+            &&& v[next].active.vm.frame.pc == 74 && v[next].active.kind(fs) == Kind::Loop
+        }
+    }),
+{
+    let v = path.v;
+    let first = visit.call+1;
+    let limit = visit.back-1;
+    reveal(last_code);
+    assert(v[visit.call].call(fs,r.entered));
+    assert(r.entered.active.vm.frame.pc == 0 && r.entered.active.slots.len() == 16);
+    assert(matches!(v.index(limit).active.kind(fs), Kind::Return | Kind::Finish));
+    let (q49,init) = ordinary_general_init_path(fs,bytes,path,r,first,limit,hard,neg,seed);
+    let (next,t) = ordinary_general_guard_path(fs,bytes,path,r,visit,root,q49,finish,hard,neg,init);
+    // init_steps identifies the entry. The guard's frame equality carries PC22.
+    assert(t.code.at[0] == r.entered) by { reveal(GeneralPrefix::init_steps); }
+    assert(t.code.at[22] == init.code.at[22] && t.code.at[22] == v[visit.call+9]);
+    assert(t == (GeneralPrefix {code:t.code,neg:t.neg,..seed}));
+    assert(visit.call+1 < next < visit.back);
+    assert(v[next].heaps == r.entered.heaps && v[next].callers == r.entered.callers);
+    if t.early() {
+        assert(next == limit && t.code.at[71] == v[next]);
+        assert(t.steps(r,fs,hard,slots,neg)) by { reveal(GeneralPrefix::steps); }
+    } else {
+        assert(next < limit && t.code.at[74] == v[next]);
+    }
+    assert(t.ordinary_head_steps(r,fs,hard,neg,next == limit)) by {
+        reveal(GeneralPrefix::ordinary_head_steps);
+    }
+    (next,t)
+}
+
+
+#[verifier::spinoff_prover]
+proof fn ordinary_general_reduce_code(fs: Seq<Function>, hard: usize)
+    requires last_code(fs,hard),
+    ensures ({
+        let c = fs[hard as int].code@;
+        &&& hard < fs.len() && c.len() > 119
+        &&& c[74].kind == Kind::Loop && c[78].kind == Kind::If(81)
+        &&& c[79].kind == Kind::Break(108) && c[107].kind == Kind::End(Some(74))
+        &&& c[108].kind == Kind::Local(Local::Get(4)) && c[111].kind == Kind::If(119)
+        &&& c[112].kind == Kind::Local(Local::Get(0)) && c[119].kind == Kind::Local(Local::Get(0))
+        &&& forall |pc: int| 75 <= pc < 78 || 81 <= pc < 107 || 108 <= pc < 111 ==> {
+            let op = (#[trigger] c[pc]).kind;
+            matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+        }
+    }),
+{
+    use Kind::{Local as L, Op, Loop, If, Break, End};
+    use Local::{Get, Push, Set};
+    reveal(last_code);
+    let c = fs[hard as int].code@;
+    let instructions = seq![
+        Loop, L(Get(4)), L(Get(3)), Op(11), If(81), Break(108), End(None),
+        L(Get(4)), L(Get(3)), Op(4), L(Set(5)),
+        L(Get(5)), L(Get(2)), Op(1), L(Set(6)),
+        L(Get(7)), L(Get(5)), L(Get(6)), Op(7), Op(8), L(Set(7)),
+        L(Get(8)), L(Get(5)), L(Get(6)), Op(8), L(Get(6)), Op(9), Op(8), L(Set(8)),
+        L(Get(4)), L(Push(1)), Op(6), L(Set(4)), End(Some(74)),
+        L(Get(4)), L(Get(9)), Op(11), If(119), L(Get(0)),
+    ];
+    assert(HARD_LAST@.subrange(74,113) == instructions) by (compute);
+    assert(HARD_LAST@[119] == L(Get(0))) by (compute);
+    assert forall |pc: int| 75 <= pc < 78 || 81 <= pc < 107 || 108 <= pc < 111 implies {
+        let op = (#[trigger] c[pc]).kind;
+        matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+    } by {
+        assert(c[pc].kind == instructions[pc-74]);
+    }
+}
+
+/// One real visit. PC78 decides whether the following edge is Break or a back edge.
+#[verifier::spinoff_prover]
+proof fn ordinary_general_reduce_visit_path(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, hard: usize) -> (out: (int, SumPart, bool))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        last_code(fs,hard), 0 <= first <= limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        path.v[first].active.id == hard && path.v[first].active.vm.frame.pc == 74,
+    ensures ({
+        let (next,part,last) = out;
+        let v = path.v;
+        &&& first < next < limit && next == first + if last {6int} else {32int}
+        &&& part.at[74] == v[first] && part.at[78] == v[first+4]
+        &&& part.general_reduce_steps(fs,hard,v[next],last)
+        &&& v[next].active.id == hard && v[next].active.vm.frame.pc == if last {108int} else {74int}
+        &&& v[next].callers == v[first].callers && v[next].heaps == v[first].heaps
+    }),
+{
+    ordinary_general_reduce_code(fs,hard);
+    let v = path.v;
+    let a = v[first];
+    RowTrace::parse_recover_line_control(fs,bytes,v,first,limit);
+    assert(v[first+1].active.vm.frame.pc == 75);
+    ordinary_proper_scalar_run(fs,bytes,path,first+1,limit,hard,75,78);
+    let test = first+4;
+    let last = v[test].active.vm.stack.last().value != 0;
+    RowTrace::parse_recover_line_control(fs,bytes,v,test,limit);
+    let arm = test+1;
+    let next = if last {
+        assert(v[arm].active.vm.frame.pc == 79);
+        RowTrace::parse_recover_line_control(fs,bytes,v,arm,limit);
+        assert(v[arm+1].active.vm.frame.pc == 108);
+        arm+1
+    } else {
+        assert(v[arm].active.vm.frame.pc == 81);
+        ordinary_proper_scalar_run(fs,bytes,path,arm,limit,hard,81,107);
+        let close = arm+26;
+        RowTrace::parse_recover_line_control(fs,bytes,v,close,limit);
+        assert(v[close+1].active.vm.frame.pc == 74);
+        close+1
+    };
+    if last {
+        assert(v[next].active.kind(fs) == Kind::Local(Local::Get(4)));
+    } else {
+        assert(v[next].active.kind(fs) == Kind::Loop);
+    }
+    assert(next < limit);
+
+    let at = Seq::new(108, |pc: int| {
+        if 74 <= pc <= 78 {v[first+pc-74]}
+        else if last && pc == 79 {v[arm]}
+        else if !last && 81 <= pc <= 107 {v[arm+pc-81]}
+        else {a}
+    });
+    let part = SumPart {at,ready:Seq::new(108, |pc: int| at[pc].active.vm)};
+    ordinary_short_shifted_line(fs,v,part,first+1,hard,75,78);
+    assert(string_dispatch(fs,hard,at[74],at[75]));
+    assert(part.trial_start_if(fs,hard,78,81));
+    if last {
+        assert(string_dispatch(fs,hard,at[79],v[next]));
+    } else {
+        ordinary_short_shifted_line(fs,v,part,arm,hard,81,107);
+        assert(string_dispatch(fs,hard,at[107],v[next]));
+    }
+    assert(part.general_reduce_steps(fs,hard,v[next],last)) by { reveal(SumPart::general_reduce_steps); }
+    (next,part,last)
+}
+
+spec fn ordinary_general_reduction_indexed(fs: Seq<Function>, v: Seq<RowPoint>, hard: usize,
+    first: int, stop: int, visits: Seq<SumPart>, indices: Seq<int>, i: int) -> bool
+{
+    let part = visits[i];
+    let start = indices[i];
+    let next = indices[i+1];
+    let last = i+1 == visits.len();
+    &&& first <= start < next <= stop && next == start + if last {6int} else {32int}
+    &&& part.general_reduce_steps(fs,hard,v[next],last)
+    &&& part.at.len() > 107
+    &&& part.at[74] == v[start] && part.at[78] == v[start+4]
+}
+
+/// The index following each visit is its observed successor. The last index is PC108.
+pub(super) closed spec fn ordinary_general_reduction_on_path(fs: Seq<Function>, v: Seq<RowPoint>, hard: usize,
+    first: int, stop: int, visits: Seq<SumPart>, indices: Seq<int>) -> bool
+{
+    &&& 0 <= first < stop < v.len()
+    &&& visits.len() > 0 && indices.len() == visits.len()+1
+    &&& indices[0] == first && indices[visits.len() as int] == stop
+    &&& forall |i: int| 0 <= i < visits.len() ==>
+        #[trigger] ordinary_general_reduction_indexed(fs,v,hard,first,stop,visits,indices,i)
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_general_reduce_loop_path(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, hard: usize) -> (out: (int, Seq<SumPart>, Seq<int>))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        last_code(fs,hard), 0 <= first <= limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        path.v[first].active.id == hard && path.v[first].active.vm.frame.pc == 74,
+    ensures ({
+        let (stop,visits,indices) = out;
+        let v = path.v;
+        &&& first < stop < limit
+        &&& ordinary_general_reduction_on_path(fs,v,hard,first,stop,visits,indices)
+        &&& v[stop].active.id == hard && v[stop].active.vm.frame.pc == 108
+        &&& v[stop].callers == v[first].callers && v[stop].heaps == v[first].heaps
+    }),
+    decreases limit-first,
+{
+    let v = path.v;
+    let (after,part,last) = ordinary_general_reduce_visit_path(fs,bytes,path,first,limit,hard);
+    assert(part.at.len() > 107) by { reveal(SumPart::general_reduce_steps); }
+    reveal(ordinary_general_reduction_on_path);
+    if last {
+        let visits = seq![part];
+        let indices = seq![first,after];
+        assert forall |i: int| 0 <= i < visits.len() implies
+            #[trigger] ordinary_general_reduction_indexed(fs,v,hard,first,after,visits,indices,i) by {
+            assert(i == 0);
+        }
+        assert(ordinary_general_reduction_on_path(fs,v,hard,first,after,visits,indices));
+        return (after,visits,indices);
+    }
+
+    let (stop,rest,rest_indices) = ordinary_general_reduce_loop_path(fs,bytes,path,after,limit,hard);
+    let visits = seq![part] + rest;
+    let indices = seq![first] + rest_indices;
+    let n = rest.len() as int;
+    assert(n > 0 && rest_indices.len() == n+1);
+    assert(rest_indices[0] == after && rest_indices[n] == stop);
+    assert(visits.len() == n+1 && indices.len() == n+2);
+    assert(indices[0] == first && indices[n+1] == rest_indices[n]);
+    assert(indices[visits.len() as int] == stop);
+    assert forall |i: int| 0 <= i < visits.len() implies
+        #[trigger] ordinary_general_reduction_indexed(fs,v,hard,first,stop,visits,indices,i) by {
+        if i == 0 {
+            assert(visits[0] == part && indices[0] == first && indices[1] == after);
+            assert(1 < visits.len() && after == first+32);
+            assert(part.general_reduce_steps(fs,hard,v[after],false));
+        } else {
+            let k = i-1;
+            assert(0 <= k < rest.len());
+            assert(ordinary_general_reduction_indexed(fs,v,hard,after,stop,rest,rest_indices,k));
+            assert(visits[i] == rest[k]);
+            assert(indices[i] == rest_indices[k] && indices[i+1] == rest_indices[k+1]);
+            assert(first < after <= rest_indices[k] < rest_indices[k+1] <= stop);
+            assert((i+1 == visits.len()) == (k+1 == rest.len()));
+        }
+    }
+    assert(ordinary_general_reduction_on_path(fs,v,hard,first,stop,visits,indices));
+    (stop,visits,indices)
+}
+
+/// Follow the actual PC111 dispatch through the first point of the chosen arm.
+#[verifier::spinoff_prover]
+proof fn ordinary_general_reduce_leave(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, hard: usize)
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        last_code(fs,hard), 0 <= first <= limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        path.v[first].active.id == hard && path.v[first].active.vm.frame.pc == 108,
+    ensures ({
+        let v = path.v;
+        let take = v[first+3].active.vm.stack.last().value != 0;
+        &&& first+4 < limit && v[first+4].active.id == hard
+        &&& v[first+4].active.vm.frame.pc == if take {112int} else {119int}
+        &&& v[first+4].callers == v[first].callers && v[first+4].heaps == v[first].heaps
+        &&& string_dispatch(fs,hard,v[first+3],v[first+4])
+        &&& forall |pc: int| 108 <= pc < 111 ==>
+            #[trigger] ordinary_proper_scalar_edge(fs,v,first,hard,108,pc)
+    }),
+{
+    ordinary_general_reduce_code(fs,hard);
+    let v = path.v;
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,hard,108,111);
+    let test = first+3;
+    RowTrace::parse_recover_line_control(fs,bytes,v,test,limit);
+    assert(v[first+4].active.vm.frame.pc == if v[test].active.vm.stack.last().value != 0 {112int} else {119int});
+    assert(v[first+4].active.kind(fs) == Kind::Local(Local::Get(0)) && first+4 < limit);
+}
+
+/// Carry the head until and including its observed PC74 boundary.
+#[verifier::spinoff_prover]
+proof fn ordinary_general_keep_head(fs: Seq<Function>, r: TrialDispatch, hard: usize, neg: usize,
+    before: GeneralPrefix, after: GeneralPrefix)
+    requires before.ordinary_head_steps(r,fs,hard,neg,false), before.neg == after.neg,
+        after.code.at.len() > 119 && after.code.ready.len() >= 74,
+        forall |pc: int| 0 <= pc <= 74 ==> (#[trigger] after.code.at[pc]) == before.code.at[pc],
+        forall |pc: int| 0 <= pc < 74 ==> (#[trigger] after.code.ready[pc]) == before.code.ready[pc],
+    ensures after.ordinary_head_steps(r,fs,hard,neg,false),
+{
+    reveal(GeneralPrefix::ordinary_head_steps);
+    ordinary_general_keep_init(fs,hard,r,before,after);
+    reveal(GeneralPrefix::guard_steps);
+    reveal(SumPart::steps);
+    reveal(SumPart::edge);
+    assert forall |pc: int| 49 <= pc < 74 && before.code.edge(fs,hard,pc)
+        implies #[trigger] after.code.edge(fs,hard,pc) by {
+        assert(after.code.at[pc] == before.code.at[pc]);
+        assert(after.code.at[pc+1] == before.code.at[pc+1]);
+        assert(after.code.ready[pc] == before.code.ready[pc]);
+    }
+    assert(after.guard_steps(r,fs,hard,neg));
+    assert(!after.early());
+}
+
+impl GeneralPrefix {
+    pub(super) closed spec fn ordinary_reduce_steps(self,r: TrialDispatch,fs: Seq<Function>,
+        hard: usize, neg: usize, take111: bool) -> bool
+    {
+        &&& self.ordinary_head_steps(r,fs,hard,neg,false) && self.reduction(fs,hard)
+        &&& self.code.steps(fs,hard,108,111) && self.code.trial_start_if(fs,hard,111,119)
+        &&& self.code.trial_start_taken(111) == take111
+    }
+}
+
+/// Consume PC74 from the head receipt. Leave the selected PC112 or PC119 point for its own producer.
+#[verifier::spinoff_prover]
+proof fn ordinary_general_reduce_bind(fs: Seq<Function>, v: Seq<RowPoint>, hard: usize,
+    first: int, stop: int, indices: Seq<int>, t: GeneralPrefix)
+    requires ordinary_general_reduction_on_path(fs,v,hard,first,stop,t.visits,indices),
+        108 < t.code.at.len(), t.code.at[74] == v[first], t.code.at[108] == v[stop],
+    ensures t.reduction(fs,hard),
+{
+    reveal(ordinary_general_reduction_on_path);
+    reveal(GeneralPrefix::reduction);
+    let visits = t.visits;
+    assert(ordinary_general_reduction_indexed(fs,v,hard,first,stop,visits,indices,0));
+    assert(visits[0].at[74] == t.code.at[74]);
+    assert forall |i: int| 0 <= i < visits.len() implies {
+        let part = #[trigger] visits[i];
+        let last = i+1 == visits.len();
+        let end = if last {t.code.at[108]} else {visits[i+1].at[74]};
+        part.general_reduce_steps(fs,hard,end,last)
+    } by {
+        let last = i+1 == visits.len();
+        assert(ordinary_general_reduction_indexed(fs,v,hard,first,stop,visits,indices,i));
+        assert(visits[i].general_reduce_steps(fs,hard,v[indices[i+1]],last));
+        if last {
+            assert(indices[i+1] == stop && t.code.at[108] == v[indices[i+1]]);
+        } else {
+            assert(ordinary_general_reduction_indexed(fs,v,hard,first,stop,visits,indices,i+1));
+            assert(visits[i+1].at[74] == v[indices[i+1]]);
+        }
+    }
+    assert(t.reduction(fs,hard));
+}
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_general_prefix_reduce(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    r: TrialDispatch, visit: LongTrialVisit, root: int, first: int, finish: int,
+    hard: usize, neg: usize, prefix: GeneralPrefix) -> (out: (int, int, Seq<int>, GeneralPrefix))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        visit.on_path(fs,path.v,root,finish,r), visit.call+1 <= first < visit.back-1,
+        last_code(fs,hard), prefix.ordinary_head_steps(r,fs,hard,neg,false),
+        prefix.code.at.len() == 120 && prefix.code.ready.len() == 120,
+        ({
+            let a = path.v[first];
+            &&& prefix.code.at[74] == a && a.active.id == hard && a.active.vm.frame.pc == 74
+            &&& a.callers == r.entered.callers && a.heaps == r.entered.heaps
+        }),
+    ensures ({
+        let (stop,next,indices,t) = out;
+        let v = path.v;
+        let c = t.code;
+        let take = c.trial_start_taken(111);
+        let dest = if take {112int} else {119int};
+        &&& visit.call+1 <= first < stop && next == stop+4 && next < visit.back-1
+        &&& ordinary_general_reduction_on_path(fs,v,hard,first,stop,t.visits,indices)
+        &&& t == (GeneralPrefix {code:c,visits:t.visits,..prefix})
+        &&& c.at.len() == 120 && c.ready.len() == 120
+        &&& c.at.take(108) == prefix.code.at.take(108) && c.ready.take(108) == prefix.code.ready.take(108)
+        &&& t.ordinary_reduce_steps(r,fs,hard,neg,take)
+        &&& c.at[108] == v[stop] && c.at[111] == v[stop+3] && c.at[dest] == v[next]
+        &&& forall |pc: int| 108 <= pc <= 111 ==> (#[trigger] c.at[pc]) == v[stop+pc-108]
+        &&& v[stop].active.id == hard && v[stop].active.vm.frame.pc == 108
+        &&& v[stop].callers == r.entered.callers && v[stop].heaps == r.entered.heaps
+        &&& v[next].active.id == hard && v[next].active.vm.frame.pc == dest
+        &&& v[next].callers == r.entered.callers && v[next].heaps == r.entered.heaps
+    }),
+{
+    let v = path.v;
+    let limit = visit.back-1;
+    assert(v[limit].resume(fs,v[visit.back]));
+    assert(matches!(v.index(limit).active.kind(fs), Kind::Return | Kind::Finish));
+    let (stop,visits,indices) = ordinary_general_reduce_loop_path(fs,bytes,path,first,limit,hard);
+    ordinary_general_reduce_leave(fs,bytes,path,stop,limit,hard);
+    let next = stop+4;
+    let take = v[stop+3].active.vm.stack.last().value != 0;
+    let dest = if take {112int} else {119int};
+    let at = Seq::new(120, |pc: int| {
+        if 108 <= pc <= 111 {v[stop+pc-108]}
+        else if pc == dest {v[next]}
+        else {prefix.code.at[pc]}
+    });
+    let ready = Seq::new(120, |pc: int| {
+        if 108 <= pc <= 111 || pc == dest {at[pc].active.vm}
+        else {prefix.code.ready[pc]}
+    });
+    let code = SumPart {at,ready};
+    let t = GeneralPrefix {code,visits,..prefix};
+    assert(code.at.take(108) =~= prefix.code.at.take(108));
+    assert(code.ready.take(108) =~= prefix.code.ready.take(108));
+    ordinary_general_keep_head(fs,r,hard,neg,prefix,t);
+    ordinary_short_shifted_line(fs,v,code,stop,hard,108,111);
+    assert(code.trial_start_if(fs,hard,111,119));
+    ordinary_general_reduce_bind(fs,v,hard,first,stop,indices,t);
+    (stop,next,indices,t)
+}
+
+/// Use the original reduction result at the observed PC108, before assembling either suffix.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_general_reduce_state(fs: Seq<Function>, r: TrialDispatch,
+    hard: usize, neg: usize, t: GeneralPrefix, take111: bool, slot: u64)
+    requires last_code(fs,hard), neg_code(fs,neg), t.ordinary_reduce_steps(r,fs,hard,neg,take111),
+        r.entered.active.vm.frame.pc == 0 && r.entered.active.slots.len() == 16,
+        r.entered.active.slots[2].value > 0, 8 <= slot < 16,
+    ensures ({
+        let a = t.code.at[74].active;
+        let b = t.code.at[108].active;
+        let m = b.slots;
+        let k = t.visits.len() as u64;
+        &&& 1 <= t.visits.len() < 64 && b.vm.frame.pc == 108 && m.len() == 16
+        &&& m[4].value == r.entered.active.slots[1].value >> k && m[4].value < m[3].value
+        &&& take111 == (m[4].value < m[9].value)
+        &&& a.vm.fuel == b.vm.fuel+8+58*(t.visits.len()-1)
+    }),
+{
+    reveal(last_code);
+    reveal(GeneralPrefix::ordinary_reduce_steps);
+    reveal(GeneralPrefix::ordinary_head_steps);
+    reveal(GeneralPrefix::reduction);
+    t.init(r,fs,hard);
+    t.guard(r,fs,hard,neg);
+    assert(t.visits[0].at[74] == t.code.at[74]);
+    t.reduce(fs,hard,0,slot);
+    let c = t.code;
+    c.general_op(fs,hard,108);
+    c.general_op(fs,hard,109);
+    c.general_op(fs,hard,110);
+    let a = c.at[108].active;
+    let x = c.at[110].active.vm.stack;
+    let y = c.at[111].active.vm.stack;
+    let l = a.slots;
+    assert(x == a.vm.stack.push(l[4]).push(l[9]));
+    assert(crate::audit_rules::word_result(11,l[4].value,l[9].value,y.last().value));
+}
+
+spec fn ordinary_general_middle_scalar(op: Kind) -> bool {
+    matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+}
+
+spec fn ordinary_general_middle_scalar_pc(pc: int) -> bool {
+    112 <= pc < 116 || 119 <= pc < 124 || 125 <= pc < 144 || pc == 146
+        || 149 <= pc < 153 || 154 <= pc < 158 || pc == 161 || 163 <= pc < 169
+        || 172 <= pc < 176 || 177 <= pc < 180 || pc == 181 || 184 <= pc < 191
+        || 192 <= pc < 195 || 196 <= pc < 199 || 201 <= pc < 204 || pc == 205
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_general_middle_code(fs: Seq<Function>, trial: usize, hard: usize,
+    slots: usize, neg: usize)
+    requires trial_dispatch_code(fs,trial,slots,hard), called_at(fs,trial,5) == neg,
+    ensures ({
+        let c = fs[hard as int].code@;
+        let t = accum_id(fs,slots);
+        let last = called_at(fs,called_at(fs,hard,18),12);
+        &&& last_code(fs,hard) && hard < fs.len() && c.len() > 208
+        &&& c[124].kind == Kind::If(177)
+        &&& c[145].kind == Kind::If(161)
+        &&& c[148].kind == Kind::If(154)
+        &&& c[153].kind == Kind::End(None)
+        &&& c[162].kind == Kind::If(172)
+        &&& c[176].kind == Kind::End(None)
+        &&& c[177].kind == Kind::Local(Local::Get(0))
+        &&& c[180].kind == Kind::If(184)
+        &&& c[191].kind == Kind::If(208)
+        &&& c[195].kind == Kind::If(201)
+        &&& c[117].kind == Kind::Return
+        &&& c[159].kind == Kind::Return
+        &&& c[170].kind == Kind::Return
+        &&& c[182].kind == Kind::Return
+        &&& c[199].kind == Kind::Return
+        &&& c[206].kind == Kind::Return
+        &&& c[116].kind == Kind::Call(t) && c[158].kind == Kind::Call(t)
+        &&& c[169].kind == Kind::Call(t)
+        &&& c[144].kind == Kind::Call(neg) && c[147].kind == Kind::Call(neg)
+        &&& c[204].kind == Kind::Call(last) && c[208].kind == Kind::Local(Local::Get(15))
+        &&& forall |pc: int| ordinary_general_middle_scalar_pc(pc) ==> {
+            let op = (#[trigger] c[pc]).kind;
+            matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+        }
+    }),
+{
+    reveal(trial_dispatch_code);
+    reveal(last_code);
+    reveal(group_code);
+    assert(HARD_GROUP@[0] == Kind::Local(Local::Get(15))) by (compute);
+    assert(HARD_LAST@[124] == Kind::If(177)
+        && HARD_LAST@[145] == Kind::If(161)
+        && HARD_LAST@[148] == Kind::If(154)
+        && HARD_LAST@[153] == Kind::End(None)
+        && HARD_LAST@[162] == Kind::If(172)
+        && HARD_LAST@[176] == Kind::End(None)
+        && HARD_LAST@[177] == Kind::Local(Local::Get(0))
+        && HARD_LAST@[180] == Kind::If(184)
+        && HARD_LAST@[191] == Kind::If(208)
+        && HARD_LAST@[195] == Kind::If(201)
+        && HARD_LAST@[117] == Kind::Return
+        && HARD_LAST@[159] == Kind::Return
+        && HARD_LAST@[170] == Kind::Return
+        && HARD_LAST@[182] == Kind::Return
+        && HARD_LAST@[199] == Kind::Return
+        && HARD_LAST@[206] == Kind::Return) by (compute);
+    assert(ordinary_general_middle_scalar(HARD_LAST@[112])
+        && ordinary_general_middle_scalar(HARD_LAST@[113])
+        && ordinary_general_middle_scalar(HARD_LAST@[114])
+        && ordinary_general_middle_scalar(HARD_LAST@[115])) by (compute);
+    assert(ordinary_general_middle_scalar(HARD_LAST@[119])
+        && ordinary_general_middle_scalar(HARD_LAST@[120])
+        && ordinary_general_middle_scalar(HARD_LAST@[121])
+        && ordinary_general_middle_scalar(HARD_LAST@[122])
+        && ordinary_general_middle_scalar(HARD_LAST@[123])) by (compute);
+    assert(ordinary_general_middle_scalar(HARD_LAST@[125])
+        && ordinary_general_middle_scalar(HARD_LAST@[126])
+        && ordinary_general_middle_scalar(HARD_LAST@[127])
+        && ordinary_general_middle_scalar(HARD_LAST@[128])
+        && ordinary_general_middle_scalar(HARD_LAST@[129])
+        && ordinary_general_middle_scalar(HARD_LAST@[130])
+        && ordinary_general_middle_scalar(HARD_LAST@[131])
+        && ordinary_general_middle_scalar(HARD_LAST@[132])
+        && ordinary_general_middle_scalar(HARD_LAST@[133])
+        && ordinary_general_middle_scalar(HARD_LAST@[134])
+        && ordinary_general_middle_scalar(HARD_LAST@[135])
+        && ordinary_general_middle_scalar(HARD_LAST@[136])
+        && ordinary_general_middle_scalar(HARD_LAST@[137])
+        && ordinary_general_middle_scalar(HARD_LAST@[138])
+        && ordinary_general_middle_scalar(HARD_LAST@[139])
+        && ordinary_general_middle_scalar(HARD_LAST@[140])
+        && ordinary_general_middle_scalar(HARD_LAST@[141])
+        && ordinary_general_middle_scalar(HARD_LAST@[142])
+        && ordinary_general_middle_scalar(HARD_LAST@[143])) by (compute);
+    assert(ordinary_general_middle_scalar(HARD_LAST@[146])) by (compute);
+    assert(ordinary_general_middle_scalar(HARD_LAST@[149])
+        && ordinary_general_middle_scalar(HARD_LAST@[150])
+        && ordinary_general_middle_scalar(HARD_LAST@[151])
+        && ordinary_general_middle_scalar(HARD_LAST@[152])) by (compute);
+    assert(ordinary_general_middle_scalar(HARD_LAST@[154])
+        && ordinary_general_middle_scalar(HARD_LAST@[155])
+        && ordinary_general_middle_scalar(HARD_LAST@[156])
+        && ordinary_general_middle_scalar(HARD_LAST@[157])) by (compute);
+    assert(ordinary_general_middle_scalar(HARD_LAST@[161])) by (compute);
+    assert(ordinary_general_middle_scalar(HARD_LAST@[163])
+        && ordinary_general_middle_scalar(HARD_LAST@[164])
+        && ordinary_general_middle_scalar(HARD_LAST@[165])
+        && ordinary_general_middle_scalar(HARD_LAST@[166])
+        && ordinary_general_middle_scalar(HARD_LAST@[167])
+        && ordinary_general_middle_scalar(HARD_LAST@[168])) by (compute);
+    assert(ordinary_general_middle_scalar(HARD_LAST@[172])
+        && ordinary_general_middle_scalar(HARD_LAST@[173])
+        && ordinary_general_middle_scalar(HARD_LAST@[174])
+        && ordinary_general_middle_scalar(HARD_LAST@[175])) by (compute);
+    assert(ordinary_general_middle_scalar(HARD_LAST@[177])
+        && ordinary_general_middle_scalar(HARD_LAST@[178])
+        && ordinary_general_middle_scalar(HARD_LAST@[179])) by (compute);
+    assert(ordinary_general_middle_scalar(HARD_LAST@[181])) by (compute);
+    assert(ordinary_general_middle_scalar(HARD_LAST@[184])
+        && ordinary_general_middle_scalar(HARD_LAST@[185])
+        && ordinary_general_middle_scalar(HARD_LAST@[186])
+        && ordinary_general_middle_scalar(HARD_LAST@[187])
+        && ordinary_general_middle_scalar(HARD_LAST@[188])
+        && ordinary_general_middle_scalar(HARD_LAST@[189])
+        && ordinary_general_middle_scalar(HARD_LAST@[190])) by (compute);
+    assert(ordinary_general_middle_scalar(HARD_LAST@[192])
+        && ordinary_general_middle_scalar(HARD_LAST@[193])
+        && ordinary_general_middle_scalar(HARD_LAST@[194])) by (compute);
+    assert(ordinary_general_middle_scalar(HARD_LAST@[196])
+        && ordinary_general_middle_scalar(HARD_LAST@[197])
+        && ordinary_general_middle_scalar(HARD_LAST@[198])) by (compute);
+    assert(ordinary_general_middle_scalar(HARD_LAST@[201])
+        && ordinary_general_middle_scalar(HARD_LAST@[202])
+        && ordinary_general_middle_scalar(HARD_LAST@[203])) by (compute);
+    assert(ordinary_general_middle_scalar(HARD_LAST@[205])) by (compute);
+    let c = fs[hard as int].code@;
+    assert forall |pc: int| ordinary_general_middle_scalar_pc(pc) implies {
+        let op = (#[trigger] c[pc]).kind;
+        matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+    } by {
+        assert(ordinary_general_middle_scalar(HARD_LAST@[pc]));
+        assert(c[pc].kind == HARD_LAST@[pc]);
+    }
+}
+
+proof fn ordinary_general_middle_control(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    at: int, limit: int)
+    requires vm_prefix(fs,bytes,v), 0 <= at <= limit < v.len(),
+        matches!(v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        v[at].active.kind(fs) is If || v[at].active.kind(fs) == Kind::End(None),
+    ensures at < limit, string_dispatch(fs,v[at].active.id,v[at],v[at+1]),
+        v[at+1].active.id == v[at].active.id && v[at+1].callers == v[at].callers
+            && v[at+1].heaps == v[at].heaps,
+        v[at+1].active.vm.frame.pc == crate::control::selected_pc(
+            v[at].active.vm.frame.pc,
+            crate::procedure::chosen(v[at].active.kind(fs),v[at].active.vm.stack.last().value != 0)),
+{
+    RowTrace::parse_recover_line_control(fs,bytes,v,at,limit);
+    if v[at].active.kind(fs) is If {
+        assert(v[at].active.vm.stack.len() > 0);
+    }
+}
+
+/// Carry original scalar edges through a splice that retains their snapshots.
+proof fn ordinary_general_middle_keep_edges(fs: Seq<Function>, hard: usize,
+    before: SumPart, after: SumPart, cut: int)
+    requires 0 <= cut < after.at.len(), cut <= after.ready.len(),
+        forall |pc: int| 0 <= pc <= cut ==> (#[trigger] after.at[pc]) == before.at[pc],
+        forall |pc: int| 0 <= pc < cut ==> (#[trigger] after.ready[pc]) == before.ready[pc],
+    ensures forall |pc: int| 0 <= pc < cut && before.edge(fs,hard,pc)
+        ==> #[trigger] after.edge(fs,hard,pc),
+{
+    reveal(SumPart::edge);
+    assert forall |pc: int| 0 <= pc < cut && before.edge(fs,hard,pc)
+        implies #[trigger] after.edge(fs,hard,pc) by {
+        assert(after.at[pc] == before.at[pc] && after.at[pc+1] == before.at[pc+1]);
+        assert(after.ready[pc] == before.ready[pc]);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_general_middle_keep_reduce(fs: Seq<Function>, r: TrialDispatch, hard: usize,
+    neg: usize, before: GeneralPrefix, after: GeneralPrefix, take: bool)
+    requires before.ordinary_reduce_steps(r,fs,hard,neg,take),
+        before.neg == after.neg && before.visits == after.visits,
+        after.code.at.len() > 119 && after.code.ready.len() >= 111,
+        forall |pc: int| 0 <= pc <= 111 ==> (#[trigger] after.code.at[pc]) == before.code.at[pc],
+        forall |pc: int| 0 <= pc < 111 ==> (#[trigger] after.code.ready[pc]) == before.code.ready[pc],
+        after.code.at[if take {112int} else {119int}] ==
+            before.code.at[if take {112int} else {119int}],
+    ensures after.ordinary_reduce_steps(r,fs,hard,neg,take),
+{
+    reveal(GeneralPrefix::ordinary_reduce_steps);
+    ordinary_general_keep_head(fs,r,hard,neg,before,after);
+    ordinary_general_middle_keep_edges(fs,hard,before.code,after.code,111);
+    reveal(SumPart::steps);
+    reveal(GeneralPrefix::reduction);
+    assert(after.code.trial_start_taken(111) == take);
+    assert(after.reduction(fs,hard) && after.code.steps(fs,hard,108,111));
+}
+
+proof fn ordinary_general_middle_return(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    r: TrialDispatch, visit: LongTrialVisit, root: int, finish: int, at: int)
+    requires vm_prefix(fs,bytes,v), visit.on_path(fs,v,root,finish,r),
+        visit.call+1 <= at <= visit.back-1,
+        v[at].callers == r.entered.callers, v[at].active.kind(fs) == Kind::Return,
+    ensures at == visit.back-1, v[at] == r.exit, v[at].resume(fs,v[visit.back]),
+{
+    super::single_missing::ordinary_hard_last_terminal(fs,bytes,v,visit.call+1,visit.back-1,at);
+}
+
+impl GeneralPrefix {
+    pub(super) closed spec fn ordinary_middle_steps(self,r: TrialDispatch,fs: Seq<Function>,
+        hard: usize, slots: usize, neg: usize) -> bool
+    {
+        &&& self.ordinary_reduce_steps(r,fs,hard,neg,false) && self.exit_steps(r,fs,hard,slots)
+        &&& self.gap_steps(r,fs,hard,slots,neg) && !self.gap_return()
+        &&& self.select_steps(r,fs,hard) && self.grouped()
+    }
+}
+
+
+/// Project the optional PC116 call and the real PC117 Return.
+#[verifier::spinoff_prover]
+proof fn ordinary_general_middle_exit(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    r: TrialDispatch, visit: LongTrialVisit, root: int, first: int, finish: int,
+    trial: usize, hard: usize, slots: usize, neg: usize, prefix: GeneralPrefix)
+    -> (out: (int, GeneralPrefix))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        visit.on_path(fs,path.v,root,finish,r), visit.call+1 <= first < visit.back-1,
+        trial_dispatch_code(fs,trial,slots,hard), called_at(fs,trial,5) == neg,
+        neg_code(fs,neg), accum_code(fs,slots,neg),
+        r.exit.callers == r.entered.callers,
+        prefix.code.at.len() == 120 && prefix.code.ready.len() == 120,
+        ({
+            let take = prefix.code.trial_start_taken(111);
+            let pc = if take {112int} else {119int};
+            let a = path.v[first];
+            &&& prefix.ordinary_reduce_steps(r,fs,hard,neg,take) && prefix.code.at[pc] == a
+            &&& a.active.id == hard && a.active.vm.frame.pc == pc
+            &&& a.callers == r.entered.callers && a.heaps == r.entered.heaps
+        }),
+    ensures ({
+        let (next,t) = out;
+        let v = path.v;
+        let take = prefix.code.trial_start_taken(111);
+        &&& t == (GeneralPrefix {code:t.code,ones:t.ones,..prefix})
+        &&& t.code.at.len() == 209 && t.code.ready.len() == 209
+        &&& t.ordinary_reduce_steps(r,fs,hard,neg,take) && t.exit_steps(r,fs,hard,slots)
+        &&& if take {
+            &&& next == visit.back-1 && t.code.at[117] == v[next] && v[next] == r.exit
+            &&& v[next].active.vm.frame.pc == 117 && v[next].resume(fs,v[visit.back])
+        } else {next == first && t.code.at[119] == v[first]}
+    }),
+{
+    ordinary_general_middle_code(fs,trial,hard,slots,neg);
+    let v = path.v;
+    let limit = visit.back-1;
+    assert(v[limit].resume(fs,v[visit.back]));
+    let take = prefix.code.trial_start_taken(111);
+    let (next,ones) = if take {
+        ordinary_proper_scalar_run(fs,bytes,path,first,limit,hard,112,116);
+        let call = first+4;
+        assert(call < limit && v[call].active.kind(fs) == Kind::Call(accum_id(fs,slots)));
+        let (back,ones) = super::leaf_clock_hard::ordinary_clock_ones_call_at(
+            fs,bytes,path,call,limit,slots,neg);
+        assert(v[back].active.kind(fs) == Kind::Return);
+        ordinary_general_middle_return(fs,bytes,v,r,visit,root,finish,back);
+        (back,ones)
+    } else {(first,prefix.ones)};
+    let at = Seq::new(209, |pc: int| {
+        if take && 112 <= pc <= 116 {v[first+pc-112]}
+        else if take && pc == 117 {v[next]}
+        else if pc < 120 {prefix.code.at[pc]}
+        else {v[first]}
+    });
+    let code = SumPart {at,ready: Seq::new(209, |pc: int| {
+        if pc < 112 {prefix.code.ready[pc]} else {at[pc].active.vm}
+    })};
+    let t = GeneralPrefix {code,ones,..prefix};
+    ordinary_general_middle_keep_reduce(fs,r,hard,neg,prefix,t,take);
+    if take {
+        ordinary_short_shifted_line(fs,v,code,first,hard,112,116);
+    }
+    reveal(GeneralPrefix::ordinary_reduce_steps);
+    reveal(GeneralPrefix::exit_steps);
+    assert(t.exit_steps(r,fs,hard,slots));
+    (next,t)
+}
+
+/// Project PC119 through the two optional not calls and the selected accumulator exit.
+#[verifier::spinoff_prover]
+proof fn ordinary_general_middle_gap(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    r: TrialDispatch, visit: LongTrialVisit, root: int, first: int, finish: int,
+    trial: usize, hard: usize, slots: usize, neg: usize, prefix: GeneralPrefix)
+    -> (out: (int, GeneralPrefix))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        visit.on_path(fs,path.v,root,finish,r), visit.call+1 <= first < visit.back-1,
+        trial_dispatch_code(fs,trial,slots,hard), called_at(fs,trial,5) == neg,
+        neg_code(fs,neg), accum_code(fs,slots,neg), r.exit.callers == r.entered.callers,
+        prefix.ordinary_reduce_steps(r,fs,hard,neg,false), prefix.exit_steps(r,fs,hard,slots),
+        prefix.code.at.len() == 209 && prefix.code.ready.len() == 209,
+        ({
+            let a = path.v[first];
+            &&& prefix.code.at[119] == a && a.active.id == hard && a.active.vm.frame.pc == 119
+            &&& a.callers == r.entered.callers && a.heaps == r.entered.heaps
+        }),
+    ensures ({
+        let (next,t) = out;
+        let v = path.v;
+        &&& first < next < visit.back && t.code.at.len() == 209 && t.code.ready.len() == 209
+        &&& t.ordinary_reduce_steps(r,fs,hard,neg,false) && t.exit_steps(r,fs,hard,slots)
+        &&& t.gap_steps(r,fs,hard,slots,neg)
+        &&& if t.gap_return() {
+            let pc = if t.code.trial_start_taken(145) {159int} else {170int};
+            &&& next == visit.back-1 && t.code.at[pc] == r.exit && r.exit == v[next]
+            &&& v[next].active.vm.frame.pc == pc && v[next].resume(fs,v[visit.back])
+        } else {
+            &&& next < visit.back-1 && t.code.at[177] == v[next]
+            &&& v[next].active.id == hard && v[next].active.vm.frame.pc == 177
+            &&& v[next].callers == r.entered.callers && v[next].heaps == r.entered.heaps
+        }
+    }),
+{
+    ordinary_general_middle_code(fs,trial,hard,slots,neg);
+    let v = path.v;
+    let limit = visit.back-1;
+    assert(v[limit].resume(fs,v[visit.back]));
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,hard,119,124);
+    let q124 = first+5;
+    let take124 = v[q124].active.vm.stack.last().value != 0;
+    ordinary_general_middle_control(fs,bytes,v,q124,limit);
+    let q125 = q124+1;
+    let q144 = q125+19;
+    let q145 = q144+5;
+    let q146 = q145+1;
+    let q147 = q146+1;
+    let q148 = q147+5;
+    let q149 = q148+1;
+    let q161 = q145+1;
+    let q162 = q161+1;
+    let q163 = q162+1;
+    let q172 = q162+1;
+
+    let outside = if take124 {
+        ordinary_proper_scalar_run(fs,bytes,path,q125,limit,hard,125,144);
+        let n = ordinary_short_child_not(fs,bytes,path,q144,limit,neg);
+        n.advance(fs,neg);
+        ordinary_general_middle_control(fs,bytes,v,q145,limit);
+        n
+    } else {prefix.outside};
+    let take145 = take124 && v[q145].active.vm.stack.last().value != 0;
+    let broken = if take145 {
+        ordinary_proper_scalar_run(fs,bytes,path,q146,limit,hard,146,147);
+        let n = ordinary_short_child_not(fs,bytes,path,q147,limit,neg);
+        n.advance(fs,neg);
+        ordinary_general_middle_control(fs,bytes,v,q148,limit);
+        n
+    } else {prefix.broken};
+    let take148 = take145 && v[q148].active.vm.stack.last().value != 0;
+    let q154 = if take148 {q149+5} else {q149};
+
+    if take124 && !take145 {
+        ordinary_proper_scalar_run(fs,bytes,path,q161,limit,hard,161,162);
+        ordinary_general_middle_control(fs,bytes,v,q162,limit);
+    }
+    let take162 = take124 && !take145 && v[q162].active.vm.stack.last().value != 0;
+
+    if take145 {
+        if take148 {
+            ordinary_proper_scalar_run(fs,bytes,path,q149,limit,hard,149,153);
+            ordinary_general_middle_control(fs,bytes,v,q149+4,limit);
+        }
+        ordinary_proper_scalar_run(fs,bytes,path,q154,limit,hard,154,158);
+    }
+    if take162 {
+        ordinary_proper_scalar_run(fs,bytes,path,q163,limit,hard,163,169);
+    }
+    if take124 && !take145 && !take162 {
+        ordinary_proper_scalar_run(fs,bytes,path,q172,limit,hard,172,176);
+        ordinary_general_middle_control(fs,bytes,v,q172+4,limit);
+    }
+
+    let returns = take145 || take162;
+    let call = if take145 {q154+4} else {q163+6};
+    let (next,ones) = if returns {
+        assert(v[call].active.kind(fs) == Kind::Call(accum_id(fs,slots)) && call < limit);
+        let (back,ones) = super::leaf_clock_hard::ordinary_clock_ones_call_at(
+            fs,bytes,path,call,limit,slots,neg);
+        assert(v[back].active.kind(fs) == Kind::Return);
+        ordinary_general_middle_return(fs,bytes,v,r,visit,root,finish,back);
+        (back,ones)
+    } else {
+        let q177 = if take124 {q172+5} else {q125};
+        if take124 {
+            assert(v[q172+4].active.id == hard && v[q172+4].active.vm.frame.pc == 176);
+        } else {
+            assert(v[q124].active.id == hard && v[q124].active.vm.frame.pc == 124);
+        }
+        assert(v[q177].active.id == hard && v[q177].active.vm.frame.pc == 177);
+        assert(v[q177].active.kind(fs) == Kind::Local(Local::Get(0)) && q177 < limit);
+        (q177,prefix.ones)
+    };
+
+    let old = prefix.code;
+    let at = Seq::new(209, |pc: int| {
+        if 119 <= pc <= 124 {v[first+pc-119]}
+        else if take124 && 125 <= pc <= 144 {v[q125+pc-125]}
+        else if take124 && pc == 145 {v[q145]}
+        else if take145 && 146 <= pc <= 147 {v[q146+pc-146]}
+        else if take145 && pc == 148 {v[q148]}
+        else if take148 && 149 <= pc <= 153 {v[q149+pc-149]}
+        else if take145 && 154 <= pc <= 158 {v[q154+pc-154]}
+        else if take145 && pc == 159 {v[next]}
+        else if take124 && !take145 && 161 <= pc <= 162 {v[q161+pc-161]}
+        else if take162 && 163 <= pc <= 169 {v[q163+pc-163]}
+        else if take162 && pc == 170 {v[next]}
+        else if take124 && !returns && 172 <= pc <= 176 {v[q172+pc-172]}
+        else if !returns && pc == 177 {v[next]}
+        else {old.at[pc]}
+    });
+    let code = SumPart {at,ready: Seq::new(209, |pc: int| {
+        if pc < 119 {old.ready[pc]} else {at[pc].active.vm}
+    })};
+    let t = GeneralPrefix {code,outside,broken,ones,..prefix};
+    ordinary_general_middle_keep_reduce(fs,r,hard,neg,prefix,t,false);
+    ordinary_short_shifted_line(fs,v,code,first,hard,119,124);
+    if take124 {
+        ordinary_short_shifted_line(fs,v,code,q125,hard,125,144);
+        if take145 {
+            ordinary_short_shifted_line(fs,v,code,q146,hard,146,147);
+            if take148 {
+                ordinary_short_shifted_line(fs,v,code,q149,hard,149,153);
+            }
+            ordinary_short_shifted_line(fs,v,code,q154,hard,154,158);
+        } else {
+            ordinary_short_shifted_line(fs,v,code,q161,hard,161,162);
+            if take162 {
+                ordinary_short_shifted_line(fs,v,code,q163,hard,163,169);
+            } else {
+                ordinary_short_shifted_line(fs,v,code,q172,hard,172,176);
+            }
+        }
+    }
+    reveal(GeneralPrefix::ordinary_reduce_steps);
+    reveal(GeneralPrefix::exit_steps);
+    reveal(GeneralPrefix::gap_steps);
+    assert(code.trial_start_taken(124) == take124);
+    assert(take124 ==> code.trial_start_taken(145) == take145);
+    assert(take124 && !take145 ==> code.trial_start_taken(162) == take162);
+    assert(t.gap_return() == returns);
+    assert(t.gap_steps(r,fs,hard,slots,neg) && t.exit_steps(r,fs,hard,slots));
+    (next,t)
+}
+
+
+#[verifier::spinoff_prover]
+proof fn ordinary_general_middle_keep_gap(fs: Seq<Function>, r: TrialDispatch,
+    hard: usize, slots: usize, neg: usize, before: GeneralPrefix, after: GeneralPrefix)
+    requires before.ordinary_reduce_steps(r,fs,hard,neg,false),
+        before.exit_steps(r,fs,hard,slots), before.gap_steps(r,fs,hard,slots,neg),
+        !before.gap_return(),
+        before.neg == after.neg && before.visits == after.visits,
+        before.outside == after.outside && before.broken == after.broken && before.ones == after.ones,
+        after.code.at.len() > 208 && after.code.ready.len() >= 177,
+        forall |pc: int| 0 <= pc <= 177 ==> (#[trigger] after.code.at[pc]) == before.code.at[pc],
+        forall |pc: int| 0 <= pc < 177 ==> (#[trigger] after.code.ready[pc]) == before.code.ready[pc],
+    ensures after.ordinary_reduce_steps(r,fs,hard,neg,false),
+        after.exit_steps(r,fs,hard,slots), after.gap_steps(r,fs,hard,slots,neg), !after.gap_return(),
+{
+    ordinary_general_middle_keep_reduce(fs,r,hard,neg,before,after,false);
+    ordinary_general_middle_keep_edges(fs,hard,before.code,after.code,177);
+    reveal(GeneralPrefix::ordinary_reduce_steps);
+    reveal(GeneralPrefix::exit_steps);
+    reveal(GeneralPrefix::gap_steps);
+    reveal(SumPart::steps);
+    assert(!after.gap_return());
+    assert(after.exit_steps(r,fs,hard,slots) && after.gap_steps(r,fs,hard,slots,neg));
+}
+
+/// Project PC177 through a real return, the PC204 call, or PC208.
+#[verifier::spinoff_prover]
+proof fn ordinary_general_middle_select(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    r: TrialDispatch, visit: LongTrialVisit, root: int, first: int, finish: int,
+    trial: usize, hard: usize, slots: usize, neg: usize, prefix: GeneralPrefix)
+    -> (out: (int, GeneralPrefix))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        visit.on_path(fs,path.v,root,finish,r), visit.call+1 <= first < visit.back-1,
+        trial_dispatch_code(fs,trial,slots,hard), called_at(fs,trial,5) == neg,
+        r.exit.callers == r.entered.callers,
+        prefix.ordinary_reduce_steps(r,fs,hard,neg,false), prefix.exit_steps(r,fs,hard,slots),
+        prefix.gap_steps(r,fs,hard,slots,neg), !prefix.gap_return(),
+        prefix.code.at.len() == 209 && prefix.code.ready.len() == 209,
+        ({
+            let a = path.v[first];
+            &&& prefix.code.at[177] == a && a.active.id == hard && a.active.vm.frame.pc == 177
+            &&& a.callers == r.entered.callers && a.heaps == r.entered.heaps
+        }),
+    ensures ({
+        let (next,t) = out;
+        let v = path.v;
+        &&& first < next < visit.back && t.code.at.len() == 209 && t.code.ready.len() == 209
+        &&& t.ordinary_reduce_steps(r,fs,hard,neg,false) && t.exit_steps(r,fs,hard,slots)
+        &&& t.gap_steps(r,fs,hard,slots,neg) && !t.gap_return() && t.select_steps(r,fs,hard)
+        &&& if t.grouped() {
+            &&& next < visit.back-1 && t.code.at[208] == v[next]
+            &&& v[next].active.id == hard && v[next].active.vm.frame.pc == 208
+            &&& v[next].callers == r.entered.callers && v[next].heaps == r.entered.heaps
+        } else {
+            &&& next == visit.back-1 && r.exit == v[next] && v[next].resume(fs,v[visit.back])
+            &&& v[next].active.kind(fs) == Kind::Return
+            &&& (v[next].active.vm.frame.pc == 182 || v[next].active.vm.frame.pc == 199
+                || v[next].active.vm.frame.pc == 206)
+        }
+    }),
+{
+    ordinary_general_middle_code(fs,trial,hard,slots,neg);
+    let v = path.v;
+    let limit = visit.back-1;
+    assert(v[limit].resume(fs,v[visit.back]));
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,hard,177,180);
+    let q180 = first+3;
+    let take180 = v[q180].active.vm.stack.last().value != 0;
+    ordinary_general_middle_control(fs,bytes,v,q180,limit);
+    let q181 = q180+1;
+    let q184 = q180+1;
+    let q191 = q184+7;
+    if !take180 {
+        ordinary_proper_scalar_run(fs,bytes,path,q184,limit,hard,184,191);
+        ordinary_general_middle_control(fs,bytes,v,q191,limit);
+    }
+    let take191 = !take180 && v[q191].active.vm.stack.last().value != 0;
+    let q192 = q191+1;
+    let q195 = q192+3;
+    if take191 {
+        ordinary_proper_scalar_run(fs,bytes,path,q192,limit,hard,192,195);
+        ordinary_general_middle_control(fs,bytes,v,q195,limit);
+    }
+    let take195 = take191 && v[q195].active.vm.stack.last().value != 0;
+    let q196 = q195+1;
+    let q201 = q195+1;
+    let grouped = !take180 && !take191;
+    let (next,child,resumed) = if take180 {
+        ordinary_proper_scalar_run(fs,bytes,path,q181,limit,hard,181,182);
+        (q181+1,prefix.last,q181+1)
+    } else if !take191 {
+        let q208 = q191+1;
+        assert(v[q208].active.kind(fs) == Kind::Local(Local::Get(15)) && q208 < limit);
+        (q208,prefix.last,q208)
+    } else if take195 {
+        ordinary_proper_scalar_run(fs,bytes,path,q196,limit,hard,196,199);
+        (q196+3,prefix.last,q196+3)
+    } else {
+        ordinary_proper_scalar_run(fs,bytes,path,q201,limit,hard,201,204);
+        let call = q201+3;
+        let t = called_at(fs,called_at(fs,hard,18),12);
+        assert(v[call].active.kind(fs) == Kind::Call(t) && call < limit);
+        let (back,child) = super::single_missing::ordinary_clock_111_call_at(
+            fs,bytes,path,call,limit,hard,prefix.last);
+        ordinary_proper_scalar_run(fs,bytes,path,back,limit,hard,205,206);
+        (back+1,child,back)
+    };
+    if !grouped {
+        assert(v[next].active.kind(fs) == Kind::Return);
+        ordinary_general_middle_return(fs,bytes,v,r,visit,root,finish,next);
+    }
+    let old = prefix.code;
+    let at = Seq::new(209, |pc: int| {
+        if 177 <= pc <= 180 {v[first+pc-177]}
+        else if take180 && 181 <= pc <= 182 {v[q181+pc-181]}
+        else if !take180 && 184 <= pc <= 191 {v[q184+pc-184]}
+        else if take191 && 192 <= pc <= 195 {v[q192+pc-192]}
+        else if take195 && 196 <= pc <= 199 {v[q196+pc-196]}
+        else if take191 && !take195 && 201 <= pc <= 204 {v[q201+pc-201]}
+        else if take191 && !take195 && 205 <= pc <= 206 {v[resumed+pc-205]}
+        else if grouped && pc == 208 {v[next]}
+        else {old.at[pc]}
+    });
+    let code = SumPart {at,ready: Seq::new(209, |pc: int| {
+        if pc < 177 {old.ready[pc]} else {at[pc].active.vm}
+    })};
+    let t = GeneralPrefix {code,last:child,..prefix};
+    ordinary_general_middle_keep_gap(fs,r,hard,slots,neg,prefix,t);
+    ordinary_short_shifted_line(fs,v,code,first,hard,177,180);
+    if take180 {
+        ordinary_short_shifted_line(fs,v,code,q181,hard,181,182);
+    } else {
+        ordinary_short_shifted_line(fs,v,code,q184,hard,184,191);
+        if take191 {
+            ordinary_short_shifted_line(fs,v,code,q192,hard,192,195);
+            if take195 {
+                ordinary_short_shifted_line(fs,v,code,q196,hard,196,199);
+            } else {
+                ordinary_short_shifted_line(fs,v,code,q201,hard,201,204);
+                ordinary_short_shifted_line(fs,v,code,resumed,hard,205,206);
+            }
+        }
+    }
+    reveal(GeneralPrefix::select_steps);
+    assert(code.trial_start_taken(180) == take180);
+    assert(!take180 ==> code.trial_start_taken(191) == take191);
+    assert(take191 ==> code.trial_start_taken(195) == take195);
+    assert(t.grouped() == grouped && t.select_steps(r,fs,hard));
+    (next,t)
+}
+
+/// Consume the reduction's actual PC112/119 point. The only continuation is PC208.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_general_prefix_middle(fs: Seq<Function>, bytes: Seq<u8>,
+    path: DrivePath, r: TrialDispatch, visit: LongTrialVisit, root: int, first: int, finish: int,
+    trial: usize, hard: usize, slots: usize, neg: usize, prefix: GeneralPrefix)
+    -> (out: (int, GeneralPrefix))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        visit.on_path(fs,path.v,root,finish,r), visit.call+1 <= first < visit.back-1,
+        trial_dispatch_code(fs,trial,slots,hard), called_at(fs,trial,5) == neg,
+        neg_code(fs,neg), accum_code(fs,slots,neg), r.exit.callers == r.entered.callers,
+        prefix.code.at.len() == 120 && prefix.code.ready.len() == 120,
+        ({
+            let take = prefix.code.trial_start_taken(111);
+            let pc = if take {112int} else {119int};
+            let a = path.v[first];
+            &&& prefix.ordinary_reduce_steps(r,fs,hard,neg,take) && prefix.code.at[pc] == a
+            &&& a.active.id == hard && a.active.vm.frame.pc == pc
+            &&& a.callers == r.entered.callers && a.heaps == r.entered.heaps
+        }),
+    ensures ({
+        let (next,t) = out;
+        let v = path.v;
+        &&& first < next < visit.back && t.code.at.len() == 209 && t.code.ready.len() == 209
+        &&& if next == visit.back-1 {
+            &&& t.steps(r,fs,hard,slots,neg) && v[next] == r.exit
+            &&& v[next].resume(fs,v[visit.back])
+        } else {
+            &&& t.ordinary_middle_steps(r,fs,hard,slots,neg) && t.code.at[208] == v[next]
+            &&& v[next].active.id == hard && v[next].active.vm.frame.pc == 208
+            &&& v[next].callers == r.entered.callers && v[next].heaps == r.entered.heaps
+        }
+    }),
+{
+    let (after_exit,with_exit) = ordinary_general_middle_exit(
+        fs,bytes,path,r,visit,root,first,finish,trial,hard,slots,neg,prefix);
+    reveal(GeneralPrefix::ordinary_reduce_steps);
+    reveal(GeneralPrefix::ordinary_head_steps);
+    reveal(GeneralPrefix::steps);
+    if prefix.code.trial_start_taken(111) {
+        assert(with_exit.steps(r,fs,hard,slots,neg));
+        return (after_exit,with_exit);
+    }
+
+    let (after_gap,with_gap) = ordinary_general_middle_gap(
+        fs,bytes,path,r,visit,root,after_exit,finish,trial,hard,slots,neg,with_exit);
+    if with_gap.gap_return() {
+        assert(with_gap.steps(r,fs,hard,slots,neg));
+        return (after_gap,with_gap);
+    }
+
+    let (next,t) = ordinary_general_middle_select(
+        fs,bytes,path,r,visit,root,after_gap,finish,trial,hard,slots,neg,with_gap);
+    if t.grouped() {
+        reveal(GeneralPrefix::ordinary_middle_steps);
+        assert(t.ordinary_middle_steps(r,fs,hard,slots,neg));
+    } else {
+        assert(t.steps(r,fs,hard,slots,neg));
+    }
+    (next,t)
+}
+
+
+/// Expose the original grouped semantic entry at the observed PC208.
+/// The structural grouped producer does not need these arithmetic facts.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_general_grouped_entry(fs: Seq<Function>, r: TrialDispatch,
+    trial: usize, hard: usize, slots: usize, neg: usize, t: GeneralPrefix)
+    requires trial_dispatch_code(fs,trial,slots,hard), called_at(fs,trial,5) == neg,
+        neg_code(fs,neg), accum_code(fs,slots,neg),
+        t.ordinary_middle_steps(r,fs,hard,slots,neg),
+        r.entered.active.vm.frame.pc == 0 && r.entered.active.slots.len() == 16,
+        r.entered.active.slots[2].value > 0 && r.entered.active.slots[14].value == 0,
+    ensures ({
+        let l = r.entered.active.slots;
+        let a = t.code.at[177].active;
+        let b = t.code.at[208].active;
+        let m = b.slots;
+        &&& b.vm.frame.pc == 208 && m.len() == 16 && m[2] == l[2]
+        &&& m[4] == t.code.at[108].active.slots[4] && m[14] == l[14]
+        &&& m[15] == m[9] && m[15].value == first_one(m[2].value)
+        &&& slot_set(m[0].value,13) && (m[15].value > 1 ==> slot_set(m[0].value,12))
+        &&& m == a.slots.update(15,a.slots[9]) && a.vm.fuel == b.vm.fuel+21
+    }),
+{
+    reveal(trial_dispatch_code);
+    reveal(last_code);
+    reveal(GeneralPrefix::ordinary_middle_steps);
+    reveal(GeneralPrefix::ordinary_reduce_steps);
+    reveal(GeneralPrefix::ordinary_head_steps);
+    reveal(GeneralPrefix::reduction);
+    t.init(r,fs,hard);
+    t.guard(r,fs,hard,neg);
+    assert(t.visits[0].at[74] == t.code.at[74]);
+    t.reduce(fs,hard,0,12);
+    t.finish(r,fs,hard,slots,neg);
+    let e = r.entered.active.slots;
+    let m = t.code.at[119].active.slots;
+    let s = e[0].value;
+    let b = e[2].value;
+    assert(m[0].value == seeded(s,b) && m[2] == e[2] && m[14] == e[14]);
+    assert(m[9].value == first_one(b) && m[10].value == b.wrapping_add(m[9].value));
+    assert(first_one(b) > 1 ==> slot_set(seeded(s,b),12)) by (bit_vector);
+    t.gap_result(r,fs,hard,slots,neg,12);
+    t.select_route(r,fs,hard);
+    assert(!t.code.trial_start_taken(180) && !t.code.trial_start_taken(191));
+}
+
+/// Reattach the middle contracts to the expanded PC table and the final accumulator.
+#[verifier::spinoff_prover]
+proof fn ordinary_general_close_grouped(fs: Seq<Function>, r: TrialDispatch,
+    hard: usize, slots: usize, neg: usize, middle: GeneralPrefix, t: GeneralPrefix)
+    requires middle.ordinary_middle_steps(r,fs,hard,slots,neg), t.group_steps(r,fs,hard,slots,neg),
+        middle.code.at.len() >= 209 && middle.code.ready.len() >= 208,
+        t.code.at.len() >= 209 && t.code.ready.len() >= 208,
+        t.code.at.take(209) == middle.code.at.take(209),
+        t.code.ready.take(208) == middle.code.ready.take(208),
+        t.neg == middle.neg && t.visits == middle.visits
+            && t.outside == middle.outside && t.broken == middle.broken,
+    ensures t.steps(r,fs,hard,slots,neg), t.code.at[208] == middle.code.at[208],
+{
+    reveal(GeneralPrefix::ordinary_middle_steps);
+    let c = t.code;
+    let saved = GeneralPrefix {ones:middle.ones,..t};
+    assert forall |p: int| 0 <= p <= 208 implies (#[trigger] c.at[p]) == middle.code.at[p] by {
+        assert(c.at.take(209)[p] == c.at[p]);
+        assert(middle.code.at.take(209)[p] == middle.code.at[p]);
+    }
+    assert forall |p: int| 0 <= p < 208 implies (#[trigger] c.ready[p]) == middle.code.ready[p] by {
+        assert(c.ready.take(208)[p] == c.ready[p]);
+        assert(middle.code.ready.take(208)[p] == middle.code.ready[p]);
+    }
+    assert(saved.code == c);
+    ordinary_general_middle_keep_gap(fs,r,hard,slots,neg,middle,saved);
+    ordinary_general_middle_keep_reduce(fs,r,hard,neg,saved,t,false);
+    ordinary_general_middle_keep_edges(fs,hard,middle.code,c,208);
+    reveal(SumPart::steps);
+    assert(c.steps(fs,hard,177,180) && c.steps(fs,hard,184,191)) by {
+        reveal(GeneralPrefix::select_steps);
+    }
+    assert(!c.trial_start_taken(180) && !c.trial_start_taken(191));
+    assert(t.select_steps(r,fs,hard)) by { reveal(GeneralPrefix::select_steps); }
+    reveal(GeneralPrefix::ordinary_reduce_steps);
+    reveal(GeneralPrefix::ordinary_head_steps);
+    reveal(GeneralPrefix::exit_steps);
+    reveal(GeneralPrefix::gap_steps);
+    assert(!c.trial_start_taken(111) && !t.gap_return() && t.grouped());
+    assert(t.exit_steps(r,fs,hard,slots) && t.gap_steps(r,fs,hard,slots,neg));
+    assert(t.steps(r,fs,hard,slots,neg)) by { reveal(GeneralPrefix::steps); }
+}
+
+/// Consume the grouped entry, bind the selected clock_ones, and close the original steps.
+#[verifier::spinoff_prover]
+proof fn ordinary_general_grouped_complete(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    r: TrialDispatch, visit: LongTrialVisit, root: int, first: int, finish: int,
+    hard: usize, slots: usize, neg: usize, middle: GeneralPrefix) -> (t: GeneralPrefix)
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        visit.on_path(fs,path.v,root,finish,r), visit.call+1 <= first < visit.back-1,
+        group_code(fs,hard,neg,accum_id(fs,slots)), accum_code(fs,slots,neg), neg_code(fs,neg),
+        middle.ordinary_middle_steps(r,fs,hard,slots,neg),
+        middle.code.at.len() == 209 && middle.code.ready.len() == 209,
+        middle.code.at[208] == path.v[first],
+        path.v[first].active.id == hard && path.v[first].active.vm.frame.pc == 208,
+        path.v[first].callers == r.entered.callers && r.exit.callers == r.entered.callers,
+    ensures t.steps(r,fs,hard,slots,neg), t.code.at[208] == path.v[first],
+        path.v[visit.back-1] == r.exit && r.exit.resume(fs,path.v[visit.back]),
+{
+    let v = path.v;
+    let (pc,call,back,prepared) = grouped_scan::ordinary_grouped_outer_prepare(
+        fs,bytes,path,r,visit,root,first,finish,hard,slots,neg,middle);
+    let (resume,ones) = super::leaf_clock_hard::ordinary_clock_ones_call_at(
+        fs,bytes,path,call,back,slots,neg);
+    assert(resume == back) by {
+        assert(RowTrace::ordinary_shallower(v,call+1).index_of_first(true) == Some(resume-call-1));
+        assert(RowTrace::ordinary_shallower(v,call+1).index_of_first(true) == Some(back-call-1));
+    }
+    let t = grouped_scan::ordinary_grouped_outer_finish(
+        fs,v,r,hard,slots,neg,pc,call,back,prepared,ones);
+    ordinary_general_close_grouped(fs,r,hard,slots,neg,middle,t);
+    t
+}
+
+/// Normal hard arm of the same trial PC156 visit. The three existing prefix
+/// producers own their early exits, and only PC208 enters the grouped proof.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_general_prefix_complete(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    r: TrialDispatch, visit: LongTrialVisit, root: int, finish: int,
+    trial: usize, hard: usize, slots: usize, neg: usize, seed: GeneralPrefix)
+    -> (out: (int, GeneralPrefix))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        visit.on_path(fs,path.v,root,finish,r),
+        trial_dispatch_code(fs,trial,slots,hard), called_at(fs,trial,5) == neg,
+        neg_code(fs,neg), accum_code(fs,slots,neg),
+        r.code.at[156].active.id == trial,
+        r.entered.active.id == hard && r.exit.callers == r.entered.callers,
+        r.entered.active.slots[0].value != 61184 && r.entered.active.slots[0].value != 32512,
+    ensures ({
+        let (exit,t) = out;
+        &&& visit.call+1 < exit && exit == visit.back-1
+        &&& path.v[exit] == r.exit && r.exit.resume(fs,path.v[visit.back])
+        &&& t.steps(r,fs,hard,slots,neg)
+    }),
+{
+    reveal(trial_dispatch_code);
+    let limit = visit.back-1;
+    let (q74,head) = ordinary_general_prefix_head(
+        fs,bytes,path,r,visit,root,finish,hard,slots,neg,seed);
+    if q74 == limit {
+        return (q74,head);
+    }
+    let (_,next,_,reduced) = ordinary_general_prefix_reduce(
+        fs,bytes,path,r,visit,root,q74,finish,hard,neg,head);
+    let (next,middle) = ordinary_general_prefix_middle(
+        fs,bytes,path,r,visit,root,next,finish,trial,hard,slots,neg,reduced);
+    if next == limit {
+        return (next,middle);
+    }
+    let t = ordinary_general_grouped_complete(
+        fs,bytes,path,r,visit,root,next,finish,hard,slots,neg,middle);
+    (limit,t)
+}
+
 // Only these three columns are collected after the count-based presets.
 spec fn tracked(slot:u64) -> bool {slot == 12 || slot == 13 || slot == 15}
 
@@ -71847,6 +73458,1283 @@ impl GeneralPrefix {
 mod grouped_scan {
 use super::*;
 verus! {
+
+// GeneralPrefix grouped visits and final accumulator dispatch.
+use super::super::leaf_clock_hard::{
+    LongTrialVisit, ordinary_proper_scalar_run, ordinary_short_child_not,
+    ordinary_short_ones_copy_steps, ordinary_short_shifted_line,
+};
+
+spec fn ordinary_grouped_scalar_kind(k: Kind) -> bool {
+    matches!(k, Kind::Local(_) | Kind::Op(0..=11))
+}
+
+/// Each interval is in the checked hard PC table.
+spec fn ordinary_grouped_scalar_table(lo: int, hi: int) -> bool
+    decreases hi-lo,
+{
+    if lo < hi {
+        ordinary_grouped_scalar_kind(HARD_GROUP@[lo-208]) && ordinary_grouped_scalar_table(lo+1,hi)
+    } else {
+        true
+    }
+}
+
+proof fn ordinary_grouped_scalar_at(lo: int, hi: int, pc: int)
+    requires 208 <= lo <= pc < hi <= 385, ordinary_grouped_scalar_table(lo,hi),
+    ensures ordinary_grouped_scalar_kind(HARD_GROUP@[pc-208]),
+    decreases pc-lo,
+{
+    if lo < pc {
+        ordinary_grouped_scalar_at(lo+1,hi,pc);
+    }
+}
+
+/// The guarded blocks have no call sites. The exits are scalar continuations.
+#[verifier::spinoff_prover]
+proof fn ordinary_grouped_phase_code(fs: Seq<Function>, id: usize, neg: usize, ones: usize, f: int)
+    requires group_code(fs,id,neg,ones), 0 <= f <= 2,
+    ensures id < fs.len(), fs[id as int].code@.len() == 386,
+        ({
+            let h = head(f);
+            let e = exit_pc(f);
+            let c = fs[id as int].code@;
+            &&& 208 <= h && h+7 < e-1 < e < c.len()
+            &&& c[h].kind == Kind::Loop
+            &&& c[h+4].kind == Kind::If((h+7) as usize)
+            &&& c[h+5].kind == Kind::Break(e as usize)
+            &&& c[e-1].kind == Kind::End(Some(h as usize))
+            &&& c[e].kind is Local
+        }),
+        forall |pc: int| {
+            let h = head(f);
+            let e = exit_pc(f);
+            (h+1 <= pc < h+4 || h+7 <= pc < e-1)
+                ==> ordinary_grouped_scalar_kind((#[trigger] fs[id as int].code@[pc]).kind)
+        },
+{
+    reveal(group_code);
+    reveal(group_kind);
+    let h = head(f);
+    let e = exit_pc(f);
+    let c = fs[id as int].code@;
+    if f == 0 {
+        assert(HARD_GROUP@[217-208] == Kind::Loop && HARD_GROUP@[221-208] == Kind::If(224)
+            && HARD_GROUP@[222-208] == Kind::Break(247) && HARD_GROUP@[246-208] == Kind::End(Some(217))
+            && HARD_GROUP@[247-208] == Kind::Local(Local::Get(4))) by(compute);
+        assert(ordinary_grouped_scalar_table(218,221) && ordinary_grouped_scalar_table(224,246)) by(compute);
+    } else if f == 1 {
+        assert(HARD_GROUP@[278-208] == Kind::Loop && HARD_GROUP@[282-208] == Kind::If(285)
+            && HARD_GROUP@[283-208] == Kind::Break(306) && HARD_GROUP@[305-208] == Kind::End(Some(278))
+            && HARD_GROUP@[306-208] == Kind::Local(Local::Get(7))) by(compute);
+        assert(ordinary_grouped_scalar_table(279,282) && ordinary_grouped_scalar_table(285,305)) by(compute);
+    } else {
+        assert(HARD_GROUP@[336-208] == Kind::Loop && HARD_GROUP@[340-208] == Kind::If(343)
+            && HARD_GROUP@[341-208] == Kind::Break(364) && HARD_GROUP@[363-208] == Kind::End(Some(336))
+            && HARD_GROUP@[364-208] == Kind::Local(Local::Get(14))) by(compute);
+        assert(ordinary_grouped_scalar_table(337,340) && ordinary_grouped_scalar_table(343,363)) by(compute);
+    }
+    assert(c[h].kind == HARD_GROUP@[h-208] && c[h+4].kind == HARD_GROUP@[h+4-208]);
+    assert(c[h+5].kind == HARD_GROUP@[h+5-208] && c[e-1].kind == HARD_GROUP@[e-1-208]);
+    assert(c[e].kind == HARD_GROUP@[e-208]);
+    assert forall |pc: int| h+1 <= pc < h+4 || h+7 <= pc < e-1 implies
+        ordinary_grouped_scalar_kind((#[trigger] c[pc]).kind) by {
+        if pc < h+4 {
+            ordinary_grouped_scalar_at(h+1,h+4,pc);
+        } else {
+            ordinary_grouped_scalar_at(h+7,e-1,pc);
+        }
+        assert(pc != 255 && pc != 261 && pc != 324 && pc != 384);
+        assert(c[pc].kind == HARD_GROUP@[pc-208]);
+    }
+}
+
+#[verifier::opaque]
+spec fn ordinary_grouped_visit_on_path(fs: Seq<Function>, v: Seq<RowPoint>, id: usize,
+    f: int, start: int, next: int, part: SumPart, stop: bool) -> bool
+{
+    let h = head(f);
+    let e = exit_pc(f);
+    &&& v[start].active.vm.frame.pc == h && part.at[h] == v[start]
+    &&& part.at[h+4] == v[start+4] && part.trial_start_taken(h+4) == stop
+    &&& next == start + if stop {6int} else {e-h-2}
+    &&& v[next].active.vm.frame.pc == if stop {e} else {h}
+    &&& if stop {part.at[h+5] == v[start+5]} else {part.at[e-1] == v[next-1]}
+    &&& v[start].active.id == id && v[next].active.id == id
+    &&& v[next].callers == v[start].callers && v[next].heaps == v[start].heaps
+    &&& part.visit_steps(fs,id,f,v[next],stop)
+}
+
+/// Project a single actual visit. Its successor is a back edge or the first Break target.
+#[verifier::spinoff_prover]
+proof fn ordinary_grouped_visit(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize, ones: usize, f: int)
+    -> (out: (int, SumPart, bool))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        group_code(fs,id,neg,ones), 0 <= f <= 2,
+        0 <= first <= limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        path.v[first].active.id == id && path.v[first].active.vm.frame.pc == head(f),
+    ensures ({
+        let (next,part,stop) = out;
+        &&& first < next < limit
+        &&& ordinary_grouped_visit_on_path(fs,path.v,id,f,first,next,part,stop)
+    }),
+{
+    ordinary_grouped_phase_code(fs,id,neg,ones,f);
+    let v = path.v;
+    let h = head(f);
+    let e = exit_pc(f);
+    let a = v[first];
+    assert(a.active.kind(fs) == Kind::Loop);
+    RowTrace::parse_recover_line_control(fs,bytes,v,first,limit);
+    assert(v[first+1].active.vm.frame.pc == h+1 && string_dispatch(fs,id,a,v[first+1]));
+    ordinary_proper_scalar_run(fs,bytes,path,first+1,limit,id,h+1,h+4);
+
+    let test = first+4;
+    let arm = test+1;
+    assert(v[test].active.kind(fs) == Kind::If((h+7) as usize));
+    RowTrace::parse_recover_line_control(fs,bytes,v,test,limit);
+    assert(v[test].active.vm.stack.len() > 0 && string_dispatch(fs,id,v[test],v[arm]));
+    let stop = v[test].active.vm.stack.last().value != 0;
+    let next = if stop {
+        assert(v[arm].active.vm.frame.pc == h+5 && v[arm].active.kind(fs) == Kind::Break(e as usize));
+        RowTrace::parse_recover_line_control(fs,bytes,v,arm,limit);
+        assert(v[arm+1].active.vm.frame.pc == e && string_dispatch(fs,id,v[arm],v[arm+1]));
+        assert(v[arm+1].active.kind(fs) is Local);
+        assert(arm+1 < limit);
+        arm+1
+    } else {
+        assert(v[arm].active.vm.frame.pc == h+7);
+        ordinary_proper_scalar_run(fs,bytes,path,arm,limit,id,h+7,e-1);
+        let edge = arm+(e-1)-(h+7);
+        assert(v[edge].active.kind(fs) == Kind::End(Some(h as usize)));
+        RowTrace::parse_recover_line_control(fs,bytes,v,edge,limit);
+        assert(v[edge+1].active.vm.frame.pc == h && string_dispatch(fs,id,v[edge],v[edge+1]));
+        assert(v[edge+1].active.kind(fs) == Kind::Loop);
+        assert(edge+1 < limit);
+        edge+1
+    };
+    assert(v[next].active.id == id && v[next].callers == a.callers && v[next].heaps == a.heaps);
+
+    let at = Seq::new(e as nat, |pc: int| {
+        if h <= pc <= h+4 {v[first+pc-h]}
+        else if stop && pc == h+5 {v[arm]}
+        else if !stop && h+7 <= pc < e {v[arm+pc-(h+7)]}
+        else {a}
+    });
+    let part = SumPart {at, ready: Seq::new(e as nat, |pc: int| at[pc].active.vm)};
+    ordinary_short_shifted_line(fs,v,part,first+1,id,h+1,h+4);
+    assert(part.trial_start_taken(h+4) == stop && part.trial_start_if(fs,id,h+4,h+7));
+    if stop {
+        assert(string_dispatch(fs,id,at[h+5],v[next]));
+    } else {
+        ordinary_short_shifted_line(fs,v,part,arm,id,h+7,e-1);
+        assert(string_dispatch(fs,id,at[e-1],v[next]));
+    }
+    reveal(SumPart::visit_steps);
+    reveal(ordinary_grouped_visit_on_path);
+    assert(part.visit_steps(fs,id,f,v[next],stop));
+    (next,part,stop)
+}
+
+
+spec fn ordinary_grouped_visit_indexed(fs: Seq<Function>, v: Seq<RowPoint>, id: usize,
+    f: int, first: int, next: int, parts: Seq<SumPart>, indices: Seq<int>, j: int) -> bool
+{
+    let start = indices[j];
+    let end = indices[j+1];
+    &&& first <= start < end <= next
+    &&& ordinary_grouped_visit_on_path(fs,v,id,f,start,end,parts[j],j+1 == parts.len())
+}
+
+#[verifier::opaque]
+spec fn ordinary_grouped_visits_on_path(fs: Seq<Function>, v: Seq<RowPoint>, id: usize,
+    f: int, first: int, next: int, parts: Seq<SumPart>, indices: Seq<int>) -> bool
+{
+    &&& parts.len() > 0 && indices.len() == parts.len()+1
+    &&& indices[0] == first && indices[parts.len() as int] == next
+    &&& forall |j: int| 0 <= j < parts.len() ==>
+        #[trigger] ordinary_grouped_visit_indexed(fs,v,id,f,first,next,parts,indices,j)
+}
+
+/// Follow actual back edges until the selected phase breaks.
+#[verifier::spinoff_prover]
+proof fn ordinary_grouped_loop_path(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize, ones: usize, f: int)
+    -> (out: (int, Seq<SumPart>, Seq<int>))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        group_code(fs,id,neg,ones), 0 <= f <= 2,
+        0 <= first <= limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        path.v[first].active.id == id && path.v[first].active.vm.frame.pc == head(f),
+    ensures ({
+        let (next,parts,indices) = out;
+        let v = path.v;
+        &&& first < next < limit
+        &&& ordinary_grouped_visits_on_path(fs,v,id,f,first,next,parts,indices)
+        &&& v[next].active.id == id && v[next].active.vm.frame.pc == exit_pc(f)
+        &&& v[next].callers == v[first].callers && v[next].heaps == v[first].heaps
+    }),
+    decreases limit-first,
+{
+    let v = path.v;
+    let (after,part,stop) = ordinary_grouped_visit(fs,bytes,path,first,limit,id,neg,ones,f);
+    reveal(ordinary_grouped_visits_on_path);
+    assert(v[after].active.id == id
+        && v[after].active.vm.frame.pc == (if stop {exit_pc(f)} else {head(f)})
+        && v[after].callers == v[first].callers && v[after].heaps == v[first].heaps) by {
+        reveal(ordinary_grouped_visit_on_path);
+    }
+
+    if stop {
+        let parts = seq![part];
+        let indices = seq![first,after];
+        assert(parts.len() == 1 && indices.len() == 2);
+        assert(indices[0] == first && indices[parts.len() as int] == after);
+        assert forall |j: int| 0 <= j < parts.len() implies
+            #[trigger] ordinary_grouped_visit_indexed(fs,v,id,f,first,after,parts,indices,j) by {
+            assert(j == 0);
+            assert(parts[j] == part && indices[j] == first && indices[j+1] == after);
+            assert(ordinary_grouped_visit_on_path(fs,v,id,f,first,after,part,true));
+        }
+        assert(ordinary_grouped_visits_on_path(fs,v,id,f,first,after,parts,indices));
+        return (after,parts,indices);
+    }
+
+    let (next,rest,rest_indices) = ordinary_grouped_loop_path(fs,bytes,path,after,limit,id,neg,ones,f);
+    let parts = seq![part] + rest;
+    let indices = seq![first] + rest_indices;
+    let n = rest.len() as int;
+    assert(n > 0 && rest_indices.len() == n+1);
+    assert(rest_indices[0] == after && rest_indices[n] == next);
+    assert(parts.len() == n+1 && indices.len() == n+2);
+    assert(indices[0] == first && indices[n+1] == rest_indices[n]);
+    assert(indices[parts.len() as int] == next);
+
+    assert forall |j: int| 0 <= j < parts.len() implies
+        #[trigger] ordinary_grouped_visit_indexed(fs,v,id,f,first,next,parts,indices,j) by {
+        if j == 0 {
+            assert(parts[0] == part && indices[0] == first && indices[1] == after);
+            assert(j+1 < parts.len() && first < after < next);
+            assert(ordinary_grouped_visit_on_path(fs,v,id,f,first,after,part,false));
+        } else {
+            let k = j-1;
+            assert(0 <= k < n && k+1 < rest_indices.len());
+            assert(ordinary_grouped_visit_indexed(fs,v,id,f,after,next,rest,rest_indices,k));
+            assert(parts[j] == rest[k]);
+            assert(indices[j] == rest_indices[k] && indices[j+1] == rest_indices[k+1]);
+            assert(first < after <= rest_indices[k] < rest_indices[k+1] <= next);
+            assert((j+1 == parts.len()) == (k+1 == rest.len()));
+            assert(ordinary_grouped_visit_on_path(
+                fs,v,id,f,rest_indices[k],rest_indices[k+1],rest[k],k+1 == rest.len()));
+        }
+    }
+    assert(ordinary_grouped_visits_on_path(fs,v,id,f,first,next,parts,indices));
+    (next,parts,indices)
+}
+
+/// Supply exactly the original phase certificate used by wide_steps, paired_steps, or group_steps.
+#[verifier::spinoff_prover]
+proof fn ordinary_grouped_bind_visits(fs: Seq<Function>, v: Seq<RowPoint>, id: usize, f: int,
+    first: int, next: int, parts: Seq<SumPart>, indices: Seq<int>)
+    requires ordinary_grouped_visits_on_path(fs,v,id,f,first,next,parts,indices),
+    ensures visits(parts,fs,id,f,v[first],v[next]),
+{
+    reveal(ordinary_grouped_visits_on_path);
+    reveal(ordinary_grouped_visit_on_path);
+    reveal(visits);
+    let h = head(f);
+    assert(ordinary_grouped_visit_indexed(fs,v,id,f,first,next,parts,indices,0));
+    assert(parts[0].at[h] == v[first]);
+    assert forall |j: int| 0 <= j < parts.len() implies {
+        let stop = j+1 == parts.len();
+        let out = if stop {v[next]} else {parts[j+1].at[h]};
+        (#[trigger] parts[j]).visit_steps(fs,id,f,out,stop)
+    } by {
+        let stop = j+1 == parts.len();
+        let end = indices[j+1];
+        assert(ordinary_grouped_visit_indexed(fs,v,id,f,first,next,parts,indices,j));
+        assert(parts[j].visit_steps(fs,id,f,v[end],stop));
+        if stop {
+            assert(end == next);
+        } else {
+            assert(0 <= j+1 < parts.len());
+            assert(ordinary_grouped_visit_indexed(fs,v,id,f,first,next,parts,indices,j+1));
+            assert(parts[j+1].at[h] == v[end]);
+        }
+    }
+    assert(visits(parts,fs,id,f,v[first],v[next]));
+}
+
+/// Consume the actual head of one reached phase in the original hard visit.
+#[verifier::spinoff_prover]
+proof fn ordinary_grouped_loop(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    r: TrialDispatch, visit: LongTrialVisit, root: int, first: int, finish: int,
+    id: usize, neg: usize, ones: usize, f: int) -> (out: (int, Seq<SumPart>, Seq<int>))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        visit.on_path(fs,path.v,root,finish,r), visit.call+1 <= first < visit.back,
+        group_code(fs,id,neg,ones), 0 <= f <= 2,
+        path.v[first].active.id == id && path.v[first].active.vm.frame.pc == head(f),
+        path.v[first].callers == r.entered.callers,
+    ensures ({
+        let (next,parts,indices) = out;
+        let v = path.v;
+        &&& first < next < visit.back-1
+        &&& visits(parts,fs,id,f,v[first],v[next])
+        &&& ordinary_grouped_visits_on_path(fs,v,id,f,first,next,parts,indices)
+        &&& v[next].active.id == id && v[next].active.vm.frame.pc == exit_pc(f)
+        &&& v[next].callers == r.entered.callers && v[next].heaps == v[first].heaps
+    }),
+{
+    let v = path.v;
+    let limit = visit.back-1;
+    let kind = v[limit].active.kind(fs);
+    assert(v[limit].resume(fs,v[visit.back]));
+    assert(matches!(kind, Kind::Return | Kind::Finish));
+    let (next,parts,indices) = ordinary_grouped_loop_path(fs,bytes,path,first,limit,id,neg,ones,f);
+    ordinary_grouped_bind_visits(fs,v,id,f,first,next,parts,indices);
+    (next,parts,indices)
+}
+
+
+/// The three selected sites load the same four complete replay words.
+#[verifier::spinoff_prover]
+proof fn ordinary_grouped_return_code(fs: Seq<Function>, id: usize, neg: usize, ones: usize, pc: int)
+    requires group_code(fs,id,neg,ones), pc == 255 || pc == 324 || pc == 384,
+    ensures id < fs.len(), fs[id as int].code@.len() == 386,
+        ({
+            let c = fs[id as int].code@;
+            &&& c[pc-4].kind == Kind::Local(Local::Get(0))
+            &&& c[pc-3].kind == Kind::Local(Local::Get(2))
+            &&& c[pc-2].kind == Kind::Local(Local::Get(7))
+            &&& c[pc-1].kind == Kind::Local(Local::Get(8))
+            &&& c[pc].kind == Kind::Call(ones)
+            &&& c[pc+1].kind == if pc == 384 {Kind::Finish} else {Kind::Return}
+        }),
+        forall |p: int| pc-4 <= p < pc ==>
+            ordinary_grouped_scalar_kind((#[trigger] fs[id as int].code@[p]).kind),
+{
+    reveal(group_code);
+    reveal(group_kind);
+    let loads = seq![
+        Kind::Local(Local::Get(0)), Kind::Local(Local::Get(2)),
+        Kind::Local(Local::Get(7)), Kind::Local(Local::Get(8)),
+    ];
+    assert(HARD_GROUP@.subrange(251-208,255-208) == loads
+        && HARD_GROUP@.subrange(320-208,324-208) == loads
+        && HARD_GROUP@.subrange(380-208,384-208) == loads) by(compute);
+    assert(HARD_GROUP@[256-208] == Kind::Return && HARD_GROUP@[325-208] == Kind::Return) by(compute);
+    let c = fs[id as int].code@;
+    assert forall |p: int| pc-4 <= p < pc implies
+        ordinary_grouped_scalar_kind((#[trigger] c[p]).kind) by {
+        assert(p != 255 && p != 261 && p != 324 && p != 384);
+        assert(c[p].kind == loads[p-(pc-4)]);
+    }
+}
+
+#[verifier::opaque]
+spec fn ordinary_grouped_ones_on_path(fs: Seq<Function>, v: Seq<RowPoint>, id: usize, ones: usize,
+    pc: int, call: int, back: int) -> bool
+{
+    let a = v[call];
+    let e = v[call+1];
+    let x = v[back-1];
+    let b = v[back];
+    &&& 0 <= call && call+1 < back < v.len()
+    &&& a.active.id == id && a.active.vm.frame.pc == pc
+    &&& a.call(fs,e) && e.active.id == ones && e.active.vm.frame.pc == 0
+    &&& e.callers == a.callers.push(a.active) && x.callers == e.callers
+    &&& x.active.id == ones && x.resume(fs,b)
+    &&& b.active.id == id && b.active.vm.frame.pc == pc+1 && b.callers == a.callers
+    &&& RowTrace::ordinary_shallower(v,call+1).index_of_first(true) == Some(back-call-1)
+}
+
+/// Recover the selected clock_ones call and its first resume in the original hard frame.
+#[verifier::spinoff_prover]
+proof fn ordinary_grouped_first_return(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    r: TrialDispatch, visit: LongTrialVisit, root: int, first: int, finish: int,
+    id: usize, neg: usize, ones: usize, pc: int) -> (out: (int, SumPart))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        visit.on_path(fs,path.v,root,finish,r), visit.call+1 <= first < visit.back,
+        group_code(fs,id,neg,ones), pc == 255 || pc == 324 || pc == 384,
+        path.v[first].active.id == id && path.v[first].active.vm.frame.pc == pc-4,
+        path.v[first].callers == r.entered.callers && r.exit.callers == r.entered.callers,
+    ensures ({
+        let (back,code) = out;
+        let v = path.v;
+        let call = first+4;
+        &&& call+1 < back && back == visit.back-1 && v[back] == r.exit
+        &&& code.at.len() == 386 && code.ready.len() == 386
+        &&& code.at[pc-4] == v[first] && code.at[pc] == v[call] && code.at[pc+1] == r.exit
+        &&& code.steps(fs,id,pc-4,pc)
+        &&& ordinary_grouped_ones_on_path(fs,v,id,ones,pc,call,back)
+        &&& v[call].active.id == id && v[call].active.vm.frame.pc == pc
+        &&& v[call].call(fs,v[call+1]) && v[call+1].active.id == ones
+        &&& v[back-1].active.id == ones && v[back-1].resume(fs,r.exit)
+        &&& v[back-1].callers == v[call+1].callers
+        &&& RowTrace::ordinary_shallower(v,call+1).index_of_first(true) == Some(back-call-1)
+        &&& v[back].active.id == id && v[back].active.vm.frame.pc == pc+1
+        &&& v[back].active.kind(fs) == if pc == 384 {Kind::Finish} else {Kind::Return}
+        &&& v[back].resume(fs,v[visit.back])
+    }),
+{
+    ordinary_grouped_return_code(fs,id,neg,ones,pc);
+    let v = path.v;
+    let limit = visit.back-1;
+    let limit_kind = v[limit].active.kind(fs);
+    assert(v[limit].resume(fs,v[visit.back]));
+    assert(matches!(limit_kind, Kind::Return | Kind::Finish));
+
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,id,pc-4,pc);
+    let call = first+4;
+    assert(v[call].active.kind(fs) == Kind::Call(ones) && call < limit);
+    assert(v[call].callers == v[limit].callers);
+    let back = RowTrace::ordinary_walk_call_return(fs,bytes,v,call,limit);
+    assert(v[back].active.vm.frame.pc == pc+1);
+    let kind = v[back].active.kind(fs);
+    assert(kind == if pc == 384 {Kind::Finish} else {Kind::Return});
+    RowTrace::ordinary_first_shallow(fs,bytes,v,visit.call+1);
+    if back < limit {
+        assert(v[back].callers.len() == v[visit.call+1].callers.len());
+        assert(!matches!(kind, Kind::Return | Kind::Finish));
+        assert(false);
+    }
+    assert(back == limit && v[back] == r.exit);
+
+    let child_exit = back-1;
+    assert(v[child_exit].active.linked(fs,v[child_exit].callers,v[0].active)) by {
+        vm_project(fs,bytes,v,child_exit as nat);
+        vm_trace(fs,v,child_exit as nat).nested_progress(fs,bytes,child_exit as nat);
+    }
+    assert(v[child_exit].callers.last() == v[call].active);
+    assert(v[child_exit].active.id == ones);
+
+    let at = Seq::new(386, |p: int| {
+        if pc-4 <= p <= pc {v[first+p-(pc-4)]}
+        else if p == pc+1 {v[back]}
+        else {v[first]}
+    });
+    let code = SumPart {at, ready: Seq::new(386, |p: int| at[p].active.vm)};
+    ordinary_short_shifted_line(fs,v,code,first,id,pc-4,pc);
+    reveal(ordinary_grouped_ones_on_path);
+    assert(ordinary_grouped_ones_on_path(fs,v,id,ones,pc,call,back));
+    (back,code)
+}
+
+/// The selected call portion of the original group_steps.
+spec fn ordinary_grouped_ones_steps(r: TrialDispatch, fs: Seq<Function>, id: usize, slots: usize,
+    pc: int, code: SumPart, child: SumPart) -> bool
+{
+    let t = accum_id(fs,slots);
+    let z = code.at;
+    let y = child.at;
+    &&& code.steps(fs,id,pc-4,pc) && z[pc].call(fs,y[0]) && y[0].active.id == t
+    &&& child.ones_steps(fs,t) && y[32].active.id == t
+    &&& y[32].callers == y[0].callers && y[32].heaps == y[0].heaps
+    &&& y[32].resume(fs,z[pc+1]) && r.exit == z[pc+1]
+}
+
+/// Bind the common clock_ones producer to the observed call and its first exit.
+proof fn ordinary_grouped_bind_ones(r: TrialDispatch, fs: Seq<Function>, v: Seq<RowPoint>,
+    id: usize, slots: usize, pc: int, call: int, back: int, code: SumPart, child: SumPart)
+    requires ordinary_grouped_ones_on_path(fs,v,id,accum_id(fs,slots),pc,call,back),
+        r.exit == v[back] && code.at[pc] == v[call] && code.at[pc+1] == v[back],
+        code.steps(fs,id,pc-4,pc), child.ones_steps(fs,accum_id(fs,slots)),
+        child.at[0] == v[call+1] && child.at[32] == v[back-1],
+        child.at[32].heaps == child.at[0].heaps,
+    ensures ordinary_grouped_ones_steps(r,fs,id,slots,pc,code,child),
+{
+    reveal(ordinary_grouped_ones_on_path);
+}
+
+spec fn ordinary_grouped_outer_start(fs: Seq<Function>, path: DrivePath,
+    r: TrialDispatch, visit: LongTrialVisit, root: int, first: int, finish: int, id: usize, pc: int) -> bool
+{
+    let v = path.v;
+    &&& visit.on_path(fs,v,root,finish,r) && visit.call+1 <= first < visit.back
+    &&& v[first].active.id == id && v[first].active.vm.frame.pc == pc
+    &&& v[first].callers == r.entered.callers && r.exit.callers == r.entered.callers
+}
+
+spec fn ordinary_grouped_outer_scalars(p: int) -> bool {
+    208 <= p < 213 || 214 <= p < 216 || 247 <= p < 250 || 258 <= p < 261
+        || 263 <= p < 268 || 269 <= p < 271 || 272 <= p < 278
+        || 306 <= p < 319 || 328 <= p < 336 || 364 <= p < 380
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_grouped_outer_code(fs: Seq<Function>, id: usize, neg: usize, ones: usize)
+    requires group_code(fs,id,neg,ones),
+    ensures id < fs.len(), fs[id as int].code@.len() == 386,
+        ({
+            let c = fs[id as int].code@;
+            &&& c[213].kind == Kind::If(217) && c[216].kind == Kind::End(None)
+            &&& c[217].kind == Kind::Loop && c[250].kind == Kind::If(258)
+            &&& c[261].kind == Kind::Call(neg) && c[262].kind == Kind::If(328)
+            &&& c[268].kind == Kind::If(272) && c[271].kind == Kind::End(None)
+            &&& c[278].kind == Kind::Loop && c[319].kind == Kind::If(327)
+            &&& c[327].kind == Kind::End(None) && c[336].kind == Kind::Loop
+        }),
+        forall |p: int| ordinary_grouped_outer_scalars(p) ==>
+            ordinary_grouped_scalar_kind((#[trigger] fs[id as int].code@[p]).kind),
+{
+    reveal(group_code);
+    reveal(group_kind);
+    assert(HARD_GROUP@[213-208] == Kind::If(217) && HARD_GROUP@[216-208] == Kind::End(None)
+        && HARD_GROUP@[217-208] == Kind::Loop && HARD_GROUP@[250-208] == Kind::If(258)
+        && HARD_GROUP@[262-208] == Kind::If(328) && HARD_GROUP@[268-208] == Kind::If(272)
+        && HARD_GROUP@[271-208] == Kind::End(None) && HARD_GROUP@[278-208] == Kind::Loop
+        && HARD_GROUP@[319-208] == Kind::If(327) && HARD_GROUP@[327-208] == Kind::End(None)
+        && HARD_GROUP@[336-208] == Kind::Loop) by(compute);
+    assert(ordinary_grouped_scalar_table(208,213) && ordinary_grouped_scalar_table(214,216)
+        && ordinary_grouped_scalar_table(247,250) && ordinary_grouped_scalar_table(258,261)
+        && ordinary_grouped_scalar_table(263,268) && ordinary_grouped_scalar_table(269,271)
+        && ordinary_grouped_scalar_table(272,278) && ordinary_grouped_scalar_table(306,319)
+        && ordinary_grouped_scalar_table(328,336) && ordinary_grouped_scalar_table(364,380)) by(compute);
+    let c = fs[id as int].code@;
+    assert forall |p: int| ordinary_grouped_outer_scalars(p) implies
+        ordinary_grouped_scalar_kind((#[trigger] c[p]).kind) by {
+        let (lo,hi) = if p < 214 {(208int,213int)} else if p < 247 {(214int,216int)}
+            else if p < 258 {(247int,250int)} else if p < 263 {(258int,261int)}
+            else if p < 269 {(263int,268int)} else if p < 272 {(269int,271int)}
+            else if p < 306 {(272int,278int)} else if p < 328 {(306int,319int)}
+            else if p < 364 {(328int,336int)} else {(364int,380int)};
+        ordinary_grouped_scalar_at(lo,hi,p);
+        assert(c[p].kind == HARD_GROUP@[p-208]);
+    }
+}
+
+proof fn ordinary_grouped_outer_if(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    test: int, limit: int, skip: usize)
+    requires vm_prefix(fs,bytes,v), 0 <= test <= limit < v.len(),
+        matches!(v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        v[test].active.kind(fs) == Kind::If(skip),
+    ensures test < limit,
+        string_dispatch(fs,v[test].active.id,v[test],v[test+1]),
+        v[test+1].active.vm.frame.pc == if v[test].active.vm.stack.last().value != 0 {
+            v[test].active.vm.frame.pc as int + 1
+        } else {skip as int},
+{
+    RowTrace::parse_recover_line_control(fs,bytes,v,test,limit);
+    assert(v[test].active.vm.stack.len() > 0);
+}
+
+spec fn ordinary_grouped_outer_table(at: Seq<RowPoint>) -> SumPart {
+    SumPart {at, ready: Seq::new(at.len(), |pc: int| at[pc].active.vm)}
+}
+
+spec fn ordinary_grouped_limit_steps(fs: Seq<Function>, id: usize, code: SumPart, test: int) -> bool {
+    let z = code.at;
+    &&& code.steps(fs,id,test-5,test) && code.trial_start_if(fs,id,test,test+4)
+    &&& code.trial_start_taken(test) ==> {
+        code.steps(fs,id,test+1,test+3) && string_dispatch(fs,id,z[test+3],z[test+4])
+    }
+}
+
+/// Both limit initializers have the same layout. PC213 joins at PC217,
+/// and PC268 joins at PC272.
+#[verifier::spinoff_prover]
+proof fn ordinary_grouped_limit_gate(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize, ones: usize, pc: int)
+    -> (out: (int, SumPart))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        group_code(fs,id,neg,ones), pc == 213 || pc == 268,
+        0 <= first <= limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        path.v[first].active.id == id && path.v[first].active.vm.frame.pc == pc-5,
+    ensures ({
+        let (next,code) = out;
+        let v = path.v;
+        &&& next == first + if code.trial_start_taken(pc) {9int} else {6int}
+        &&& next <= limit && code.at.len() == 386 && code.ready.len() == 386
+        &&& code.ready == Seq::new(386, |p: int| code.at[p].active.vm)
+        &&& code.at[pc-5] == v[first] && code.at[pc+4] == v[next]
+        &&& ordinary_grouped_limit_steps(fs,id,code,pc)
+        &&& v[next].active.id == id && v[next].active.vm.frame.pc == pc+4
+        &&& v[next].callers == v[first].callers && v[next].heaps == v[first].heaps
+    }),
+{
+    ordinary_grouped_outer_code(fs,id,neg,ones);
+    let v = path.v;
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,id,pc-5,pc);
+    let test = first+5;
+    let arm = test+1;
+    ordinary_grouped_outer_if(fs,bytes,v,test,limit,(pc+4) as usize);
+    let take = v[test].active.vm.stack.last().value != 0;
+    let next = if take {
+        ordinary_proper_scalar_run(fs,bytes,path,arm,limit,id,pc+1,pc+3);
+        let edge = arm+2;
+        RowTrace::parse_recover_line_control(fs,bytes,v,edge,limit);
+        assert(v[edge+1].active.vm.frame.pc == pc+4 && string_dispatch(fs,id,v[edge],v[edge+1]));
+        edge+1
+    } else {
+        arm
+    };
+    let at = Seq::new(386, |p: int| {
+        if pc-5 <= p <= pc {v[first+p-(pc-5)]}
+        else if take && pc+1 <= p <= pc+3 {v[arm+p-(pc+1)]}
+        else if p == pc+4 {v[next]}
+        else {v[first]}
+    });
+    let code = ordinary_grouped_outer_table(at);
+    ordinary_short_shifted_line(fs,v,code,first,id,pc-5,pc);
+    assert(code.trial_start_if(fs,id,pc,pc+4) && code.trial_start_taken(pc) == take);
+    if take {
+        ordinary_short_shifted_line(fs,v,code,arm,id,pc+1,pc+3);
+        assert(string_dispatch(fs,id,at[pc+3],at[pc+4]));
+    }
+    assert(ordinary_grouped_limit_steps(fs,id,code,pc));
+    (next,code)
+}
+
+spec fn ordinary_grouped_fold_steps(fs: Seq<Function>, id: usize, code: SumPart, pc: int) -> bool {
+    let start = if pc == 250 {247int} else {306int};
+    let skip = if pc == 250 {258int} else {327int};
+    &&& code.steps(fs,id,start,pc) && code.trial_start_if(fs,id,pc,skip)
+    &&& pc == 319 && !code.trial_start_taken(319) ==>
+        string_dispatch(fs,id,code.at[327],code.at[328])
+}
+
+/// After the wide Break, PC250 chooses PC251 or PC258. After the paired
+/// Break, PC319 chooses PC320 or PC327, whose End reaches PC328.
+#[verifier::spinoff_prover]
+proof fn ordinary_grouped_fold_gate(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize, ones: usize, pc: int)
+    -> (out: (int, SumPart))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        group_code(fs,id,neg,ones), pc == 250 || pc == 319,
+        0 <= first <= limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        path.v[first].active.id == id
+            && path.v[first].active.vm.frame.pc == (if pc == 250 {247int} else {306int}),
+    ensures ({
+        let (next,code) = out;
+        let v = path.v;
+        let start = if pc == 250 {247int} else {306int};
+        let take = code.trial_start_taken(pc);
+        let out_pc = if take {pc+1} else if pc == 250 {258int} else {328int};
+        &&& first < next <= limit && code.at.len() == 386 && code.ready.len() == 386
+        &&& code.at[start] == v[first] && code.at[out_pc] == v[next]
+        &&& ordinary_grouped_fold_steps(fs,id,code,pc)
+        &&& v[next].active.id == id && v[next].active.vm.frame.pc == out_pc
+        &&& v[next].callers == v[first].callers && v[next].heaps == v[first].heaps
+    }),
+{
+    ordinary_grouped_outer_code(fs,id,neg,ones);
+    let v = path.v;
+    let start = if pc == 250 {247int} else {306int};
+    let skip = if pc == 250 {258int} else {327int};
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,id,start,pc);
+    let test = first+pc-start;
+    let arm = test+1;
+    ordinary_grouped_outer_if(fs,bytes,v,test,limit,skip as usize);
+    let take = v[test].active.vm.stack.last().value != 0;
+    let close = pc == 319 && !take;
+    let next = if close {
+        RowTrace::parse_recover_line_control(fs,bytes,v,arm,limit);
+        assert(v[arm+1].active.vm.frame.pc == 328 && string_dispatch(fs,id,v[arm],v[arm+1]));
+        arm+1
+    } else {
+        arm
+    };
+    let target = if take {pc+1} else {skip};
+    let at = Seq::new(386, |p: int| {
+        if start <= p <= pc {v[first+p-start]}
+        else if p == target {v[arm]}
+        else if close && p == 328 {v[next]}
+        else {v[first]}
+    });
+    let code = ordinary_grouped_outer_table(at);
+    ordinary_short_shifted_line(fs,v,code,first,id,start,pc);
+    assert(code.trial_start_if(fs,id,pc,skip) && code.trial_start_taken(pc) == take);
+    if close {
+        assert(string_dispatch(fs,id,at[327],at[328]));
+    }
+    assert(ordinary_grouped_fold_steps(fs,id,code,pc));
+    (next,code)
+}
+
+
+spec fn ordinary_grouped_pair_head_steps(fs: Seq<Function>, id: usize, neg: usize,
+    code: SumPart, test: NegCall) -> bool
+{
+    let z = code.at;
+    &&& code.steps(fs,id,258,261) && test.steps(fs,neg)
+    &&& test.caller == z[261] && test.next == z[262]
+    &&& code.trial_start_if(fs,id,262,328)
+    &&& code.trial_start_taken(262) ==> {
+        &&& ordinary_grouped_limit_steps(fs,id,code,268)
+        &&& code.steps(fs,id,272,278)
+    }
+}
+
+/// PC261 is the real not call. Only a taken PC262 enters paired setup.
+#[verifier::spinoff_prover]
+proof fn ordinary_grouped_pair_head(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize, ones: usize) -> (out: (int, SumPart, NegCall))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        group_code(fs,id,neg,ones), neg_code(fs,neg), 0 <= first <= limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        path.v[first].active.id == id && path.v[first].active.vm.frame.pc == 258,
+        path.v[limit].callers == path.v[first].callers,
+    ensures ({
+        let (next,code,test) = out;
+        let v = path.v;
+        let take = code.trial_start_taken(262);
+        let target = if take {278int} else {328int};
+        &&& first < next <= limit && code.at.len() == 386 && code.ready.len() == 386
+        &&& code.at[258] == v[first] && code.at[target] == v[next]
+        &&& test.caller == v[first+3] && test.next == v[first+8]
+        &&& ordinary_grouped_pair_head_steps(fs,id,neg,code,test)
+        &&& v[next].active.id == id && v[next].active.vm.frame.pc == target
+        &&& v[next].callers == v[first].callers && v[next].heaps == v[first].heaps
+    }),
+{
+    ordinary_grouped_outer_code(fs,id,neg,ones);
+    let v = path.v;
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,id,258,261);
+    let call = first+3;
+    assert(v[call].active.kind(fs) == Kind::Call(neg) && call < limit);
+    let test = ordinary_short_child_not(fs,bytes,path,call,limit,neg);
+    test.advance(fs,neg);
+    let gate = call+5;
+    let arm = gate+1;
+    ordinary_grouped_outer_if(fs,bytes,v,gate,limit,328);
+    let take = v[gate].active.vm.stack.last().value != 0;
+    let (next,local) = if take {
+        let (start,local) = ordinary_grouped_limit_gate(fs,bytes,path,arm,limit,id,neg,ones,268);
+        ordinary_proper_scalar_run(fs,bytes,path,start,limit,id,272,278);
+        (start+6,local)
+    } else {
+        (arm,ordinary_grouped_outer_table(Seq::<RowPoint>::empty()))
+    };
+    let at = Seq::new(386, |p: int| {
+        if 258 <= p <= 261 {v[first+p-258]}
+        else if p == 262 {v[gate]}
+        else if take && 263 <= p < 272 {local.at[p]}
+        else if take && 272 <= p <= 278 {v[next-6+p-272]}
+        else if !take && p == 328 {v[next]}
+        else {v[first]}
+    });
+    let code = ordinary_grouped_outer_table(at);
+    ordinary_short_shifted_line(fs,v,code,first,id,258,261);
+    assert(code.trial_start_if(fs,id,262,328) && code.trial_start_taken(262) == take);
+    if take {
+        assert forall |p: int| 263 <= p <= 272 implies (#[trigger] code.at[p]) == local.at[p] by {
+            if p == 272 {assert(local.at[272] == v[next-6]);}
+        }
+        assert forall |p: int| 263 <= p < 272 implies (#[trigger] code.ready[p]) == local.ready[p] by {
+            assert(local.ready[p] == local.at[p].active.vm);
+        }
+        ordinary_short_ones_copy_steps(fs,id,local,code,263,268);
+        if local.trial_start_taken(268) {
+            ordinary_short_ones_copy_steps(fs,id,local,code,269,271);
+        }
+        ordinary_short_shifted_line(fs,v,code,next-6,id,272,278);
+        assert(ordinary_grouped_limit_steps(fs,id,code,268));
+    }
+    assert(ordinary_grouped_pair_head_steps(fs,id,neg,code,test));
+    (next,code,test)
+}
+
+/// The two narrow scalar segments surrounding the actual narrow loop.
+#[verifier::spinoff_prover]
+proof fn ordinary_grouped_narrow_line(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize, ones: usize, lo: int) -> (out: (int, SumPart))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        group_code(fs,id,neg,ones), lo == 328 || lo == 364,
+        0 <= first <= limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        path.v[first].active.id == id && path.v[first].active.vm.frame.pc == lo,
+    ensures ({
+        let (next,code) = out;
+        let v = path.v;
+        let hi = if lo == 328 {336int} else {380int};
+        &&& next == first+hi-lo && next <= limit
+        &&& code.at.len() == 386 && code.ready.len() == 386
+        &&& code.at[lo] == v[first] && code.at[hi] == v[next] && code.steps(fs,id,lo,hi)
+        &&& v[next].active.id == id && v[next].active.vm.frame.pc == hi
+        &&& v[next].callers == v[first].callers && v[next].heaps == v[first].heaps
+    }),
+{
+    ordinary_grouped_outer_code(fs,id,neg,ones);
+    let v = path.v;
+    let hi = if lo == 328 {336int} else {380int};
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,id,lo,hi);
+    let at = Seq::new(386, |p: int| if lo <= p <= hi {v[first+p-lo]} else {v[first]});
+    let code = ordinary_grouped_outer_table(at);
+    ordinary_short_shifted_line(fs,v,code,first,id,lo,hi);
+    (first+hi-lo,code)
+}
+
+
+#[verifier::spinoff_prover]
+proof fn ordinary_grouped_keep_wide(fs: Seq<Function>, id: usize, before: GeneralPrefix, after: GeneralPrefix)
+    requires before.wide_steps(fs,id), before.wide == after.wide,
+        after.code.at.len() == 386 && after.code.ready.len() == 386,
+        after.code.at.take(252) == before.code.at.take(252),
+        after.code.ready.take(250) == before.code.ready.take(250),
+        after.code.at[258] == before.code.at[258],
+    ensures after.wide_steps(fs,id),
+        after.code.trial_start_taken(250) == before.code.trial_start_taken(250),
+{
+    let from = before.code;
+    let to = after.code;
+    reveal(GeneralPrefix::wide_steps);
+    assert forall |p: int| 208 <= p < 252 implies (#[trigger] to.at[p]) == from.at[p] by {
+        assert(to.at.take(252)[p] == to.at[p]);
+    }
+    assert forall |p: int| 208 <= p < 250 implies (#[trigger] to.ready[p]) == from.ready[p] by {
+        assert(to.ready.take(250)[p] == to.ready[p]);
+    }
+    ordinary_short_ones_copy_steps(fs,id,from,to,208,213);
+    if from.trial_start_taken(213) {
+        ordinary_short_ones_copy_steps(fs,id,from,to,214,216);
+    }
+    ordinary_short_ones_copy_steps(fs,id,from,to,247,250);
+    assert(after.wide_steps(fs,id));
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_grouped_keep_paired(fs: Seq<Function>, id: usize, neg: usize,
+    before: GeneralPrefix, after: GeneralPrefix)
+    requires before.paired_steps(fs,id,neg), before.paired == after.paired,
+        before.narrow_test == after.narrow_test,
+        after.code.at.len() == 386 && after.code.ready.len() == 386,
+        after.code.at.take(321) == before.code.at.take(321),
+        before.code.ready.len() >= 319,
+        after.code.ready.take(319) == before.code.ready.take(319),
+        after.code.at[327] == before.code.at[327] && after.code.at[328] == before.code.at[328],
+    ensures after.paired_steps(fs,id,neg),
+        after.code.trial_start_taken(262) == before.code.trial_start_taken(262),
+        after.code.trial_start_taken(319) == before.code.trial_start_taken(319),
+{
+    let from = before.code;
+    let to = after.code;
+    reveal(GeneralPrefix::paired_steps);
+    assert forall |p: int| 258 <= p < 321 implies (#[trigger] to.at[p]) == from.at[p] by {
+        assert(to.at.take(321)[p] == to.at[p]);
+    }
+    let from_ready = from.ready.take(319);
+    let to_ready = to.ready.take(319);
+    assert(from_ready == to_ready);
+    assert forall |p: int| 258 <= p < 319 implies (#[trigger] to.ready[p]) == from.ready[p] by {
+        assert(from_ready[p] == from.ready[p]);
+        assert(to_ready[p] == to.ready[p]);
+        assert(to_ready[p] == from_ready[p]);
+    }
+    ordinary_short_ones_copy_steps(fs,id,from,to,258,261);
+    if from.trial_start_taken(262) {
+        ordinary_short_ones_copy_steps(fs,id,from,to,263,268);
+        if from.trial_start_taken(268) {
+            ordinary_short_ones_copy_steps(fs,id,from,to,269,271);
+        }
+        ordinary_short_ones_copy_steps(fs,id,from,to,272,278);
+        ordinary_short_ones_copy_steps(fs,id,from,to,306,319);
+    }
+    assert(after.paired_steps(fs,id,neg));
+}
+
+spec fn ordinary_grouped_narrow_steps(fs: Seq<Function>, id: usize, scan: GeneralPrefix) -> bool {
+    let c = scan.code;
+    &&& c.steps(fs,id,328,336)
+    &&& visits(scan.narrow,fs,id,2,c.at[336],c.at[364])
+    &&& c.steps(fs,id,364,380)
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_grouped_keep_narrow(fs: Seq<Function>, id: usize, before: GeneralPrefix, after: GeneralPrefix)
+    requires ordinary_grouped_narrow_steps(fs,id,before), before.narrow == after.narrow,
+        after.code.at.len() == 386 && after.code.ready.len() == 386,
+        after.code.at.take(381) == before.code.at.take(381),
+        after.code.ready.take(380) == before.code.ready.take(380),
+    ensures ordinary_grouped_narrow_steps(fs,id,after),
+{
+    let from = before.code;
+    let to = after.code;
+    assert forall |p: int| 328 <= p < 381 implies (#[trigger] to.at[p]) == from.at[p] by {
+        assert(to.at.take(381)[p] == to.at[p]);
+    }
+    assert forall |p: int| 328 <= p < 380 implies (#[trigger] to.ready[p]) == from.ready[p] by {
+        assert(to.ready.take(380)[p] == to.ready[p]);
+    }
+    ordinary_short_ones_copy_steps(fs,id,from,to,328,336);
+    ordinary_short_ones_copy_steps(fs,id,from,to,364,380);
+}
+
+spec fn ordinary_grouped_keeps_prefix(before: SumPart, after: SumPart) -> bool {
+    after.at.take(209) == before.at.take(209) && after.ready.take(208) == before.ready.take(208)
+}
+
+/// PC208 -> PC217 -> actual wide visits -> PC247 -> PC251 or PC258.
+#[verifier::spinoff_prover]
+proof fn ordinary_grouped_wide_phase(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    r: TrialDispatch, visit: LongTrialVisit, root: int, first: int, finish: int,
+    id: usize, neg: usize, ones: usize, prefix: GeneralPrefix) -> (out: (int, GeneralPrefix))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        group_code(fs,id,neg,ones),
+        ordinary_grouped_outer_start(fs,path,r,visit,root,first,finish,id,208),
+        prefix.code.at.len() >= 209 && prefix.code.ready.len() >= 208 && prefix.code.at[208] == path.v[first],
+    ensures ({
+        let (next,trace) = out;
+        let pc = if trace.code.trial_start_taken(250) {251int} else {258int};
+        &&& first < next < visit.back && ordinary_grouped_outer_start(fs,path,r,visit,root,next,finish,id,pc)
+        &&& trace.code.at.len() == 386 && trace.code.ready.len() == 386
+        &&& ordinary_grouped_keeps_prefix(prefix.code,trace.code) && trace.code.at[pc] == path.v[next]
+        &&& trace == (GeneralPrefix {code:trace.code,wide:trace.wide,..prefix})
+        &&& trace.wide_steps(fs,id)
+    }),
+{
+    let v = path.v;
+    let limit = visit.back-1;
+    let kind = v[limit].active.kind(fs);
+    assert(v[limit].resume(fs,v[visit.back]));
+    assert(matches!(kind, Kind::Return | Kind::Finish));
+    let (start,entry) = ordinary_grouped_limit_gate(fs,bytes,path,first,limit,id,neg,ones,213);
+    let (stop,wide,_) = ordinary_grouped_loop(fs,bytes,path,r,visit,root,start,finish,id,neg,ones,0);
+    let (next,fold) = ordinary_grouped_fold_gate(fs,bytes,path,stop,limit,id,neg,ones,250);
+    let at = Seq::new(386, |p: int| {
+        if p < 208 {prefix.code.at[p]}
+        else if 247 <= p <= 258 {fold.at[p]}
+        else {entry.at[p]}
+    });
+    let ready = Seq::new(386, |p: int| {
+        if p < 208 {prefix.code.ready[p]}
+        else if 247 <= p <= 258 {fold.ready[p]}
+        else {entry.ready[p]}
+    });
+    let code = SumPart {at,ready};
+    assert(code.at.take(209) =~= prefix.code.at.take(209));
+    assert(code.ready.take(208) =~= prefix.code.ready.take(208));
+    ordinary_short_ones_copy_steps(fs,id,entry,code,208,213);
+    if entry.trial_start_taken(213) {
+        ordinary_short_ones_copy_steps(fs,id,entry,code,214,216);
+    }
+    ordinary_short_ones_copy_steps(fs,id,fold,code,247,250);
+    let trace = GeneralPrefix {code,wide,..prefix};
+    reveal(GeneralPrefix::wide_steps);
+    assert(trace.wide_steps(fs,id));
+    (next,trace)
+}
+
+
+/// PC258 -> actual not -> skip to PC328 or run paired through PC319.
+#[verifier::spinoff_prover]
+proof fn ordinary_grouped_paired_phase(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    r: TrialDispatch, visit: LongTrialVisit, root: int, first: int, finish: int,
+    id: usize, neg: usize, ones: usize, prefix: GeneralPrefix) -> (out: (int, GeneralPrefix))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        group_code(fs,id,neg,ones), neg_code(fs,neg),
+        ordinary_grouped_outer_start(fs,path,r,visit,root,first,finish,id,258),
+        prefix.code.at.len() == 386 && prefix.code.ready.len() == 386 && prefix.code.at[258] == path.v[first],
+        prefix.wide_steps(fs,id), !prefix.code.trial_start_taken(250),
+    ensures ({
+        let (next,trace) = out;
+        let pc = if trace.code.trial_start_taken(262) && trace.code.trial_start_taken(319) {320int} else {328int};
+        &&& first < next < visit.back && ordinary_grouped_outer_start(fs,path,r,visit,root,next,finish,id,pc)
+        &&& trace.code.at.len() == 386 && trace.code.ready.len() == 386
+        &&& ordinary_grouped_keeps_prefix(prefix.code,trace.code) && trace.code.at[pc] == path.v[next]
+        &&& trace == (GeneralPrefix {code:trace.code,paired:trace.paired,narrow_test:trace.narrow_test,..prefix})
+        &&& trace.wide_steps(fs,id) && !trace.code.trial_start_taken(250) && trace.paired_steps(fs,id,neg)
+    }),
+{
+    let v = path.v;
+    let limit = visit.back-1;
+    let kind = v[limit].active.kind(fs);
+    assert(v[limit].resume(fs,v[visit.back]));
+    assert(matches!(kind, Kind::Return | Kind::Finish));
+    let (start,entry,narrow_test) = ordinary_grouped_pair_head(fs,bytes,path,first,limit,id,neg,ones);
+    let take = entry.trial_start_taken(262);
+    let (next,paired,fold) = if take {
+        let (stop,paired,_) = ordinary_grouped_loop(fs,bytes,path,r,visit,root,start,finish,id,neg,ones,1);
+        let (next,fold) = ordinary_grouped_fold_gate(fs,bytes,path,stop,limit,id,neg,ones,319);
+        (next,paired,fold)
+    } else {
+        (start,Seq::<SumPart>::empty(),entry)
+    };
+    let at = Seq::new(386, |p: int| {
+        if 258 <= p <= 278 {entry.at[p]}
+        else if take && 306 <= p <= 328 {fold.at[p]}
+        else if !take && p == 328 {entry.at[p]}
+        else {prefix.code.at[p]}
+    });
+    let ready = Seq::new(386, |p: int| {
+        if 258 <= p <= 278 {entry.ready[p]}
+        else if take && 306 <= p <= 328 {fold.ready[p]}
+        else if !take && p == 328 {entry.ready[p]}
+        else {prefix.code.ready[p]}
+    });
+    let code = SumPart {at,ready};
+    assert(code.at.take(252) =~= prefix.code.at.take(252));
+    assert(code.ready.take(250) =~= prefix.code.ready.take(250));
+    assert(code.at[258] == prefix.code.at[258]);
+    assert(code.at.take(209) =~= prefix.code.at.take(209));
+    assert(code.ready.take(208) =~= prefix.code.ready.take(208));
+    ordinary_short_ones_copy_steps(fs,id,entry,code,258,261);
+    if take {
+        ordinary_short_ones_copy_steps(fs,id,entry,code,263,268);
+        if entry.trial_start_taken(268) {
+            ordinary_short_ones_copy_steps(fs,id,entry,code,269,271);
+        }
+        ordinary_short_ones_copy_steps(fs,id,entry,code,272,278);
+        ordinary_short_ones_copy_steps(fs,id,fold,code,306,319);
+    }
+    let trace = GeneralPrefix {code,paired,narrow_test,..prefix};
+    ordinary_grouped_keep_wide(fs,id,prefix,trace);
+    reveal(GeneralPrefix::paired_steps);
+    assert(trace.paired_steps(fs,id,neg));
+    (next,trace)
+}
+
+/// PC328 -> PC336 -> actual narrow visits -> PC364 -> PC380.
+#[verifier::spinoff_prover]
+proof fn ordinary_grouped_narrow_phase(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    r: TrialDispatch, visit: LongTrialVisit, root: int, first: int, finish: int,
+    id: usize, neg: usize, ones: usize, prefix: GeneralPrefix) -> (out: (int, GeneralPrefix))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        group_code(fs,id,neg,ones),
+        ordinary_grouped_outer_start(fs,path,r,visit,root,first,finish,id,328),
+        prefix.code.at.len() == 386 && prefix.code.ready.len() == 386 && prefix.code.at[328] == path.v[first],
+        prefix.wide_steps(fs,id), prefix.paired_steps(fs,id,neg), prefix.final_call() == 384,
+    ensures ({
+        let (next,trace) = out;
+        &&& first < next < visit.back && ordinary_grouped_outer_start(fs,path,r,visit,root,next,finish,id,380)
+        &&& trace.code.at.len() == 386 && trace.code.ready.len() == 386
+        &&& ordinary_grouped_keeps_prefix(prefix.code,trace.code) && trace.code.at[380] == path.v[next]
+        &&& trace == (GeneralPrefix {code:trace.code,narrow:trace.narrow,..prefix})
+        &&& trace.final_call() == 384 && trace.wide_steps(fs,id) && trace.paired_steps(fs,id,neg)
+        &&& ordinary_grouped_narrow_steps(fs,id,trace)
+    }),
+{
+    let v = path.v;
+    let limit = visit.back-1;
+    let kind = v[limit].active.kind(fs);
+    assert(v[limit].resume(fs,v[visit.back]));
+    assert(matches!(kind, Kind::Return | Kind::Finish));
+    let (start,entry) = ordinary_grouped_narrow_line(fs,bytes,path,first,limit,id,neg,ones,328);
+    let (stop,narrow,_) = ordinary_grouped_loop(fs,bytes,path,r,visit,root,start,finish,id,neg,ones,2);
+    let (next,tail) = ordinary_grouped_narrow_line(fs,bytes,path,stop,limit,id,neg,ones,364);
+    let at = Seq::new(386, |p: int| {
+        if 328 <= p <= 336 {entry.at[p]}
+        else if 364 <= p <= 380 {tail.at[p]}
+        else {prefix.code.at[p]}
+    });
+    let ready = Seq::new(386, |p: int| {
+        if 328 <= p <= 336 {entry.ready[p]}
+        else if 364 <= p <= 380 {tail.ready[p]}
+        else {prefix.code.ready[p]}
+    });
+    let code = SumPart {at,ready};
+    assert(code.at.take(321) =~= prefix.code.at.take(321));
+    assert(code.ready.take(319) =~= prefix.code.ready.take(319));
+    assert(code.at[327] == prefix.code.at[327] && code.at[328] == prefix.code.at[328]);
+    assert(code.at.take(252) =~= prefix.code.at.take(252));
+    assert(code.ready.take(250) =~= prefix.code.ready.take(250));
+    assert(code.at[258] == prefix.code.at[258]);
+    assert(code.at.take(209) =~= prefix.code.at.take(209));
+    assert(code.ready.take(208) =~= prefix.code.ready.take(208));
+    ordinary_short_ones_copy_steps(fs,id,entry,code,328,336);
+    ordinary_short_ones_copy_steps(fs,id,tail,code,364,380);
+    let trace = GeneralPrefix {code,narrow,..prefix};
+    ordinary_grouped_keep_wide(fs,id,prefix,trace);
+    ordinary_grouped_keep_paired(fs,id,neg,prefix,trace);
+    assert(ordinary_grouped_narrow_steps(fs,id,trace) && trace.final_call() == 384);
+    (next,trace)
+}
+
+
+spec fn ordinary_grouped_control_steps(fs: Seq<Function>, id: usize, neg: usize,
+    trace: GeneralPrefix, pc: int) -> bool
+{
+    &&& pc == trace.final_call()
+    &&& trace.wide_steps(fs,id)
+    &&& !trace.code.trial_start_taken(250) ==> trace.paired_steps(fs,id,neg)
+    &&& pc == 384 ==> ordinary_grouped_narrow_steps(fs,id,trace)
+}
+
+/// Extend only the selected load, call, and first-resume window.
+#[verifier::spinoff_prover]
+proof fn ordinary_grouped_attach_call(fs: Seq<Function>, id: usize, neg: usize, pc: int,
+    prefix: GeneralPrefix, arm: SumPart) -> (trace: GeneralPrefix)
+    requires pc == 255 || pc == 324 || pc == 384,
+        ordinary_grouped_control_steps(fs,id,neg,prefix,pc),
+        prefix.code.at.len() == 386 && prefix.code.ready.len() == 386,
+        arm.at.len() == 386 && arm.ready.len() == 386,
+        arm.at[pc-4] == prefix.code.at[pc-4], arm.steps(fs,id,pc-4,pc),
+    ensures ordinary_grouped_control_steps(fs,id,neg,trace,pc),
+        trace == (GeneralPrefix {code:trace.code,..prefix}),
+        ordinary_grouped_keeps_prefix(prefix.code,trace.code),
+        trace.code.at.len() == 386 && trace.code.ready.len() == 386,
+        trace.code.at[pc] == arm.at[pc] && trace.code.at[pc+1] == arm.at[pc+1],
+        trace.code.steps(fs,id,pc-4,pc),
+{
+    let old = prefix.code;
+    let at = Seq::new(386, |p: int| if pc-4 <= p <= pc+1 {arm.at[p]} else {old.at[p]});
+    let ready = Seq::new(386, |p: int| if pc-4 <= p <= pc+1 {arm.ready[p]} else {old.ready[p]});
+    let code = SumPart {at,ready};
+    let trace = GeneralPrefix {code,..prefix};
+    assert(at.take(209) =~= old.at.take(209));
+    assert(ready.take(208) =~= old.ready.take(208));
+    assert(at.take(252) =~= old.at.take(252));
+    assert(ready.take(250) =~= old.ready.take(250));
+    assert(at[258] == old.at[258]);
+    ordinary_grouped_keep_wide(fs,id,prefix,trace);
+    if !old.trial_start_taken(250) {
+        assert(pc == 324 || pc == 384);
+        assert(at.take(321) =~= old.at.take(321));
+        assert(ready.take(319) =~= old.ready.take(319));
+        assert(at[327] == old.at[327] && at[328] == old.at[328]);
+        ordinary_grouped_keep_paired(fs,id,neg,prefix,trace);
+    }
+    if pc == 384 {
+        assert(at.take(381) =~= old.at.take(381));
+        assert(ready.take(380) =~= old.ready.take(380));
+        ordinary_grouped_keep_narrow(fs,id,prefix,trace);
+    }
+    ordinary_short_ones_copy_steps(fs,id,arm,code,pc-4,pc);
+    assert(trace.final_call() == pc);
+    trace
+}
+
+/// The caller can project the actual clock_ones child at call+1..back-1.
+pub(super) closed spec fn ordinary_grouped_outer_ready(fs: Seq<Function>, v: Seq<RowPoint>,
+    r: TrialDispatch, id: usize, slots: usize, neg: usize, pc: int, call: int, back: int,
+    trace: GeneralPrefix) -> bool
+{
+    &&& ordinary_grouped_control_steps(fs,id,neg,trace,pc)
+    &&& ordinary_grouped_ones_on_path(fs,v,id,accum_id(fs,slots),pc,call,back)
+    &&& trace.code.steps(fs,id,pc-4,pc)
+    &&& trace.code.at[pc] == v[call] && trace.code.at[pc+1] == r.exit && r.exit == v[back]
+}
+
+/// Recover all reached grouped phases and the selected hard-frame first return.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_grouped_outer_prepare(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    r: TrialDispatch, visit: LongTrialVisit, root: int, first: int, finish: int,
+    id: usize, slots: usize, neg: usize, prefix: GeneralPrefix) -> (out: (int, int, int, GeneralPrefix))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        visit.on_path(fs,path.v,root,finish,r), visit.call+1 <= first < visit.back,
+        group_code(fs,id,neg,accum_id(fs,slots)), neg_code(fs,neg),
+        path.v[first].active.id == id && path.v[first].active.vm.frame.pc == 208,
+        path.v[first].callers == r.entered.callers && r.exit.callers == r.entered.callers,
+        prefix.code.at.len() >= 209 && prefix.code.ready.len() >= 208 && prefix.code.at[208] == path.v[first],
+    ensures ({
+        let (pc,call,back,trace) = out;
+        let v = path.v;
+        &&& (pc == 255 || pc == 324 || pc == 384)
+        &&& first < call && call+1 < back && back == visit.back-1
+        &&& trace.code.at.len() == 386 && trace.code.ready.len() == 386
+        &&& trace.code.at.take(209) == prefix.code.at.take(209)
+        &&& trace.code.ready.take(208) == prefix.code.ready.take(208)
+        &&& trace == (GeneralPrefix {code:trace.code,wide:trace.wide,paired:trace.paired,
+            narrow:trace.narrow,narrow_test:trace.narrow_test,..prefix})
+        &&& ordinary_grouped_outer_ready(fs,v,r,id,slots,neg,pc,call,back,trace)
+        &&& id < fs.len() && v[call].active.id == id && v[call].active.vm.frame.pc == pc
+        &&& pc < fs[id as int].code@.len() && v[call].active.kind(fs) == Kind::Call(accum_id(fs,slots))
+        &&& v[call].call(fs,v[call+1]) && v[call+1].active.id == accum_id(fs,slots)
+        &&& v[call+1].active.vm.frame.pc == 0 && v[back-1].callers == v[call+1].callers
+        &&& v[back-1].active.id == accum_id(fs,slots) && v[back-1].resume(fs,r.exit)
+        &&& RowTrace::ordinary_shallower(v,call+1).index_of_first(true) == Some(back-call-1)
+        &&& v[back] == r.exit && v[back].active.id == id && v[back].active.vm.frame.pc == pc+1
+        &&& v[back].active.kind(fs) == if pc == 384 {Kind::Finish} else {Kind::Return}
+        &&& v[back].callers == v[call].callers && v[back].resume(fs,v[visit.back])
+    }),
+{
+    let v = path.v;
+    let ones = accum_id(fs,slots);
+    let (after_wide,wide) = ordinary_grouped_wide_phase(
+        fs,bytes,path,r,visit,root,first,finish,id,neg,ones,prefix);
+    let (load,pc,control) = if wide.code.trial_start_taken(250) {
+        (after_wide,255int,wide)
+    } else {
+        let (after_pair,paired) = ordinary_grouped_paired_phase(
+            fs,bytes,path,r,visit,root,after_wide,finish,id,neg,ones,wide);
+        if paired.code.trial_start_taken(262) && paired.code.trial_start_taken(319) {
+            (after_pair,324int,paired)
+        } else {
+            assert(paired.final_call() == 384);
+            let (after_narrow,narrow) = ordinary_grouped_narrow_phase(
+                fs,bytes,path,r,visit,root,after_pair,finish,id,neg,ones,paired);
+            (after_narrow,384int,narrow)
+        }
+    };
+    assert(ordinary_grouped_control_steps(fs,id,neg,control,pc));
+    assert(ordinary_grouped_keeps_prefix(prefix.code,control.code));
+    assert(control.code.at[pc-4] == v[load] && ordinary_grouped_outer_start(fs,path,r,visit,root,load,finish,id,pc-4));
+    let (back,arm) = ordinary_grouped_first_return(
+        fs,bytes,path,r,visit,root,load,finish,id,neg,ones,pc);
+    let trace = ordinary_grouped_attach_call(fs,id,neg,pc,control,arm);
+    let call = load+4;
+    ordinary_grouped_return_code(fs,id,neg,ones,pc);
+    reveal(ordinary_grouped_ones_on_path);
+    assert(ordinary_grouped_ones_on_path(fs,v,id,ones,pc,call,back));
+    assert(v[call].active.kind(fs) == Kind::Call(ones));
+    assert(ordinary_grouped_outer_ready(fs,v,r,id,slots,neg,pc,call,back,trace));
+    (pc,call,back,trace)
+}
+
+/// Use the existing producer's exact PC0/32 child, then export the original group_steps.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_grouped_outer_finish(fs: Seq<Function>, v: Seq<RowPoint>,
+    r: TrialDispatch, id: usize, slots: usize, neg: usize, pc: int, call: int, back: int,
+    prefix: GeneralPrefix, child: SumPart) -> (trace: GeneralPrefix)
+    requires ordinary_grouped_outer_ready(fs,v,r,id,slots,neg,pc,call,back,prefix),
+        child.ones_steps(fs,accum_id(fs,slots)),
+        child.at[0] == v[call+1] && child.at[32] == v[back-1],
+        child.at[32].heaps == child.at[0].heaps,
+    ensures trace == (GeneralPrefix {ones:child,..prefix}), trace.group_steps(r,fs,id,slots,neg),
+        trace.code.at[pc+1] == r.exit,
+{
+    reveal(ordinary_grouped_outer_ready);
+    let c = prefix.code;
+    let t = accum_id(fs,slots);
+    let y = child.at;
+    assert(0 <= call && call+1 < back < v.len()) by {
+        reveal(ordinary_grouped_ones_on_path);
+    }
+    assert(y.len() == 33) by { reveal(SumPart::ones_steps); }
+
+    ordinary_grouped_bind_ones(r,fs,v,id,slots,pc,call,back,c,child);
+    let trace = GeneralPrefix {ones:child,..prefix};
+    assert(trace.code == c && trace.ones == child);
+    assert(pc == prefix.final_call() && trace.final_call() == pc);
+
+    assert(trace.wide_steps(fs,id)) by {
+        assert(prefix.wide_steps(fs,id) && trace.wide == prefix.wide);
+        reveal(GeneralPrefix::wide_steps);
+    }
+    assert(!c.trial_start_taken(250) ==> trace.paired_steps(fs,id,neg)) by {
+        if !c.trial_start_taken(250) {
+            assert(prefix.paired_steps(fs,id,neg));
+            assert(trace.narrow_test == prefix.narrow_test && trace.paired == prefix.paired);
+            reveal(GeneralPrefix::paired_steps);
+        }
+    }
+    assert(pc == 384 ==> {
+        &&& c.steps(fs,id,328,336)
+        &&& visits(trace.narrow,fs,id,2,c.at[336],c.at[364])
+        &&& c.steps(fs,id,364,380)
+    }) by {
+        if pc == 384 {
+            assert(ordinary_grouped_narrow_steps(fs,id,prefix));
+            assert(trace.narrow == prefix.narrow);
+        }
+    }
+
+    // Use the call edge and first child return already bound to the same rows.
+    assert({
+        &&& c.steps(fs,id,pc-4,pc)
+        &&& c.at[pc].call(fs,y[0]) && y[0].active.id == t
+        &&& child.ones_steps(fs,t) && y[32].active.id == t
+        &&& y[32].callers == y[0].callers && y[32].heaps == y[0].heaps
+        &&& y[32].resume(fs,c.at[pc+1]) && r.exit == c.at[pc+1]
+    }) by {
+        assert(ordinary_grouped_ones_steps(r,fs,id,slots,pc,c,child));
+    }
+    assert(trace.group_steps(r,fs,id,slots,neg)) by { reveal(GeneralPrefix::group_steps); }
+    trace
+}
 
 // One kept column contributes either 100 or 111. At entry 101 is
 // known. Below the lowest set bit of b only 100 can occur and it
@@ -75938,6 +78826,61 @@ pub(super) proof fn ordinary_long_hard_zero(fs: Seq<Function>, bytes: Seq<u8>, p
     assert(trace.steps(r,fs,hard));
     trace
 }
+
+
+// GeneralPrefix direct clock_111 child.
+/// Reuse the packed and near/wide projections for the actual clock_111 call.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_clock_111_call_at(fs: Seq<Function>, bytes: Seq<u8>,
+    path: DrivePath, call: int, limit: int, hard: usize, seed: LastCall) -> (out: (int, LastCall))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        last_code(fs,hard), 0 <= call < limit < path.v.len(),
+        path.v[call].active.id < fs.len(),
+        path.v[call].active.vm.frame.pc < fs[path.v[call].active.id as int].code@.len(),
+        path.v[call].active.kind(fs) == Kind::Call(called_at(fs,called_at(fs,hard,18),12)),
+        path.v[limit].callers.len() <= path.v[call].callers.len(),
+    ensures ({
+        let (back,last) = out;
+        let v = path.v;
+        let t = called_at(fs,called_at(fs,hard,18),12);
+        let e = last.tail.at[0];
+        let x = last.returned;
+        &&& call+1 < back <= limit
+        &&& RowTrace::ordinary_shallower(v,call+1).index_of_first(true) == Some(back-call-1)
+        &&& e == v[call+1] && v[call].call(fs,e) && e.active.id == t
+        &&& last.tail_steps(fs,t) && x == v[back-1] && x.active.id == t
+        &&& x.callers == e.callers && x.heaps == e.heaps
+        &&& x.active.vm.stack == e.active.vm.stack.push(x.active.vm.stack.last())
+        &&& x.resume(fs,v[back])
+        &&& v[back].active.id == v[call].active.id
+        &&& v[back].active.vm.frame.pc == v[call].active.vm.frame.pc+1
+        &&& v[back].callers == v[call].callers && v[back].heaps == v[call].heaps
+    }),
+{
+    reveal(last_code);
+    let v = path.v;
+    let t = called_at(fs,called_at(fs,hard,18),12);
+    let packed = called_at(fs,t,6);
+    let back = ordinary_hard_last_call_return(fs,bytes,v,call,limit,t);
+    let (head,pending) = ordinary_hard_last_prefix(fs,bytes,path,call,back,t,packed,seed);
+    let child_exit = back-1;
+    assert(head.tail.at[0] == v[call+1] && head.returned == v[child_exit]);
+    let last = match pending {
+        None => head,
+        Some(first) => {
+            let child_last = back-1;
+            assert(first-10 == call+1);
+            let (tail,sparse) = ordinary_hard_last_near_wide(fs,bytes,path,hard,first,child_last,head);
+            let last = LastCall {tail,sparse,..head};
+            assert(last.tail_steps(fs,t)) by { reveal(LastCall::tail_steps); }
+            last
+        },
+    };
+    assert(last.tail.at[0] == v[call+1] && last.returned == v[child_exit]);
+    assert(last.returned.heaps == last.tail.at[0].heaps);
+    (back,last)
+}
+
 
 
 // Slot 111 needs a trial one, a divisor one and an incoming borrow.
