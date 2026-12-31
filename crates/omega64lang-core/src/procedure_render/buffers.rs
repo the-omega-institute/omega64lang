@@ -3485,7 +3485,7 @@ fn ordinary_parse_init_model(
 // Record the scalar instructions of the same physical loop guard.
 #[verifier::spinoff_prover]
 fn ordinary_parse_test_model(
-    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment,
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, cursor: ReplayWord,
     Ghost(site): Ghost<(Seq<procedure::Function>, Seq<u8>, render::Output,
         usize, usize, render::Positions, render::Positions)>,
 ) -> (out: Ghost<((H, H, H, H, H),
@@ -3501,29 +3501,31 @@ fn ordinary_parse_test_model(
         &&& fs[parse as int].code@[9].kind == Kind::Call(neg)
         &&& fs[parse as int].code@[10].kind == Kind::If(13)
     }),
-    old(h).fault == 0 && old(h).mode == 0 && old(h).table == 0 && old(h).fuel == 499999789,
-    old(h).stack@ == seq![0u64, old(h).heap@[1]@.len() as u64],
-    0 < old(h).heap@[1]@.len() <= 524288 && old(h).heap@.len() == 44,
+    old(h).fault == 0 && old(h).mode == 0 && old(h).table == 0 && old(h).fuel >= 12,
+    old(h).stack@ == seq![cursor.value, old(h).heap@[1]@.len() as u64],
+    1 < old(h).heap@.len() && old(h).heap@[1]@.len() <= 524288,
     old(segment).shaped() && old(segment).nodes().len() + 16 <= crate::audit_rules::K5_ROWS,
+    expansion::sourced(old(segment), cursor),
     ensures ({
         let (observed, stages, written) = out@;
         let (lt, entered, read, zero, eq) = observed;
         let (compared, negated) = stages;
         let (less, equal, condition) = written;
-        &&& lt.stack@ == seq![1u64] && lt.fuel == 499999785
-        &&& entered.stack@.len() == 0 && entered.fuel == 499999784
-        &&& read.stack@ == seq![1u64] && read.fuel == 499999783
-        &&& zero.stack@ == seq![1u64, 0u64] && zero.fuel == 499999782
-        &&& eq.stack@ == seq![0u64] && eq.fuel == 499999778
-        &&& final(h).stack@.len() == 0 && final(h).fuel == 499999777
+        let flags = if cursor.value < old(h).heap@[1]@.len() { (1u64, 0u64) } else { (0u64, 1u64) };
+        &&& lt.stack@ == seq![flags.0] && lt.fuel + 4 == old(h).fuel
+        &&& entered.stack@.len() == 0 && entered.fuel + 1 == lt.fuel
+        &&& read.stack@ == seq![flags.0] && read.fuel + 1 == entered.fuel
+        &&& zero.stack@ == seq![flags.0, 0u64] && zero.fuel + 1 == read.fuel
+        &&& eq.stack@ == seq![flags.1] && eq.fuel + 4 == zero.fuel
+        &&& final(h).stack@.len() == 0 && final(h).fuel + 1 == eq.fuel
         &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0
         &&& expansion::emitted(old(segment), &compared,
-            expansion::Expansion::Numeric(11, expansion::lit(0), expansion::lit(old(h).heap@[1]@.len() as u64)), less)
+            expansion::Expansion::Numeric(11, cursor, expansion::lit(old(h).heap@[1]@.len() as u64)), less)
         &&& expansion::emitted(&compared, &negated,
             expansion::Expansion::Numeric(10, less.0, expansion::lit(0)), equal)
         &&& expansion::emitted(&negated, final(segment), expansion::Expansion::Condition(equal.0), condition)
         &&& compared.shaped() && negated.shaped() && final(segment).shaped()
-        &&& less.0.value == 1 && equal.0.value == 0 && condition.0.value == 0
+        &&& less.0.value == flags.0 && equal.0.value == flags.1 && condition.0.value == flags.1
         &&& compared.nodes().len() == old(segment).nodes().len() + 8
         &&& negated.nodes().len() == compared.nodes().len() + 5
         &&& final(segment).nodes().len() == negated.nodes().len() + 3
@@ -3533,7 +3535,7 @@ fn ordinary_parse_test_model(
     let (_, Ghost(observed)) = binary::ordinary_parse_test(h, Ghost(site));
     let ghost start = *segment;
     let compare = expansion::Expansion::Numeric(11,
-        ReplayWord { value: 0, origin: None }, ReplayWord { value: length, origin: None });
+        cursor, ReplayWord { value: length, origin: None });
     let receipt = segment.expand(compare);
     let ghost compared = *segment;
     proof {
@@ -3662,7 +3664,7 @@ fn ordinary_parse_first_guard_model(
     binary::ordinary_parse_loop_tick(h, Ghost(site));
     let ghost looped = *h;
     proof { render::flow::follow(p, fs, compiler@, files, parse, 4, 5); }
-    let Ghost(view) = binary::ordinary_parse_first_len(h, 1, 0, Ghost(site));
+    let Ghost(view) = binary::ordinary_parse_guard_len(h, 1, 0, Ghost(site));
     let ghost (cursor, input) = view;
     let ghost head = seq![(looped.stack@, looped.fuel), (cursor.stack@, cursor.fuel),
         (input.stack@, input.fuel), (h.stack@, h.fuel)];
@@ -3680,7 +3682,7 @@ fn ordinary_parse_first_guard_model(
         render::flow::follow(p, fs, compiler@, files, parse, 7, 8);
     }
     let Ghost(view) =
-        ordinary_parse_test_model(h, segment, Ghost((fs, compiler@, files, parse, neg, p, q)));
+        ordinary_parse_test_model(h, segment, ReplayWord { value: 0, origin: None }, Ghost((fs, compiler@, files, parse, neg, p, q)));
     let ghost ((lt, entered, read, zero, eq), (compared, negated), written) = view;
     let ghost steps = seq![(lt.stack@, lt.fuel), (entered.stack@, entered.fuel),
         (read.stack@, read.fuel), (zero.stack@, zero.fuel), (eq.stack@, eq.fuel), (h.stack@, h.fuel)];
@@ -3724,6 +3726,192 @@ fn ordinary_parse_first_guard_model(
     let ghost extended = crate::front_guard::ordinary_parse_guard_path(
         fs, compiler@, parse, sites.line, sites.fields, sites.row, turns, answers, path);
     Ghost((turns, answers, extended))
+}
+
+// Consume another loop head on the same H and reuse the checked guard.
+#[verifier::spinoff_prover]
+fn ordinary_repeat_guard_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, cursor: ReplayWord,
+    compiler: &[u8], Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>,
+    Ghost(w): Ghost<Seq<ModeMachine>>, Ghost(o): Ghost<Seq<crate::front_guard::ModeAnswer>>,
+    Ghost(path): Ghost<crate::front_guard::DrivePath>,
+) -> (out: Ghost<(Seq<ModeMachine>, Seq<crate::front_guard::ModeAnswer>, crate::front_guard::DrivePath)>)
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        fs[sites.parse as int].code@.len() <= usize::MAX && render::indexed(fs, compiler@, files),
+        p.located(fs, compiler@, sites.parse, files) && p.at[4].live,
+        w.len() == 184 && o.len() == 183 && path.v.len() == 184,
+        crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, 183),
+        crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path),
+        ({
+            let a = w[183];
+            &&& a.id == sites.parse && a.vm.frame == (crate::control::ReplayFrame { pc: 4, base: 0, depth: 3 })
+            &&& a.vm.stack.len() == 0 && a.vm.fuel == old(h).fuel && a.slots.len() == 8
+            &&& a.slots[0].value == 1 && a.slots[3] == cursor
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.heap.kind() == 0 && a.heap.valid() && a.heap.handle(1)
+            &&& *old(segment) == a.segment
+        }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@.len() == 0 && old(h).fuel >= 19,
+        1 < old(h).heap@.len() <= usize::MAX && old(h).heap@[1]@.len() <= 524288,
+        old(segment).shaped() && old(segment).nodes().len() + 16 <= crate::audit_rules::K5_ROWS,
+        expansion::sourced(old(segment), cursor),
+    ensures ({
+        let (turns, answers, extended) = out@;
+        let more = cursor.value < old(h).heap@[1]@.len();
+        let b = extended.v.last();
+        &&& turns.take(184) == w && answers.take(183) == o
+        &&& extended.v.take(184) == path.v && extended.seg.take(184) == path.seg
+        &&& turns.len() == (if more { 195nat } else { 196nat })
+        &&& answers.len() + 1 == turns.len() && extended.v.len() == turns.len()
+        &&& extended.seg.len() == extended.v.len()
+        &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
+        &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, extended)
+        &&& b.active.id == sites.parse && b.active.vm.frame.pc == (if more { 13usize } else { 43usize })
+        &&& b.active.vm.fuel == final(h).fuel && final(h).fuel + 18 == old(h).fuel
+        &&& b.active.slots == w[183].slots && b.heaps.last().words() == final(h).heap@
+        &&& extended.seg.last() == *final(segment) && final(segment).shaped()
+        &&& final(segment).nodes().len() == old(segment).nodes().len() + 16
+        &&& old(h).env(final(h)) && old(h).heap@ == final(h).heap@
+        &&& final(h).fault == 0 && final(h).stack@.len() == 0
+    }),
+{
+    let ghost parse = sites.parse;
+    let ghost neg = crate::front_guard::ordinary_parse_guard_code(fs, parse, sites.line, sites.fields, sites.row);
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+        assert(render::has_positions(fs, compiler@, files, neg));
+    }
+    let ghost q = choose |q: render::Positions| #[trigger] q.located(fs, compiler@, neg, files);
+    let ghost heaps = path.v.last().heaps;
+    let ghost site = (fs, compiler@, files, parse, p);
+    binary::ordinary_parse_loop_tick(h, Ghost(site));
+    let ghost looped = *h;
+    proof { render::flow::follow(p, fs, compiler@, files, parse, 4, 5); }
+    let Ghost(view) = binary::ordinary_parse_guard_len(h, 1, cursor.value, Ghost(site));
+    let ghost (read, input) = view;
+    let ghost head = seq![(looped.stack@, looped.fuel), (read.stack@, read.fuel),
+        (input.stack@, input.fuel), (h.stack@, h.fuel)];
+    let ghost (before, answers) = crate::front_guard::ordinary_parse_guard_head(
+        fs, compiler@, parse, sites.line, sites.fields, sites.row, w, o, heaps, head);
+    proof {
+        render::flow::follow(p, fs, compiler@, files, parse, 5, 6);
+        render::flow::follow(p, fs, compiler@, files, parse, 6, 7);
+        render::flow::follow(p, fs, compiler@, files, parse, 7, 8);
+    }
+    let Ghost(view) =
+        ordinary_parse_test_model(h, segment, cursor, Ghost((fs, compiler@, files, parse, neg, p, q)));
+    let ghost ((lt, entered, read, zero, eq), (compared, negated), written) = view;
+    let ghost steps = seq![(lt.stack@, lt.fuel), (entered.stack@, entered.fuel),
+        (read.stack@, read.fuel), (zero.stack@, zero.fuel), (eq.stack@, eq.fuel), (h.stack@, h.fuel)];
+    proof {
+        assert(before.last() == before[187]);
+        assert(before[187].vm.stack == seq![cursor, expansion::lit(h.heap@[1]@.len() as u64)]);
+        assert(expansion::emitted(&before[187].segment, &compared,
+            procedure::operands(11, before[187].vm.stack), written.0));
+    }
+    let ghost (turns, answers) = crate::front_guard::ordinary_parse_guard_test(
+        fs, compiler@, parse, sites.line, sites.fields, sites.row, before, answers, heaps, steps,
+        (compared, negated, *segment), written);
+    proof {
+        assert(turns.take(184) =~= w && answers.take(183) =~= o);
+        assert forall |i: int| 183 <= i <= 188 implies ({
+            let a = #[trigger] turns[i];
+            a.id == parse && a.vm.frame.pc == i-179
+        }) by {
+            if i == 183 {
+                assert(turns[i] == w[i] && w[i] == w.last());
+            } else if i < 188 {
+                assert(turns[i] == before[i]);
+            }
+        }
+    }
+    let ghost (turns, answers, extended) = crate::front_guard::ordinary_repeat_guard_path(
+        fs, compiler@, parse, sites.line, sites.fields, sites.row, turns, answers, path,
+        cursor.value >= old(h).heap@[1]@.len());
+    Ghost((turns, answers, extended))
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_next_line_prefix(
+    a: crate::front_guard::DrivePath, b: crate::front_guard::DrivePath, start: crate::front_guard::DrivePath,
+)
+    requires a.v.len() == 184 && a.seg.len() == 184,
+        b.v.len() >= 184 && b.seg.len() >= 184,
+        start.v.len() == 179 && start.seg.len() == 179,
+        b.v.take(184) == a.v && b.seg.take(184) == a.seg,
+        a.v.take(179) == start.v && a.seg.take(179) == start.seg,
+    ensures b.v.take(179) == start.v && b.seg.take(179) == start.seg,
+{
+    assert(b.v.take(179) =~= b.v.take(184).take(179));
+    assert(b.seg.take(179) =~= b.seg.take(184).take(179));
+}
+
+// Advance the physical cursor and use the very same tagged word in Lt.
+#[verifier::spinoff_prover]
+fn ordinary_next_line_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, stop: ReplayWord,
+    cursor: &mut u64, compiler: &[u8], Ghost(fs): Ghost<Seq<procedure::Function>>,
+    Ghost(files): Ghost<render::Output>, Ghost(p): Ghost<render::Positions>,
+    Ghost(sites): Ghost<OrdinaryParseSites>, Ghost(w): Ghost<Seq<ModeMachine>>,
+    Ghost(o): Ghost<Seq<crate::front_guard::ModeAnswer>>, Ghost(path): Ghost<crate::front_guard::DrivePath>,
+) -> (out: Ghost<(Seq<ModeMachine>, Seq<crate::front_guard::ModeAnswer>, crate::front_guard::DrivePath)>)
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        fs[sites.parse as int].code@.len() <= usize::MAX && render::indexed(fs, compiler@, files),
+        p.located(fs, compiler@, sites.parse, files) && p.at[38].live && p.at[4].live,
+        w.len() == 179 && o.len() == 178 && path.v.len() == 179,
+        crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, 178),
+        crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path),
+        ({
+            let a = w[178];
+            &&& a.id == sites.parse && a.vm.frame == (crate::control::ReplayFrame { pc: 38, base: 0, depth: 3 })
+            &&& a.vm.stack.len() == 0 && a.slots.len() == 8 && a.slots[0].value == 1
+            &&& a.slots[5] == stop && a.slots[3].value == *old(cursor) && stop.value < u64::MAX
+            &&& a.vm.fuel == old(h).fuel && a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.heap.kind() == 0 && a.heap.valid() && a.heap.handle(1)
+            &&& *old(segment) == a.segment && expansion::sourced(old(segment), stop)
+        }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@.len() == 0 && old(h).fuel >= 26,
+        1 < old(h).heap@.len() <= usize::MAX && old(h).heap@[1]@.len() <= 524288,
+        old(segment).shaped() && old(segment).nodes().len() + 17 <= crate::audit_rules::K5_ROWS,
+    ensures ({
+        let (turns, answers, extended) = out@;
+        let more = stop.value as int + 1 < old(h).heap@[1]@.len();
+        let b = extended.v.last();
+        &&& turns.take(179) == w && answers.take(178) == o
+        &&& extended.v.take(179) == path.v && extended.seg.take(179) == path.seg
+        &&& turns.len() == (if more { 195nat } else { 196nat })
+        &&& answers.len() + 1 == turns.len() && extended.v.len() == turns.len()
+        &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
+        &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, extended)
+        &&& b.active.id == sites.parse && b.active.vm.frame.pc == (if more { 13usize } else { 43usize })
+        &&& b.active.vm.fuel == final(h).fuel && final(h).fuel + 25 == old(h).fuel
+        &&& b.active.slots[3] == turns[183].slots[3] && turns[183].slots[3].value == *final(cursor)
+        &&& *final(cursor) as int == stop.value as int + 1
+        &&& b.heaps.last().words() == final(h).heap@
+        &&& extended.seg.last() == *final(segment) && final(segment).shaped()
+        &&& final(segment).nodes().len() == old(segment).nodes().len() + 17
+        &&& old(h).env(final(h)) && old(h).heap@ == final(h).heap@
+        &&& final(h).fault == 0 && final(h).stack@.len() == 0
+    }),
+{
+    let (current, Ghost(view)) = ordinary_parse_advance_model(h, segment, stop, cursor, compiler,
+        Ghost(fs), Ghost(files), Ghost(p), Ghost(sites), Ghost(w), Ghost(o), Ghost(path));
+    let ghost (head, receipts, advanced) = view;
+    let Ghost(result) = ordinary_repeat_guard_model(h, segment, current, compiler, Ghost(fs),
+        Ghost(files), Ghost(p), Ghost(sites), Ghost(head), Ghost(receipts), Ghost(advanced));
+    proof {
+        let (turns, answers, extended) = result;
+        assert(turns.take(179) =~= w && answers.take(178) =~= o);
+        assert(extended.v.take(184) == advanced.v && extended.seg.take(184) == advanced.seg);
+        ordinary_next_line_prefix(advanced, extended, path);
+        assert(turns[183] == head[183]);
+    }
+    Ghost(result)
 }
 
 // Carry the first line guard into the existing counter and scanner call.

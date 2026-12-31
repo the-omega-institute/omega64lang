@@ -1480,7 +1480,7 @@ pub(super) fn ordinary_parse_loop_tick(
 }
 
 #[verifier::spinoff_prover]
-pub(super) fn ordinary_parse_first_len(
+pub(super) fn ordinary_parse_guard_len(
     h: &mut H, source: u64, cursor: u64,
     Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
 ) -> (out: Ghost<(H, H)>)
@@ -1492,10 +1492,10 @@ pub(super) fn ordinary_parse_first_len(
         &&& fs[id as int].code@[6].kind == Kind::Local(crate::control::Local::Get(0))
         &&& fs[id as int].code@[7].kind == Kind::Op(13)
     }),
-    source == 1 && cursor == 0,
+    source == 1,
     old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
-    old(h).stack@.len() == 0 && old(h).heap@.len() == 44,
-    old(h).heap@[1]@.len() <= 524288 && old(h).fuel <= 499999795 && old(h).fuel >= 5,
+    old(h).stack@.len() == 0 && 1 < old(h).heap@.len() <= usize::MAX,
+    old(h).heap@[1]@.len() <= 524288 && old(h).fuel >= 5,
     ensures ({
         let (cursor_read, len_input) = out@;
         &&& old(h).env(&cursor_read) && cursor_read.heap@ == old(h).heap@
@@ -1532,7 +1532,7 @@ pub(super) fn ordinary_parse_first_len(
     Ghost((cursor_read, next))
 }
 
-// Bind the first loop guard to the real less-than, not call, and take.
+// Bind the loop guard to the real less-than, not call, and take.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_parse_test(
     h: &mut H,
@@ -1548,17 +1548,18 @@ pub(super) fn ordinary_parse_test(
         &&& fs[id as int].code@[10].kind == Kind::If(13)
     }),
     old(h).fault == 0 && old(h).mode == 0 && old(h).table == 0,
-    old(h).stack@ == seq![0u64, old(h).heap@[1]@.len() as u64],
-    0 < old(h).heap@[1]@.len() <= 524288 && old(h).heap@.len() == 44,
+    old(h).stack@ == seq![old(h).stack@[0], old(h).heap@[1]@.len() as u64],
+    1 < old(h).heap@.len() && old(h).heap@[1]@.len() <= 524288,
     old(h).fuel >= 12,
     ensures ({
         let (branch, view) = out;
         let (lt, entered, read, zero, eq) = view@;
-        &&& !branch && lt.stack@ == seq![1u64] && lt.fuel + 4 == old(h).fuel
+        let less = if old(h).stack@[0] < old(h).stack@[1] { 1u64 } else { 0u64 };
+        &&& branch == (less == 0) && lt.stack@ == seq![less] && lt.fuel + 4 == old(h).fuel
         &&& entered.stack@.len() == 0 && entered.fuel + 1 == lt.fuel
-        &&& read.stack@ == seq![1u64] && read.fuel + 1 == entered.fuel
-        &&& zero.stack@ == seq![1u64, 0u64] && zero.fuel + 1 == read.fuel
-        &&& eq.stack@ == seq![0u64] && eq.fuel + 4 == zero.fuel
+        &&& read.stack@ == seq![less] && read.fuel + 1 == entered.fuel
+        &&& zero.stack@ == seq![less, 0u64] && zero.fuel + 1 == read.fuel
+        &&& eq.stack@ == seq![(1u64 - less) as u64] && eq.fuel + 4 == zero.fuel
         &&& final(h).stack@.len() == 0 && final(h).fuel + 1 == eq.fuel
         &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0
     }),
@@ -1584,21 +1585,23 @@ pub(super) fn ordinary_parse_test(
         ordinary_guard_statement(q, fs, bytes, files, neg, 1);
         ordinary_guard_statement(q, fs, bytes, files, neg, 2);
         ordinary_guard_statement(q, fs, bytes, files, neg, 3);
-        render::entry_step(q, fs, bytes, files, neg, seq![1u64], (h.fuel-4) as usize, 0);
+        let less = if h.stack@[0] < h.stack@[1] { 1u64 } else { 0u64 };
+        render::entry_step(q, fs, bytes, files, neg, seq![less], (h.fuel-4) as usize, 0);
     }
+    let ghost less = if h.stack@[0] < h.stack@[1] { 1u64 } else { 0u64 };
     let _ = h.op(11);
     let ghost lt = *h;
-    proof { assert(lt.stack@ =~= seq![1u64]); }
+    proof { assert(lt.stack@ =~= seq![less]); }
     let condition = h.take();
     let ghost entered = *h;
     let _ = h.p(condition);
     let ghost read = *h;
     let _ = h.p(0);
     let ghost zero = *h;
-    proof { assert(zero.stack@ =~= seq![1u64, 0u64]); }
+    proof { assert(zero.stack@ =~= seq![less, 0u64]); }
     let _ = h.op(10);
     let ghost eq = *h;
-    proof { assert(eq.stack@ =~= seq![0u64]); }
+    proof { assert(eq.stack@ =~= seq![(1u64 - less) as u64]); }
     let branch = h.take();
     (branch != 0, Ghost((lt, entered, read, zero, eq)))
 }
