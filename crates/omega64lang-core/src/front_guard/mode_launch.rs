@@ -7028,7 +7028,15 @@ proof fn ordinary_parse_resume(
     let q = b.launch_point(heaps);
     assert(step_result::<()>(fs, a.id as int, a.vm, a.vm, Ok(ReplayProgress::Returned)));
     assert(step_result::<()>(fs, caller.id as int, at.vm, b.vm, Ok(ReplayProgress::Moved)));
-    assert(p.callers =~= q.callers.push(caller.launch_point(heaps).active));
+    reveal(ModeMachine::launch_point);
+    reveal(Waiting::launch_frame);
+    let saved = caller.launch_point(heaps).active;
+    assert(p.callers =~= q.callers.push(saved));
+    assert(p.callers.len() > 0 && q.callers == p.callers.drop_last());
+    assert(p.callers.last() == saved && p.active.kind(fs) == k);
+    assert(q.active.id == saved.id && q.active.slots == saved.slots);
+    assert(p.active.vm == a.vm && q.active.vm == b.vm);
+    assert(at.vm == (ReplayState { frame: saved.vm.frame, ..p.active.vm }));
     assert(p.resume(fs, q));
     (b, q)
 }
