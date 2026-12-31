@@ -8932,6 +8932,194 @@ pub(super) proof fn mode_zero_parse_table_handoff(fs: Seq<Function>, bytes: Seq<
     end
 }
 
+// Read the actual five render arguments before entering sel_column_proofs.
+#[verifier::spinoff_prover]
+proof fn ordinary_render_selector_args(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    start: int, parse: usize, render: usize, selector: usize, pc: int)
+    requires vm_prefix(fs, bytes, v), 0 <= start && start+6 < v.len(),
+        render_rows(fs, parse, render, selector, pc), v[start].active.id == render,
+        v[start].active.vm.frame.pc == pc-5, v[start].active.slots.len() == 12,
+    ensures ({
+        let a = v[start];
+        let c = v[start+5];
+        let b = v[start+6];
+        let l = a.active.slots;
+        &&& c.active.id == render && c.active.vm.frame.pc == pc && c.callers == a.callers
+        &&& c.call(fs,b) && b.active.id == selector && b.active.vm.frame.pc == 0
+        &&& b.active.vm.stack == a.active.vm.stack && b.active.slots.len() == 36
+        &&& b.active.slots[0] == l[4] && b.active.slots[1] == l[7] && b.active.slots[2] == l[8]
+        &&& b.active.slots[3] == l[5] && b.active.slots[4] == l[2]
+        &&& b.active.slots[5] == arg(0) && b.active.slots[6] == arg(0)
+        &&& b.active.vm.fuel+10 == a.active.vm.fuel
+    }),
+{
+    reveal(render_rows);
+    reveal(string_local);
+    RowTrace::launch_vm_step(fs, bytes, v, start);
+    v[start].launch_vm_data(fs, bytes, v[start+1]);
+    RowTrace::launch_vm_step(fs, bytes, v, start+1);
+    v[start+1].launch_vm_data(fs, bytes, v[start+2]);
+    RowTrace::launch_vm_step(fs, bytes, v, start+2);
+    v[start+2].launch_vm_data(fs, bytes, v[start+3]);
+    RowTrace::launch_vm_step(fs, bytes, v, start+3);
+    v[start+3].launch_vm_data(fs, bytes, v[start+4]);
+    RowTrace::launch_vm_step(fs, bytes, v, start+4);
+    v[start+4].launch_vm_data(fs, bytes, v[start+5]);
+    RowTrace::launch_vm_step(fs, bytes, v, start+5);
+}
+
+// The observed interval keeps just the row table and the render slot
+// carrying its handle. Other buffers can be written by either frame.
+#[verifier::opaque]
+pub(super) open spec fn ordinary_render_selector_span(fs: Seq<Function>, v: Seq<RowPoint>,
+    at: int, args: int) -> bool {
+    let b = v[at];
+    let d = b.callers.len();
+    let t = b.active.slots[4].value;
+    &&& forall |j: int| at <= j < args ==> ({
+        let x = #[trigger] v[j];
+        &&& d <= x.callers.len()
+        &&& x.callers.len() == d ==> ({
+            let kind = x.active.kind(fs);
+            &&& !matches!(kind, Kind::Return | Kind::Finish)
+            &&& match kind {
+                Kind::Local(Local::Set(k)) => k != 4 && k < x.active.slots.len(),
+                _ => true,
+            }
+        })
+    })
+    &&& forall |j: int| at-3 <= j < args+6 ==> ({
+        let x = #[trigger] v[j];
+        outside_fields(x.active.kind(fs), x.active.vm.stack, x.active.vm.frame.base, t, t as nat+1)
+    })
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_render_selector_edges(fs: Seq<Function>, bytes: Seq<u8>,
+    v: Seq<RowPoint>, at: int, args: int, trace: RowTrace)
+    requires vm_prefix(fs, bytes, v), 3 <= at <= args && args+6 < v.len(),
+        ordinary_render_selector_span(fs, v, at, args),
+        trace.points == v.subrange(at-3,args+7),
+        trace.ready == vm_trace(fs,v,(args+6) as nat).ready.subrange(at-3,args+6),
+        ({
+            let t = v[at].active.slots[4].value;
+            0 < t < v[at-3].heaps.last().words().len()
+        }),
+    ensures trace.kept_path(fs,bytes,v[at].active.slots[4].value,v[at].active.slots[4].value as nat+1),
+{
+    reveal(ordinary_render_selector_span);
+    let start = at-3;
+    let t = v[at].active.slots[4].value;
+    let entry = args+6;
+    let n = (entry-start) as nat;
+    vm_project(fs, bytes, v, entry as nat);
+    let full = vm_trace(fs, v, entry as nat);
+    assert forall |k: int| 0 <= k < n implies ({
+        let x = #[trigger] trace.points[k];
+        &&& trace.edge(fs, bytes, k)
+        &&& outside_fields(x.active.kind(fs), x.active.vm.stack, x.active.vm.frame.base, t, t as nat+1)
+    }) by {
+        assert(trace.points[k+1] == full.points[start+k+1]);
+        assert(trace.ready[k] == full.ready[start+k] && full.edge(fs,bytes,start+k));
+        assert(outside_fields(v[start+k].active.kind(fs), v[start+k].active.vm.stack,
+            v[start+k].active.vm.frame.base, t, t as nat+1));
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_render_selector_live(fs: Seq<Function>, v: Seq<RowPoint>,
+    at: int, args: int, trace: RowTrace)
+    requires 3 <= at <= args && args+6 < v.len(),
+        ordinary_render_selector_span(fs, v, at, args),
+        trace.points == v.subrange(at-3,args+7), trace.points.len() == trace.ready.len()+1,
+    ensures trace.live_slot(fs,3,args-(at-3),v[at].callers.len(),4),
+{
+    reveal(ordinary_render_selector_span);
+    let start = at-3;
+    let d = v[at].callers.len();
+    assert forall |k: int| 3 <= k < args-start implies ({
+        let x = #[trigger] trace.points[k];
+        &&& d <= x.callers.len()
+        &&& x.callers.len() == d ==> ({
+            let op = x.active.kind(fs);
+            &&& !matches!(op,Kind::Return | Kind::Finish)
+            &&& if let Kind::Local(Local::Set(s)) = op { s != 4 && s < x.active.slots.len() } else { true }
+        })
+    }) by {
+        assert(trace.points[k] == v[start+k]);
+    }
+}
+
+/// Build the original table-transfer receipt on the observed drive. It
+/// ends at selector entry, where the row counters still start at zero.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_render_selector_handoff(fs: Seq<Function>, bytes: Seq<u8>,
+    stored: DrivePath, drive: DrivePath, args: int, parse: usize, render: usize, selector: usize,
+    pc: int, advances: Seq<int>) -> (out: ParsedColumns)
+    requires drive.follows(stored), vm_prefix(fs, bytes, drive.v),
+        render_rows(fs, parse, render, selector, pc), ({
+            let v = drive.v;
+            let at = stored.v.len()-1;
+            let a = v[at-3];
+            let b = stored.v.last();
+            let t = b.active.slots[4].value;
+            &&& 121 <= at && at <= args && args+6 < v.len()
+            &&& a.active.id == parse && a.active.slots.len() == 8
+            &&& a.active.vm.frame.pc+2 == fs[parse as int].code@.len()
+            &&& a.callers == b.callers.push(v[118].active)
+            &&& v[118].active.id == render && v[118].active.vm.frame.pc == 2
+            &&& v[118].active.slots.len() == 12
+            &&& v[at-2].resume(fs,v[at-1])
+            &&& a.active.slots[2] == b.active.slots[4]
+            &&& a.heaps.len() > 0 && a.heaps.last().valid() && 0 < t < a.heaps.last().words().len()
+            &&& b.active.id == render && b.active.vm.frame.pc == 4 && b.active.slots.len() == 12
+            &&& v[args].active.id == render && v[args].active.vm.frame.pc == pc-5
+            &&& v[args].callers.len() == b.callers.len() && v[args].active.slots.len() == 12
+            &&& ordinary_render_selector_span(fs, v, at, args)
+        }),
+    ensures ({
+        let v = drive.v;
+        let start = stored.v.len()-4;
+        let entry = v[args+6];
+        let word = stored.v.last().active.slots[4];
+        &&& out.transfer(fs,bytes,selector,entry)
+        &&& out.trace.points == v.subrange(start,args+7)
+        &&& out.trace.points[0] == v[start] && out.trace.points.last() == entry
+        &&& out.parse == parse && out.render == render && out.advances == advances
+        &&& out.call+start == args+5 && out.rows() == word.value
+        &&& out.cells() == stored.v.last().heaps.last().words()[out.rows() as int]@
+        &&& entry.active.slots[0] == word && entry.active.slots[5] == arg(0)
+        &&& entry.active.slots[6] == arg(0)
+        &&& entry.heaps.last().words()[out.rows() as int]@ == out.cells()
+    }),
+{
+    reveal(ParsedColumns::transfer);
+    let v = drive.v;
+    let at = stored.v.len()-1;
+    let start = at-3;
+    let a = v[start];
+    let b = v[at];
+    let d = b.callers.len();
+    let word = b.active.slots[4];
+    let t = word.value;
+    let entry = args+6;
+    assert(b == stored.v.last());
+    let full = vm_trace(fs, v, entry as nat);
+    let trace = RowTrace { points: v.subrange(start,entry+1), ready: full.ready.subrange(start,entry) };
+    ordinary_render_selector_edges(fs, bytes, v, at, args, trace);
+    ordinary_render_selector_live(fs, v, at, args, trace);
+    assert(trace.points[0] == a && trace.points[3] == b);
+    assert(trace.points.last() == v[entry]);
+    let out = ParsedColumns { trace, parse, render, call: args+5-start, advances };
+    ordinary_render_selector_args(fs, bytes, v, args, parse, render, selector, pc);
+    assert(v[entry].callers.len() == d+1);
+    trace.saved_slot(fs, bytes, t, 3, args-start, d, 4, args-start);
+    assert(out.transfer(fs,bytes,selector,v[entry]));
+    trace.table_prefix(fs, bytes, t, t as nat+1, 3);
+    out.delivered(fs, bytes, selector, v[entry]);
+    out
+}
+
 // PC26 allocates; the next three local instructions determine the two
 // complete words consumed by cat at PC30.
 #[verifier::spinoff_prover]
