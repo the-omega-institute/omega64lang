@@ -6966,9 +6966,10 @@ proof fn ordinary_parse_resume(
 ) -> (out: (ModeMachine, RowPoint))
     requires valid_program(fs, PRIMITIVES@), a.id < caller.id < fs.len(),
         a.vm.frame.pc < fs[a.id as int].code@.len() <= usize::MAX,
-        matches!(fs[a.id as int].code@[a.vm.frame.pc as int].kind,
-            Kind::Return | Kind::Finish)
-            && fs[a.id as int].code@[a.vm.frame.pc as int].depth == 1,
+        ({
+            let ins = fs[a.id as int].code@[a.vm.frame.pc as int];
+            matches!(ins.kind, Kind::Return | Kind::Finish) && ins.depth == 1
+        }),
         a.vm.frame.base == 0 && a.vm.stack.len() == 1 && caller.vm.frame.base == 0,
         caller.vm.frame.pc + 1 < fs[caller.id as int].code@.len() <= usize::MAX,
         fs[caller.id as int].code@[caller.vm.frame.pc as int].kind == Kind::Call(a.id),
