@@ -10746,6 +10746,74 @@ fn ordinary_first_line_from_native_guard(
     Ok((segment, counted, scan, Ghost((ready, before, row_at))))
 }
 
+type NativeOrdinaryFirstLf = (crate::scalar_closure::ReplaySegment, bool, ReplayWord, ReplayWord,
+    Ghost<(OrdinaryLineTrace, crate::front_guard::LineScan, render::Positions)>);
+
+// Consume the initial empty physical line on the admitted native receiver.
+#[verifier::spinoff_prover]
+fn ordinary_first_lf_from_native_guard(
+    h: &mut H, entered: NativeOrdinaryGuarded, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(root): Ghost<crate::procedure::ReplayStart>, Ghost(sites): Ghost<OrdinaryParseSites>,
+    Ghost(input): Ghost<Seq<u8>>,
+) -> (out: Result<NativeOrdinaryFirstLf, crate::scalar_closure::SealFault>)
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@), fs[sites.parse as int].code@.len() <= usize::MAX,
+        ordinary_native_guarded(fs, compiler@, files, root, sites.parse, input, old(h), entered),
+        0 < input.len() && input[0] == 10,
+    ensures old(h).env(final(h)) && final(h).fault == 0,
+        out.is_ok() ==> ({
+            let (segment, at_end, current, counted, view) = out.unwrap();
+            let (resumed, scan, parse_at) = view@;
+            let (admitted, original_at) = entered.3@;
+            let a = admitted.0.last();
+            let b = resumed.0.last();
+            &&& parse_at == original_at && ordinary_line_extends(admitted, resumed)
+            &&& resumed.0.len() == resumed.1.len()+1 && resumed.2.v.len() == resumed.0.len()
+            &&& resumed.2.seg.len() == resumed.0.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, resumed.0, resumed.1, 5, resumed.1.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, resumed.0, resumed.2)
+            &&& scan.passes.len() == 1 && scan.end.slots[1].value == 0
+            &&& counted.value == 1 && current.value == 1 && at_end == (input.len() == 1)
+            &&& b.id == sites.parse && b.vm.frame == (crate::control::ReplayFrame {
+                pc: if at_end { 43 } else { 13 }, ..a.vm.frame })
+            &&& b.callers == a.callers
+            &&& b.slots == a.slots.update(3, current).update(4, counted)
+                .update(5, scan.end.slots[1]).update(6, expansion::lit(44))
+            &&& b.segment == segment && resumed.2.seg.last() == segment && segment.shaped()
+            &&& expansion::sourced(&segment, current) && expansion::sourced(&segment, counted)
+            &&& b.heap.kind() == 0 && b.heap.valid() && b.heap.balanced()
+            &&& b.heap.words() == final(h).heap@ && b.heap.free() == final(h).memory
+            &&& old(h).empty_added(final(h)) && final(h).heap@[42]@.len() == 0
+            &&& b.vm.fuel == final(h).fuel && final(h).fuel == 499999690
+            &&& b.vm.stack.len() == 0 && final(h).stack@.len() == 0
+            &&& (if at_end { parse_at.at[43].live } else { parse_at.at[13].live })
+        }),
+{
+    reveal(ordinary_native_guarded);
+    let (mut segment, _, _, Ghost(entry)) = entered;
+    let ghost (trace, parse_at) = entry;
+    proof {
+        crate::front_guard::ordinary_parse_count_code(fs, sites.parse, sites.line, sites.fields, sites.row);
+        crate::front_guard::ordinary_zero_fields_code(fs, sites.parse, sites.line, sites.fields, sites.row);
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, trace.0, trace.2);
+        crate::buffer_rules::replay_limits();
+        assert(render::has_positions(fs, compiler@, files, sites.line));
+        assert(render::has_positions(fs, compiler@, files, sites.fields));
+        assert(h.heap@.len() == 44);
+    }
+    let ghost line_at = choose |p: render::Positions| #[trigger] p.located(fs, compiler@, sites.line, files);
+    let ghost fields_at = choose |p: render::Positions| #[trigger] p.located(fs, compiler@, sites.fields, files);
+    let zero = crate::control::literal(0);
+    let mut count = 0;
+    let mut cursor = 0;
+    let (at_end, current, counted, Ghost(view)) = ordinary_counted_empty_visit_model(
+        h, &mut segment, &mut count, zero, &mut cursor, zero, compiler, Ghost(input),
+        Ghost(fs), Ghost(files), Ghost(parse_at), Ghost(line_at), Ghost(fields_at), Ghost(sites), Ghost(trace))?;
+    let ghost (resumed, scan) = view;
+    Ok((segment, at_end, current, counted, Ghost((resumed, scan, parse_at))))
+}
+
 // Feed the actual f4 result and saved byte to the original blank decision.
 #[verifier::spinoff_prover]
 fn ordinary_line_noncomment_blank_decide(
