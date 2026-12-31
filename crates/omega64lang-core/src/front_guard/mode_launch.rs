@@ -13377,7 +13377,7 @@ pub(crate) proof fn ordinary_lookup_long_first_code(fs: Seq<Function>, row: usiz
     assert(lookup == called_at(fs, row, 17));
     crate::audit_rules::buffer_rows();
     crate::procedure::next_depth(fs, PRIMITIVES@, lookup as int, 10, false, 0, 1);
-    crate::procedure::next_depth(fs, PRIMITIVES@, lookup as int, 11, false, 1, 2);
+    crate::procedure::next_depth(fs, PRIMITIVES@, lookup as int, 11, false, 0, 1);
     crate::procedure::next_depth(fs, PRIMITIVES@, lookup as int, 12, false, 2, 1);
 }
 
