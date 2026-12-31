@@ -2132,6 +2132,156 @@ pub(crate) proof fn ordinary_field_space_path(
     (turns, answers, ext)
 }
 
+// Recover the local instruction or arithmetic result using the same path and segment.
+proof fn ordinary_field_space_witness_local_at(
+    fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, i: int,
+)
+    requires vm_prefix(fs, bytes, v), 0 <= i && i+1 < v.len(),
+        v[i].active.kind(fs) is Local,
+    ensures parse_local(fs, v[i].active.id, v[i].active.vm, v[i+1].active.vm,
+        v[i].active.slots, v[i+1].active.slots),
+        v[i+1].heaps == v[i].heaps && v[i+1].callers == v[i].callers,
+{
+    ordinary_parse_guard_edge(fs, bytes, v, i);
+    v[i].launch_vm_data(fs, bytes, v[i+1]);
+    reveal(string_local);
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_field_space_witness_numeric_at(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath, i: int, op: usize)
+    requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        0 <= i && i+1 < path.v.len(), op <= 11, path.v[i].active.kind(fs) == Kind::Op(op),
+    ensures blank_op(fs, path.v[i].active.id, path.v[i].active.vm, path.v[i+1].active.vm),
+{
+    let v = path.v;
+    let s = path.seg;
+    ordinary_parse_guard_edge(fs, bytes, v, i);
+    RowTrace::ordinary_operation_on(fs, bytes, v, s, i);
+    assert(exists |before: &ReplaySegment, after: &ReplaySegment| #[trigger]
+        record_result(Kind::Op(op), v[i].active.vm, v[i+1].active.vm, before, after)) by {
+        assert(record_result(Kind::Op(op), v[i].active.vm, v[i+1].active.vm, &s[i], &s[i+1]));
+    }
+    RowTrace::launch_vm_numeric(fs, bytes, v[i], v[i+1], op);
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_field_space_witness_piece(
+    fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath, first: int, space: FieldSpace, pc: int,
+)
+    requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        0 <= first && first+15 < path.v.len(),
+        (pc == 0 || pc == 3 || pc == 7 || pc == 11),
+        space.entered == path.v[first], space_code(fs, space.entered.active.id),
+        space.space == Seq::new(16, |i: int| path.v[first+i].active.vm),
+        forall |i: int| first <= i <= first+15 ==> ({
+            let r = #[trigger] path.v[i];
+            &&& r.active.id == space.entered.active.id && r.active.vm.frame.pc == i-first
+            &&& r.active.slots == space.entered.active.slots
+        }),
+    ensures space.piece(fs, pc),
+{
+    let v = path.v;
+    let i = first+pc;
+    assert(v[i].active.vm.frame.pc == pc && v[i+1].active.vm.frame.pc == pc+1
+        && v[i+2].active.vm.frame.pc == pc+2);
+    ordinary_field_space_witness_local_at(fs, bytes, v, i);
+    ordinary_field_space_witness_local_at(fs, bytes, v, i+1);
+    ordinary_field_space_witness_numeric_at(fs, bytes, path, i+2, 10);
+    if pc != 0 {
+        assert(v[i+3].active.vm.frame.pc == pc+3);
+        ordinary_field_space_witness_numeric_at(fs, bytes, path, i+3, 8);
+    }
+    reveal(FieldSpace::piece);
+}
+
+proof fn ordinary_field_space_witness_context(
+    fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, first: int, last: int,
+)
+    requires vm_prefix(fs, bytes, v), 0 <= first <= last < v.len(),
+        forall |i: int| first <= i < last ==> ({
+            let k = (#[trigger] v[i]).active.kind(fs);
+            matches!(k, Kind::Local(_) | Kind::Op(8 | 10))
+        }),
+    ensures v[last].callers == v[first].callers && v[last].heaps == v[first].heaps,
+    decreases last-first,
+{
+    if first < last {
+        let i = last-1;
+        ordinary_field_space_witness_context(fs, bytes, v, first, i);
+        ordinary_parse_guard_edge(fs, bytes, v, i);
+        v[i].launch_vm_data(fs, bytes, v[last]);
+    }
+}
+
+// The body and mask must be the space call and following four instructions on one ordinary path.
+#[verifier::spinoff_prover]
+proof fn ordinary_field_space_witness(
+    fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, path: DrivePath,
+    fields: usize, child: usize, j: int, pc: int,
+) -> (space: FieldSpace)
+    requires mode_zero_parse_prefix(fs, bytes, w, path),
+        0 <= j && j+22 < path.v.len(), 0 <= pc && (pc == 21 || pc == 46),
+        ordinary_field_space_witness_sites(fs, path.v, fields, child, j, pc),
+    ensures space.steps(fs, fields, path.v[j]), space.test == path.v[j+22].active.vm,
+        space.resumed == path.v[j+18], space.exit == path.v[j+17],
+{
+    reveal(mode_zero_parse_prefix);
+    let v = path.v;
+    let s = FieldSpace {
+        call: v[j+1], entered: v[j+2], space: Seq::new(16, |i: int| v[j+2+i].active.vm),
+        exit: v[j+17], resumed: v[j+18], literal: v[j+19].active.vm, equal: v[j+20].active.vm,
+        combine: v[j+21].active.vm, test: v[j+22].active.vm,
+    };
+    assert(v[j].active.id == fields && v[j].active.vm.frame.pc == pc);
+    assert(v[j+1].active.kind(fs) == Kind::Call(child));
+    assert(v[j+17].active.kind(fs) == Kind::Finish);
+    ordinary_field_space_witness_local_at(fs, bytes, v, j);
+    ordinary_parse_guard_edge(fs, bytes, v, j+1);
+    ordinary_parse_guard_edge(fs, bytes, v, j+17);
+    ordinary_field_space_witness_piece(fs, bytes, path, j+2, s, 0);
+    ordinary_field_space_witness_piece(fs, bytes, path, j+2, s, 3);
+    ordinary_field_space_witness_piece(fs, bytes, path, j+2, s, 7);
+    ordinary_field_space_witness_piece(fs, bytes, path, j+2, s, 11);
+    ordinary_field_space_witness_local_at(fs, bytes, v, j+18);
+    ordinary_field_space_witness_local_at(fs, bytes, v, j+19);
+    ordinary_field_space_witness_numeric_at(fs, bytes, path, j+20, 10);
+    ordinary_field_space_witness_numeric_at(fs, bytes, path, j+21, 8);
+    assert(s.call.call(fs, s.entered) && s.exit.resume(fs, s.resumed));
+    assert(s.exit.active.id == s.entered.active.id && s.exit.active.slots == s.entered.active.slots);
+    assert(s.call.heaps == v[j].heaps && s.call.callers == v[j].callers);
+    assert forall |i: int| j+2 <= i < j+17 implies ({
+        let k = (#[trigger] v[i]).active.kind(fs);
+        matches!(k, Kind::Local(_) | Kind::Op(8 | 10))
+    }) by {
+        let k = i-j-2;
+        assert(0 <= k && k < 15 && (k < 3 || 3 <= k < 7 || 7 <= k < 11 || 11 <= k < 15));
+        assert(k == 0 || k == 1 || k == 2 || k == 3 || k == 4 || k == 5 || k == 6
+            || k == 7 || k == 8 || k == 9 || k == 10 || k == 11 || k == 12 || k == 13 || k == 14);
+    }
+    ordinary_field_space_witness_context(fs, bytes, v, j+2, j+17);
+    reveal(FieldSpace::steps);
+    s
+}
+
+spec fn ordinary_field_space_witness_sites(
+    fs: Seq<Function>, v: Seq<RowPoint>, fields: usize, child: usize, j: int, pc: int,
+) -> bool {
+    let c = fs[fields as int].code@;
+    &&& fields < fs.len() && pc+5 < c.len() && space_code(fs, child)
+    &&& c[pc].kind == Kind::Local(Local::Get(5)) && c[pc+1].kind == Kind::Call(child)
+    &&& c[pc+2].kind == Kind::Local(Local::Get(5)) && c[pc+3].kind == Kind::Local(Local::Push(12))
+    &&& c[pc+4].kind == Kind::Op(10) && c[pc+5].kind == Kind::Op(8)
+    &&& forall |i: int| j+2 <= i <= j+17 ==> ({
+        let r = #[trigger] v[i];
+        &&& r.active.id == child && r.active.vm.frame.pc == i-j-2 && r.active.slots == v[j+2].active.slots
+    })
+    &&& forall |i: int| (j <= i <= j+1 || j+18 <= i <= j+22) ==> ({
+        let r = #[trigger] v[i];
+        &&& r.active.id == fields && r.active.vm.frame.pc == pc+(if i < j+2 {i-j} else {i-j-16})
+        &&& r.active.slots == v[j].active.slots
+    })
+}
+
 // Reuse the field scan's decoded code and obtain the five actual depths.
 #[verifier::spinoff_prover]
 pub(crate) proof fn ordinary_field_blank_code(
