@@ -7507,6 +7507,7 @@ fn ordinary_line_fields_model(
             let a = trace.0.last();
             let b = turns.last();
             let end = crate::front_guard::line_limit(input, start.value as int);
+            let before = trace.2.v.last().heaps.last();
             &&& ordinary_line_extends(trace, (turns, answers, extended))
             &&& turns.len() == answers.len()+1 && extended.v.len() == turns.len() && extended.seg.len() == turns.len()
             &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
@@ -7514,6 +7515,9 @@ fn ordinary_line_fields_model(
             &&& p.at[25].live && p.emit[25] && extended.v.last().active.kind(fs) == Kind::Call(sites.fields)
             &&& stop == scan.end.slots[1] && stop.value == end && expansion::sourced(final(segment), stop)
             &&& scan.passes.len() == end-start.value+1
+            &&& scan.end.slots.len() == 2 && scan.end == extended.v[extended.v.len()-8].active
+            &&& scan.steps(fs, sites.line, &before, source, start.value as int, scan.passes.len(), stop.value)
+            &&& extended.v.last().heaps.len() > 0 && extended.v.last().heaps.last() == before
             &&& b.id == sites.parse && b.vm.frame == (crate::control::ReplayFrame { pc: 25, ..a.vm.frame })
             &&& b.vm.stack == seq![a.slots[0], start, stop, expansion::lit(1)]
             &&& b.slots == a.slots.update(5, stop) && b.callers == a.callers && b.heap == a.heap && b.files == a.files
@@ -7547,6 +7551,7 @@ fn ordinary_line_fields_model(
         let b = turns.last();
         let end = crate::front_guard::line_limit(input, start.value as int);
         assert(scanned.0.last().vm.stack.last() == stop);
+        assert(scanned.2.v[call] == trace.2.v.last());
         assert(stop == scan.end.slots[1] && stop.value == end);
         assert(scanned.2.v[call].active.vm.stack == a.vm.stack);
         assert(scan.passes.len() == end-start.value+1);
@@ -7833,7 +7838,8 @@ fn ordinary_observed_fields_arguments(
         let b = turns.last();
         let j = path.v.len()-1;
         let stop = scan.end.slots[1];
-        let start = path.v[call].active.vm.stack[1].value as int;
+        let from = path.v[call];
+        let start = from.active.vm.stack[1].value as int;
         &&& turns.len() == w.len()+5 && answers.len() == o.len()+5
         &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
         &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
@@ -7844,6 +7850,9 @@ fn ordinary_observed_fields_arguments(
         &&& b.id == sites.parse && b.vm.frame == (crate::control::ReplayFrame { pc: 25, ..a.vm.frame })
         &&& p.at[25].live && p.emit[25] && extended.v.last().active.kind(fs) == Kind::Call(sites.fields)
         &&& path.v[j-1].resume(fs, path.v[j]) && scan.end == path.v[j-2].active
+        &&& scan.end.slots.len() == 2
+        &&& scan.steps(fs, sites.line, &from.heaps.last(), from.active.vm.stack[0].value,
+            start, scan.passes.len(), stop.value)
         &&& stop == a.vm.stack.last() && end == stop.value
         &&& end == crate::front_guard::line_limit(input, start) && scan.passes.len() == end - start + 1
         &&& path.v[j].active.vm.fuel + 30*(end-start) + (if end == input.len() {14int} else {26int})
@@ -7854,6 +7863,7 @@ fn ordinary_observed_fields_arguments(
         &&& final(h).fuel + 5 == old(h).fuel && final(h).fault == 0 && old(h).env(final(h))
         &&& b.heap == a.heap && final(h).heap@ == old(h).heap@ && b.callers == a.callers && b.files == a.files
         &&& extended.v.last().heaps == path.v.last().heaps
+        &&& extended.v.last().heaps.len() > 0 && extended.v.last().heaps.last() == from.heaps.last()
         &&& b.segment == a.segment && extended.seg.last() == path.seg.last()
     }),
 {
