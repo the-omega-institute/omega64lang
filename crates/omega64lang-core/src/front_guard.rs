@@ -88535,6 +88535,8 @@ pub(crate) use mode_launch::{
     ordinary_zero_fields_scan, ordinary_zero_fields_scan_at, ordinary_empty_skip_code, ordinary_parse_fields_gate_path,
     ordinary_row_call_setup_code, ordinary_row_call_setup_path, ordinary_row_call_setup_words,
     ordinary_row_length_code, ordinary_row_length_path,
+    ordinary_row_limit_code, ordinary_row_limit_start, ordinary_row_limit_measured,
+    ordinary_row_limit_path,
     ordinary_parse_advance_code, ordinary_parse_advance_path,
     ordinary_repeat_guard_path,
     ordinary_field_read_code, ordinary_field_read_start, ordinary_field_read_states, ordinary_field_read_path,

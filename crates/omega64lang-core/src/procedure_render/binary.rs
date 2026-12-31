@@ -3282,6 +3282,50 @@ pub(super) fn ordinary_row_length_read(
     (length, Ghost(steps))
 }
 
+// Evaluate the original row-capacity branch with the length just read.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_row_limit_read(
+    h: &mut H, length: u64, Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+) -> (out: (bool, Ghost<Seq<(Seq<u64>, u64)>>))
+    requires ({
+        let (fs, bytes, files, row, p) = site;
+        &&& row < fs.len() && crate::front_guard::parse_write_code(fs,row)
+        &&& procedure::valid_program(fs,PRIMITIVES@) && fs[row as int].code@.len() <= usize::MAX
+        &&& p.located(fs,bytes,row,files) && p.at[3].live
+    }),
+    old(h).fault == 0 && old(h).stack@.len() == 0 && old(h).fuel >= 7,
+    ensures ({
+        let (full, view) = out;
+        let measured = view@;
+        &&& full == (length == 45056) && measured.len() == 3
+        &&& measured[0].0 == seq![length] && measured[0].1+1 == old(h).fuel
+        &&& measured[1].0 == seq![length,45056u64] && measured[1].1+2 == old(h).fuel
+        &&& measured[2].0 == seq![full as u64] && measured[2].1+6 == old(h).fuel
+        &&& final(h).stack@.len() == 0 && final(h).fault == 0 && final(h).fuel+7 == old(h).fuel
+        &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@
+        &&& site.4.at[if full { 7int } else { 12 }].live
+    }),
+{
+    proof {
+        let (fs, bytes, files, row, p) = site;
+        crate::front_guard::ordinary_row_limit_code(fs,row);
+        render::flow::follow(p,fs,bytes,files,row,3,4);
+        render::flow::follow(p,fs,bytes,files,row,4,5);
+        render::flow::follow(p,fs,bytes,files,row,5,6);
+        render::flow::follow(p,fs,bytes,files,row,6,7);
+        render::flow::follow(p,fs,bytes,files,row,6,12);
+        assert forall |pc:int| 3 <= pc <= 6 implies #[trigger] p.emit[pc] by {
+            assert(pc == 3 || pc == 4 || pc == 5 || pc == 6);
+            render::flow::emitted(p,fs,bytes,files,row,pc);
+            ordinary_guard_statement(p,fs,bytes,files,row,pc);
+        }
+    }
+    let (full, Ghost(states)) = ordinary_fields_guard_read(h,length,45056);
+    let ghost measured = seq![(states[0].stack@, states[0].fuel),
+        (states[1].stack@, states[1].fuel), (states[2].stack@, states[2].fuel)];
+    (full, Ghost(measured))
+}
+
 // The four emitted statements update the cursor on the current receiver.
 // The closing brace has no H operation, including no tick.
 #[verifier::spinoff_prover]

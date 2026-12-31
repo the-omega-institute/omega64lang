@@ -10356,6 +10356,79 @@ fn ordinary_row_length_model(
     (length, Ghost(out))
 }
 
+// The row count is supplied by the already committed table prefix. The
+// result and the recorded condition both come from this receiver's Len.
+#[verifier::spinoff_prover]
+fn ordinary_row_limit_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, length: u64, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(row): Ghost<usize>, Ghost(completed): Ghost<nat>,
+    Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<(bool, Ghost<OrdinaryLineTrace>), crate::scalar_closure::SealFault>)
+    requires crate::front_guard::parse_write_code(fs,row), procedure::valid_program(fs,procedure::PRIMITIVES@),
+        fs[row as int].code@.len() <= usize::MAX, p.located(fs,compiler@,row,files) && p.at[3].live,
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0
+            && old(h).stack@.len() == 0 && old(h).fuel >= 7,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs,compiler@,w,o,5,o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs,compiler@,w,path)
+            &&& crate::front_guard::ordinary_row_limit_start(a,row,completed)
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& length == old(h).heap@[a.slots[1].value as int]@.len()
+            &&& a.vm.fuel == old(h).fuel && a.segment == *old(segment) && a.segment.shaped()
+        }),
+    ensures old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0,
+        final(h).stack@.len() == 0 && final(h).fuel+7 == old(h).fuel && final(segment).shaped(),
+        out.is_ok() ==> ({
+            let (full, view) = out.unwrap();
+            let (turns, answers, path) = view@;
+            let a = trace.0.last();
+            let b = turns.last();
+            let j = trace.0.len()-1;
+            &&& full == (length == 45056) && full == (completed == 4096)
+            &&& ordinary_line_extends(trace,view@)
+            &&& turns.len() == trace.0.len()+4 && path.v.len() == turns.len() && path.seg.len() == turns.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs,compiler@,turns,answers,5,answers.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs,compiler@,turns,path)
+            &&& b == (ModeMachine { vm: b.vm, segment: *final(segment), ..a })
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: if full { 7 } else { 12 }, ..a.vm.frame })
+            &&& b.vm.stack.len() == 0 && b.vm.fuel == final(h).fuel
+            &&& path.v[j+3].active.vm.stack.last().value == full as u64
+            &&& path.v.last().heaps == trace.2.v.last().heaps && path.seg.last() == *final(segment)
+            &&& p.at[if full { 7int } else { 12 }].live
+        }),
+{
+    let ghost (w, o, path) = trace;
+    let ghost a = w.last();
+    proof {
+        crate::front_guard::ordinary_row_limit_code(fs,row);
+        crate::front_guard::ordinary_parse_path_heap(fs,compiler@,w,path);
+        assert(path.seg.len() == w.len());
+        assert(a.slots[5] == expansion::lit(length));
+    }
+    let (full, Ghost(measured)) = binary::ordinary_row_limit_read(h,length,Ghost((fs,compiler@,files,row,p)));
+    let (Ghost(compared), equal, condition) = ordinary_record_line_compare(
+        segment, crate::control::literal(length), crate::control::literal(45056));
+    let (eq_seal, eq) = equal?;
+    let (branch_seal, branch) = condition.unwrap()?;
+    let ghost next = crate::front_guard::ordinary_row_limit_path(
+        fs,compiler@,row,completed,w,o,path,measured,h.fuel,
+        (eq_seal,eq.unwrap(),compared),(branch_seal,branch.unwrap(),*segment),
+    );
+    proof {
+        let j = w.len()-1;
+        assert(ordinary_line_extends(trace,next));
+        assert(length == 11*completed);
+        assert(full == (completed == 4096));
+        assert(next.2.v[j+3].active.vm.stack == seq![eq.unwrap().0]);
+        assert(next.2.v[j+3].active.vm.stack.last().value == full as u64);
+    }
+    Ok((full,Ghost(next)))
+}
+
 // An empty field table follows the original Len/If branch and Add/End backedge.
 #[verifier::spinoff_prover]
 fn ordinary_empty_backedge_model(
