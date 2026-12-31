@@ -12946,6 +12946,73 @@ pub(crate) proof fn ordinary_row_first_field_path(
     (turns, answers, extended)
 }
 
+// Extend the original PC17 with the measured argument intake.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_operation_call_path(
+    fs: Seq<Function>, bytes: Seq<u8>, row: usize, lookup: usize,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, fuel: usize, observed: Seq<u64>,
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires lookup < row < fs.len(), lookup_body(fs, row), operation_site(fs[row as int].code@),
+        18 < fs[row as int].code@.len(),
+        valid_program(fs, PRIMITIVES@), fs[row as int].code@.len() <= usize::MAX,
+        fs[row as int].code@[17].kind == Kind::Call(lookup) && fs[row as int].code@[17].depth == 3,
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int), mode_zero_parse_prefix(fs, bytes, w, path),
+        ({
+            let a = w.last();
+            &&& a.id == row && a.vm.frame.pc == 17 && a.vm.frame.base == 0
+            &&& 1 <= a.vm.frame.depth <= 4 && a.vm.stack.len() == 3
+            &&& fuel+3 == a.vm.fuel
+            &&& observed == crate::procedure_render::entry_slots(
+                fs[lookup as int], values(a.vm.stack), 3)
+        }),
+    ensures ({
+        let (turns, answers, extended) = out;
+        let a = w.last();
+        let b = turns.last();
+        &&& turns.len() == w.len()+1 && answers.len() == o.len()+1
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& extended.start == path.start && extended.budget == path.budget
+        &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
+        &&& extended.v.take(path.v.len() as int) == path.v && extended.seg.take(path.seg.len() as int) == path.seg
+        &&& b.id == lookup && b.vm.frame.pc == 0 && b.vm.frame.base == 0
+        &&& b.vm.frame.depth == a.vm.frame.depth+1
+        &&& b.vm.stack.len() == 0 && b.vm.fuel == fuel
+        &&& b.slots == a.vm.stack + seq![expansion::lit(0), expansion::lit(0), expansion::lit(0)]
+        &&& b.callers == a.callers.push(Waiting { id: row, vm: a.vm, slots: a.slots })
+        &&& b.callers.last().vm.frame.pc+1 == 18
+        &&& fs[row as int].code@[18].kind == Kind::Local(Local::Set(6))
+        &&& b.heap == a.heap && b.files == a.files && b.segment == a.segment
+        &&& path.v.last().call(fs, extended.v.last())
+        &&& extended.v.last().heaps == path.v.last().heaps && extended.seg.last() == path.seg.last()
+    }),
+{
+    reveal(lookup_body);
+    reveal(operation_site);
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    assert(lookup == called_at(fs, row, 17));
+    let a = w.last();
+    let (b, _) = ordinary_launch_tail_call(
+        fs, bytes, a, path.v.last().heaps, lookup, fuel, observed);
+    let visit = seq![a, b];
+    assert(mode_turn(fs, bytes, visit[0], visit[1], moved()));
+    assert(projected_parse_kind(fs, bytes, a));
+    assert(projected_buffer_growth(Kind::Call(lookup), a.vm.stack) == 0);
+    let (turns, answers, extended) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
+    assert(turns.last() == b);
+    reveal(mode_zero_parse_prefix);
+    let i = path.v.len()-1;
+    assert(extended.v[i] == path.v.last());
+    RowTrace::launch_vm_step(fs, bytes, extended.v, i);
+    assert(path.v.last().call(fs, extended.v.last()));
+    ordinary_line_project_record_at(fs, bytes, turns, extended, i+1);
+    assert(ext_equal(b.slots,
+        a.vm.stack + seq![expansion::lit(0), expansion::lit(0), expansion::lit(0)]));
+    (turns, answers, extended)
+}
+
 #[verifier::spinoff_prover]
 proof fn ordinary_row_write_resume_segment(
     fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, seg: Seq<ReplaySegment>, i: int,

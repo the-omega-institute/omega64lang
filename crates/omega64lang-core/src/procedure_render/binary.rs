@@ -3391,6 +3391,51 @@ pub(super) fn ordinary_row_first_field_read(
     (field, Ghost(steps))
 }
 
+// Consume the arguments at the original lookup entry on the same receiver.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_operation_call_enter(
+    h: &mut H,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions)>,
+) -> (out: [u64; 3])
+    requires ({
+        let (fs, bytes, files, row, lookup, p, child) = site;
+        &&& lookup < row < fs.len() && 17 < fs[row as int].code@.len()
+        &&& fs[row as int].code@[17].kind == Kind::Call(lookup)
+        &&& fs[lookup as int].args == 3 && fs[lookup as int].slots == 6
+        &&& procedure::valid_program(fs, PRIMITIVES@)
+        &&& p.located(fs, bytes, row, files) && p.at[17].live
+        &&& child.located(fs, bytes, lookup, files)
+    }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@.len() == 3 && 3 <= old(h).fuel <= usize::MAX,
+    ensures out@ == old(h).stack@ && final(h).stack@.len() == 0,
+        final(h).fuel+3 == old(h).fuel && final(h).fault == 0,
+        old(h).env(final(h)) && final(h).heap == old(h).heap,
+        render::entry_slots(site.0[site.4 as int], old(h).stack@, 3) ==
+            out@ + seq![0u64, 0u64, 0u64],
+        site.6.at[0].live,
+{
+    proof {
+        let (fs, bytes, files, row, lookup, p, child) = site;
+        render::flow::emitted(p, fs, bytes, files, row, 17);
+        ordinary_guard_statement(p, fs, bytes, files, row, 17);
+        let fuel = h.fuel as usize;
+        render::entry_step(child, fs, bytes, files, lookup, h.stack@, fuel, 0);
+        render::entry_step(child, fs, bytes, files, lookup, h.stack@, fuel, 1);
+        render::entry_step(child, fs, bytes, files, lookup, h.stack@, fuel, 2);
+    }
+    let word = h.take();
+    let index = h.take();
+    let names = h.take();
+    let out = [names, index, word];
+    proof {
+        assert(ext_equal(out@, old(h).stack@));
+        assert(ext_equal(render::entry_slots(site.0[site.4 as int], old(h).stack@, 3),
+            out@ + seq![0u64, 0u64, 0u64]));
+    }
+    out
+}
+
 // The four emitted statements update the cursor on the current receiver.
 // The closing brace has no H operation, including no tick.
 #[verifier::spinoff_prover]
