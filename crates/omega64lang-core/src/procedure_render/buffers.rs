@@ -3799,6 +3799,99 @@ fn ordinary_parse_first_count_model(
         fs, compiler@, parse, sites.line, sites.fields, sites.row, turns, answers, path);
     Ghost((turns, answers, extended))
 }
+
+// Record the equality and the conditional that consumes its exact word.
+#[verifier::spinoff_prover]
+fn ordinary_line_compare(
+    segment: &mut crate::scalar_closure::ReplaySegment, left: u64, right: u64,
+) -> (out: (Ghost<crate::scalar_closure::ReplaySegment>, expansion::Written, expansion::Written))
+    requires old(segment).shaped() && old(segment).nodes().len() + 8 <= crate::audit_rules::K5_ROWS,
+    ensures ({
+        let (middle, equal, condition) = out;
+        let request = expansion::Expansion::Numeric(10, expansion::lit(left), expansion::lit(right));
+        &&& expansion::emitted(old(segment), &middle@, request, equal)
+        &&& expansion::emitted(&middle@, final(segment), expansion::Expansion::Condition(equal.0), condition)
+        &&& middle@.shaped() && final(segment).shaped()
+        &&& middle@.nodes().len() == old(segment).nodes().len() + 5
+        &&& final(segment).nodes().len() == old(segment).nodes().len() + 8
+        &&& equal.0.value == if left == right { 1u64 } else { 0u64 }
+        &&& condition.0.value == equal.0.value
+    }),
+{
+    let ghost start = *segment;
+    let compare = expansion::Expansion::Numeric(10, ReplayWord { value: left, origin: None },
+        ReplayWord { value: right, origin: None });
+    let receipt = segment.expand(compare);
+    let ghost middle = *segment;
+    proof { ordinary_guard_unsealed_rows(&start, &middle, compare, receipt); }
+    let equal = receipt.unwrap().1.unwrap();
+    let branch = expansion::Expansion::Condition(equal.0);
+    let receipt = segment.expand(branch);
+    proof { ordinary_guard_unsealed_rows(&middle, segment, branch, receipt); }
+    (Ghost(middle), equal, receipt.unwrap().1.unwrap())
+}
+
+// The same receiver supplies the measurements and the original recorder
+// supplies the two contiguous equality/branch pairs.
+#[verifier::spinoff_prover]
+fn ordinary_first_lf_record(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(q): Ghost<render::Positions>,
+    Ghost(sites): Ghost<OrdinaryParseSites>,
+) -> (out: Ghost<(Seq<H>, Seq<crate::scalar_closure::ReplaySegment>, Seq<expansion::Written>)>)
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        fs[sites.parse as int].code@.len() <= usize::MAX,
+        p.located(fs, compiler@, sites.parse, files) && p.at[19].live
+            && q.located(fs, compiler@, sites.line, files),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@ == seq![1u64, 0] && old(h).fuel == 499999768 && old(h).heap@.len() == 44,
+        0 < old(h).heap@[1]@.len() <= 524288 && old(h).heap@[1]@[0] == 10,
+        old(segment).shaped() && old(segment).nodes().len() + 16 <= crate::audit_rules::K5_ROWS,
+    ensures ({
+        let (states, segments, receipts) = out@;
+        let length = old(h).heap@[1]@.len() as u64;
+        &&& states.len() == 14 && segments.len() == 4 && receipts.len() == 4
+        &&& states[0].stack@.len() == 0 && states[0].fuel == 499999766
+        &&& states[1].stack@.len() == 0 && states[1].fuel == 499999765
+        &&& states[2].stack@ == seq![0u64] && states[2].fuel == 499999764
+        &&& states[3].stack@ == seq![0u64, 1] && states[3].fuel == 499999763
+        &&& states[4].stack@ == seq![0u64, length] && states[4].fuel == 499999760
+        &&& states[5].stack@ == seq![0u64] && states[5].fuel == 499999756
+        &&& states[6].stack@.len() == 0 && states[6].fuel == 499999755
+        &&& states[7].stack@ == seq![1u64] && states[7].fuel == 499999754
+        &&& states[8].stack@ == seq![1u64, 0] && states[8].fuel == 499999753
+        &&& states[9].stack@ == seq![10u64] && states[9].fuel == 499999749
+        &&& states[10].stack@ == seq![10u64, 10] && states[10].fuel == 499999748
+        &&& states[11].stack@ == seq![1u64] && states[11].fuel == 499999744
+        &&& states[12].stack@.len() == 0 && states[12].fuel == 499999743
+        &&& states[13] == *final(h) && final(h).stack@ == seq![0u64] && final(h).fuel == 499999742
+        &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0
+        &&& expansion::emitted(old(segment), &segments[0],
+            expansion::Expansion::Numeric(10, expansion::lit(0), expansion::lit(length)), receipts[0])
+        &&& expansion::emitted(&segments[0], &segments[1], expansion::Expansion::Condition(receipts[0].0), receipts[1])
+        &&& expansion::emitted(&segments[1], &segments[2],
+            expansion::Expansion::Numeric(10, expansion::lit(10), expansion::lit(10)), receipts[2])
+        &&& expansion::emitted(&segments[2], &segments[3], expansion::Expansion::Condition(receipts[2].0), receipts[3])
+        &&& segments[3] == *final(segment) && final(segment).shaped()
+        &&& final(segment).nodes().len() == old(segment).nodes().len() + 16
+    }),
+{
+    let ghost parse = sites.parse;
+    let ghost line = sites.line;
+    proof {
+        crate::front_guard::ordinary_line_lf_code(fs, parse, line, sites.fields, sites.row);
+    }
+    let ((length, byte), Ghost(states)) =
+        binary::ordinary_first_lf_read(h, Ghost((fs, compiler@, files, parse, line, p, q)));
+    let (Ghost(at_end), end_eq, end_branch) = ordinary_line_compare(segment, 0, length);
+    let ghost after_end = *segment;
+    let (Ghost(at_lf), lf_eq, lf_branch) = ordinary_line_compare(segment, byte, 10);
+    let ghost segments = seq![at_end, after_end, at_lf, *segment];
+    let ghost receipts = seq![end_eq, end_branch, lf_eq, lf_branch];
+    Ghost((states, segments, receipts))
+}
 }
 
 // The host supplies the decoded second argument after a successful read.

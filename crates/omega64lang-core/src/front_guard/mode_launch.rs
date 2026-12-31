@@ -4471,6 +4471,57 @@ pub(crate) proof fn ordinary_parse_line_enter(
     (turns, answers, extended)
 }
 
+// The bytes of the program are still the checked program's bytes.
+// This extracts only the code for the first line-feed branch.
+pub(crate) proof fn ordinary_line_lf_code(
+    fs: Seq<Function>, parse: usize, line: usize, fields: usize, row: usize,
+)
+    requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
+        fs[parse as int].code@.len() <= usize::MAX,
+    ensures ({
+        let c = fs[line as int].code@;
+        &&& line < parse < fs.len() && 19 < fs[parse as int].code@.len()
+        &&& fs[parse as int].code@[19].kind == Kind::Call(line)
+        &&& fs[line as int].args == 2 && fs[line as int].slots == 2
+        &&& c.len() == 23 && c[0].kind == Kind::Loop && c[0].depth == 0
+        &&& c[1].kind == Kind::Local(Local::Get(1)) && c[1].depth == 0
+        &&& c[2].kind == Kind::Local(Local::Get(0)) && c[2].depth == 1
+        &&& c[3].kind == Kind::Op(13) && c[3].depth == 2
+        &&& c[4].kind == Kind::Op(10) && c[4].depth == 2
+        &&& c[5].kind == Kind::If(8) && c[5].depth == 1
+        &&& c[8].kind == Kind::Local(Local::Get(0)) && c[8].depth == 0
+        &&& c[9].kind == Kind::Local(Local::Get(1)) && c[9].depth == 1
+        &&& c[10].kind == Kind::Op(14) && c[10].depth == 2
+        &&& c[11].kind == Kind::Local(Local::Push(10)) && c[11].depth == 1
+        &&& c[12].kind == Kind::Op(10) && c[12].depth == 2
+        &&& c[13].kind == Kind::If(16) && c[13].depth == 1
+        &&& c[14].kind == Kind::Break(21) && c[14].depth == 0
+        &&& c[21].kind == Kind::Local(Local::Get(1)) && c[21].depth == 0
+        &&& c[22].kind == Kind::Finish && c[22].depth == 1
+    }),
+{
+    ordinary_parse_count_code(fs, parse, line, fields, row);
+    field_progress::parse_calls(fs, parse, line, fields, row);
+    crate::audit_rules::numeric_row(10);
+    crate::audit_rules::buffer_rows();
+    let id = line as int;
+    assert(crate::procedure::valid_function(fs, PRIMITIVES@, id));
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 0, false, 0, 0);
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 1, false, 0, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 2, false, 0, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 3, false, 1, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 4, false, 2, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 5, false, 1, 0);
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 8, false, 0, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 9, false, 0, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 10, false, 2, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 11, false, 0, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 12, false, 2, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 13, true, 1, 0);
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 14, false, 0, 0);
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 21, false, 0, 1);
+}
+
 // A witnessed shallower point makes the index used by ParseLineCalls::at
 // defined. The recorded index then identifies the first such point.
 proof fn observed_first_return(v: Seq<RowPoint>, entry: int, back: int)

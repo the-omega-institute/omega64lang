@@ -1669,7 +1669,7 @@ pub(super) fn ordinary_parse_line_count(
 pub(super) fn ordinary_first_lf_read(
     h: &mut H,
     Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions)>,
-) -> (out: Ghost<Seq<H>>)
+) -> (out: ((u64, u64), Ghost<Seq<H>>))
     requires ({
         let (fs, bytes, files, parse, line, caller, child) = site;
         &&& parse < fs.len() && line < parse && procedure::valid_program(fs, PRIMITIVES@)
@@ -1696,8 +1696,10 @@ pub(super) fn ordinary_first_lf_read(
     old(h).stack@ == seq![1u64, 0] && old(h).fuel == 499999768 && old(h).heap@.len() == 44,
     0 < old(h).heap@[1]@.len() <= 524288 && old(h).heap@[1]@[0] == 10,
     ensures ({
-        let states = out@;
+        let (measured, view) = out;
+        let states = view@;
         let length = old(h).heap@[1]@.len() as u64;
+        &&& measured == (length, 10)
         &&& states.len() == 14
         &&& states[0].stack@.len() == 0 && states[0].fuel == 499999766
         &&& states[1].stack@.len() == 0 && states[1].fuel == 499999765
@@ -1757,6 +1759,7 @@ pub(super) fn ordinary_first_lf_read(
     proof { assert(h.ordinary_len_input()); }
     let _ = h.op(13);
     let ghost length = *h;
+    let measured_length = h.stack[1];
     let _ = h.op(10);
     let ghost end_test = *h;
     let at_end = h.take();
@@ -1769,6 +1772,7 @@ pub(super) fn ordinary_first_lf_read(
     proof { assert(h.ordinary_at_input()); }
     let _ = h.op(14);
     let ghost byte = *h;
+    let measured_byte = h.stack[0];
     let _ = h.p(10);
     let ghost lf_args = *h;
     let _ = h.op(10);
@@ -1779,7 +1783,7 @@ pub(super) fn ordinary_first_lf_read(
     let _ = h.p(cursor);
     let ghost states = seq![entered, looped, left, len_args, length, end_test, after_end, handle, at_args,
         byte, lf_args, lf_test, after_lf, *h];
-    Ghost(states)
+    ((measured_length, measured_byte), Ghost(states))
 }
 
 // The local has already been selected by the decoded Get(0). The
