@@ -2301,6 +2301,53 @@ pub(crate) open spec fn ordinary_field_space_witness_sites(
     })
 }
 
+/// Consume one actual outer visit through the nonblank decision at PC 33.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_outer_field_lead(
+    fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, path: DrivePath,
+    parse: usize, line: usize, fields: usize, row: usize, child: usize,
+    i: int, start: RowPoint, s: Seq<u8>,
+) -> (lead: FieldLead)
+    requires
+        mode_zero_parse_prefix(fs, bytes, w, path),
+        field_sites(fs, parse, line, fields, row),
+        ({
+            let v = path.v;
+            let p = start.active.slots[1].value as int;
+            let lf = start.active.slots[2].value as int;
+            &&& 0 <= i && i+37 < v.len()
+            &&& start == (RowPoint { heaps: start.heaps, ..v[i] })
+            &&& v[i].heaps.len() > 0 && start.heaps.last() == v[i].heaps.last()
+            &&& start.active.vm.frame.pc == 3 && FieldLead::ready_mode(start, fields, s, p, lf)
+            &&& p < lf && !(start.active.slots[3].value == 1 && s[p] == 35)
+            &&& ordinary_field_space_witness_sites(fs, v, fields, child, i+14, 21)
+            &&& ordinary_field_blank_edges(fs, fields, v, i+32)
+            &&& v[i+37].active.vm.frame.pc == 33
+        }),
+    ensures
+        lead.steps(fs, fields, start), lead.visits.len() == 1,
+        lead.heads == seq![start, RowPoint { heaps: start.heaps, ..path.v[i+37] }],
+        path.v[i+37].heaps == path.v[i].heaps.push(start.heaps.last()),
+        lead.heads.last().active.vm.fuel + 75 == start.active.vm.fuel,
+{
+    reveal(mode_zero_parse_prefix);
+    reveal(field_sites);
+    let v = path.v;
+    let j = i+14;
+    let prefix = ordinary_field_space_witness(fs, bytes, w, path, fields, child, j, 21);
+    assert forall |k: int| j+18 <= k < j+22 implies ({
+        let site = (#[trigger] v[k]).active.kind(fs);
+        matches!(site, Kind::Local(_) | Kind::Op(8 | 10))
+    }) by {
+        assert(k == j+18 || k == j+19 || k == j+20 || k == j+21);
+    }
+    ordinary_field_space_witness_context(fs, bytes, v, j+18, j+22);
+    let blank = FieldBlank { start: v[j], prefix, next: v[j+23] };
+    reveal(FieldBlank::steps);
+    assert(blank.steps(fs, fields));
+    FieldLead::ordinary_nonblank_visit(fs, bytes, path, i, start, s, blank)
+}
+
 // Join the guard, At, f4, and decision from this visit's contiguous ordinary path.
 #[verifier::spinoff_prover]
 pub(crate) proof fn ordinary_field_inner_visit_witness(
