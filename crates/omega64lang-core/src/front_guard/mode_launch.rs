@@ -11710,6 +11710,47 @@ pub(crate) open spec fn ordinary_fields_resume_start(
     &&& forall |i: int| call+1 <= i < w.len() ==> (#[trigger] w[i]).callers.len() > caller.callers.len()
 }
 
+// Prove the depth premise of ordinary_fields_resume_start from the
+// original call and its waiting caller at the end of the field visits.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_fields_resume_wait(
+    fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, path: DrivePath,
+    call: int, parse: usize, line: usize, fields: usize, row: usize,
+)
+    requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
+        fs[parse as int].code@.len() <= usize::MAX,
+        mode_zero_parse_prefix(fs, bytes, w, path), w.len() == path.v.len(),
+        120 <= call && call+1 < w.len(),
+        w[call].id == parse && w[call].vm.frame.pc == 25,
+        w.last().id == fields && w.last().vm.frame.pc == 83,
+        w.last().callers == w[call].callers.push(
+            Waiting { id: parse, vm: w[call].vm, slots: w[call].slots }),
+    ensures forall |j: int| call+1 <= j < w.len() ==>
+        (#[trigger] w[j]).callers.len() > w[call].callers.len(),
+{
+    ordinary_zero_fields_code(fs, parse, line, fields, row);
+    reveal(mode_zero_parse_prefix);
+    reveal(projected_launch);
+    reveal(ModeMachine::launch_point);
+    reveal(Waiting::launch_frame);
+    let v = path.v;
+    let end = v.len()-1;
+    let caller = v[call];
+    assert(caller == w[call].launch_point(caller.heaps));
+    assert(v[end] == w.last().launch_point(v[end].heaps));
+    assert(v[end].callers =~= caller.callers.push(caller.active));
+    assert(caller.active.kind(fs) == Kind::Call(fields));
+    RowTrace::launch_vm_step(fs, bytes, v, call);
+    assert(caller.call(fs, v[call+1]));
+    assert(caller.active.vm_ticks(fs) == 4);
+    RowTrace::ordinary_call_wait(fs, bytes, v, call, call+1, end);
+    assert forall |j: int| call+1 <= j < w.len() implies
+        (#[trigger] w[j]).callers.len() > w[call].callers.len() by {
+        assert(v[j] == w[j].launch_point(v[j].heaps));
+        assert(v[j].callers.len() > caller.callers.len());
+    }
+}
+
 // The first return to the original parse frame can follow nested field calls.
 #[verifier::spinoff_prover]
 proof fn ordinary_fields_resume_first(
