@@ -3561,9 +3561,9 @@ fn ordinary_parse_test_model(
 #[verifier::spinoff_prover]
 fn ordinary_parse_record_line_count(
     h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment,
-    count: &mut u64, source: u64, cursor: u64,
+    count: &mut u64, previous: ReplayWord, source: u64, cursor: u64,
     Ghost(site): Ghost<(Seq<procedure::Function>, Seq<u8>, render::Output, usize, render::Positions)>,
-) -> (out: Ghost<((H, H, H, H, H), expansion::Written)>)
+) -> (out: (ReplayWord, Ghost<((H, H, H, H, H), expansion::Written)>))
     requires ({
         let (fs, bytes, files, id, p) = site;
         &&& id < fs.len() && procedure::valid_function(fs, procedure::PRIMITIVES@, id as int)
@@ -3575,33 +3575,36 @@ fn ordinary_parse_record_line_count(
         &&& fs[id as int].code@[17].kind == Kind::Local(crate::control::Local::Get(0))
         &&& fs[id as int].code@[18].kind == Kind::Local(crate::control::Local::Get(3))
     }),
-    *old(count) == 0 && source == 1 && cursor == 0,
+    previous.value == *old(count) && *old(count) < u64::MAX,
     old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
-    old(h).stack@.len() == 0 && old(h).fuel == 499999777,
+    old(h).stack@.len() == 0 && old(h).fuel >= 9,
     old(segment).shaped() && old(segment).nodes().len() + 1 <= crate::audit_rules::K5_ROWS,
+    expansion::sourced(old(segment), previous),
     ensures ({
-        let ((read, one, added, stored, input), written) = out@;
-        &&& read.stack@ == seq![0u64] && read.fuel == 499999776
-        &&& one.stack@ == seq![0u64, 1u64] && one.fuel == 499999775
-        &&& added.stack@ == seq![1u64] && added.fuel == 499999771
-        &&& stored.stack@.len() == 0 && stored.fuel == 499999770 && *final(count) == 1
-        &&& input.stack@ == seq![source] && input.fuel == 499999769
-        &&& final(h).stack@ == seq![source, cursor] && final(h).fuel == 499999768
+        let (current, observation) = out;
+        let ((read, one, added, stored, input), written) = observation@;
+        &&& read.stack@ == seq![previous.value] && read.fuel + 1 == old(h).fuel
+        &&& one.stack@ == seq![previous.value, 1u64] && one.fuel + 2 == old(h).fuel
+        &&& added.stack@ == seq![*final(count)] && added.fuel + 6 == old(h).fuel
+        &&& stored.stack@.len() == 0 && stored.fuel + 7 == old(h).fuel
+        &&& input.stack@ == seq![source] && input.fuel + 8 == old(h).fuel
+        &&& final(h).stack@ == seq![source, cursor] && final(h).fuel + 9 == old(h).fuel
         &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0
         &&& final(segment).shaped() && final(segment).nodes().len() == old(segment).nodes().len() + 1
         &&& expansion::emitted(old(segment), final(segment),
-            expansion::Expansion::Numeric(0, expansion::lit(*old(count)), expansion::lit(1)), written)
-        &&& written.0.value == *final(count)
+            expansion::Expansion::Numeric(0, previous, expansion::lit(1)), written)
+        &&& current == written.0 && expansion::sourced(final(segment), current)
+        &&& current.value == *final(count) && current.value as int == previous.value as int + 1
     }),
 {
-    let before = *count;
     let Ghost(observed) = binary::ordinary_parse_line_count(h, count, source, cursor, Ghost(site));
     let ghost start = *segment;
-    let add = expansion::Expansion::Numeric(0, ReplayWord { value: before, origin: None },
-        ReplayWord { value: 1, origin: None });
+    let add = expansion::Expansion::Numeric(0, previous, ReplayWord { value: 1, origin: None });
     let receipt = segment.expand(add);
     proof { ordinary_guard_unsealed_rows(&start, segment, add, receipt); }
-    Ghost((observed, receipt.unwrap().1.unwrap()))
+    let written = receipt.unwrap().1.unwrap();
+    proof { assert(expansion::sourced(segment, written.0)); }
+    (written.0, Ghost((observed, written)))
 }
 
 // Consume the first guard on the receiver returned by parse initialization.
@@ -3914,55 +3917,66 @@ fn ordinary_next_line_model(
     Ghost(result)
 }
 
-// Carry the first line guard into the existing counter and scanner call.
+// Consume either admitted guard with the previous count's actual receipt.
 #[verifier::spinoff_prover]
-fn ordinary_parse_first_count_model(
+fn ordinary_parse_count_model(
     h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment,
-    count: &mut u64, source: u64, cursor: u64, compiler: &[u8],
+    count: &mut u64, previous: ReplayWord, source: u64, cursor: u64, compiler: &[u8],
     Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
     Ghost(p): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>,
     Ghost(w): Ghost<Seq<ModeMachine>>, Ghost(o): Ghost<Seq<crate::front_guard::ModeAnswer>>,
     Ghost(path): Ghost<crate::front_guard::DrivePath>,
-) -> (out: Ghost<(Seq<ModeMachine>, Seq<crate::front_guard::ModeAnswer>, crate::front_guard::DrivePath)>)
+) -> (out: (ReplayWord, Ghost<(Seq<ModeMachine>, Seq<crate::front_guard::ModeAnswer>,
+    crate::front_guard::DrivePath)>))
     requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
         procedure::valid_program(fs, procedure::PRIMITIVES@),
         fs[sites.parse as int].code@.len() <= usize::MAX,
         p.located(fs, compiler@, sites.parse, files) && p.at[13].live,
-        w.len() == 137 && o.len() == 136 && path.v.len() == 137,
-        crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, 136),
+        137 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int),
         crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path),
-        RowTrace::ordinary_shallower(path.v, 122).index_of_first(true) == Some(2),
-        RowTrace::ordinary_shallower(path.v, 131).index_of_first(true) == Some(4),
-        *old(count) == 0 && source == 1 && cursor == 0,
+        previous.value == *old(count) && previous.value < u64::MAX,
         old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
-        old(h).stack@.len() == 0 && old(h).fuel == 499999777,
+        old(h).stack@.len() == 0 && old(h).fuel >= 9,
+        expansion::sourced(old(segment), previous),
         ({
-            let a = w[136];
+            let a = w.last();
             &&& a.id == sites.parse && a.vm.frame == (crate::control::ReplayFrame { pc: 13, base: 0, depth: 3 })
             &&& a.vm.stack.len() == 0 && a.vm.fuel == old(h).fuel && a.slots.len() == 8
-            &&& a.slots[0].value == source && a.slots[3] == expansion::lit(cursor)
-            &&& a.slots[4] == expansion::lit(*old(count))
+            &&& a.slots[0].value == source && a.slots[3].value == cursor && a.slots[4] == previous
             &&& a.heap.kind() == 0 && a.heap.valid() && a.heap.words() == old(h).heap@
             &&& a.heap.free() == old(h).memory && a.segment == *old(segment) && a.segment.shaped()
             &&& a.segment.nodes().len() + 1 <= crate::audit_rules::K5_ROWS
         }),
     ensures ({
-        let (turns, answers, extended) = out@;
-        let a = turns[142];
-        &&& turns.len() == 143 && answers.len() == 142 && turns.take(137) == w && answers.take(136) == o
-        &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, 142)
+        let (current, observation) = out;
+        let (turns, answers, extended) = observation@;
+        let a = w.last();
+        let b = turns.last();
+        &&& turns.len() == w.len()+6 && answers.len() == o.len()+6
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
         &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, extended)
         &&& extended.start == path.start && extended.budget == path.budget
-        &&& extended.v.len() == 143 && extended.v.take(137) == path.v && extended.seg.take(137) == path.seg
-        &&& RowTrace::ordinary_shallower(extended.v, 122).index_of_first(true) == Some(2)
-        &&& RowTrace::ordinary_shallower(extended.v, 131).index_of_first(true) == Some(4)
-        &&& a.id == sites.parse && a.vm.frame == (crate::control::ReplayFrame { pc: 19, base: 0, depth: 3 })
-        &&& extended.v[142].active.kind(fs) == Kind::Call(sites.line)
-        &&& values(a.vm.stack) == final(h).stack@ && final(h).stack@ == seq![source, cursor]
-        &&& *final(count) == 1 && a.slots[4].value == *final(count)
-        &&& a.vm.fuel == final(h).fuel && final(h).fuel == 499999768
-        &&& a.heap == w[136].heap && a.callers == w[136].callers
-        &&& a.segment == *final(segment) && a.segment.shaped()
+        &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
+        &&& extended.v.take(w.len() as int) == path.v && extended.seg.take(w.len() as int) == path.seg
+        &&& (RowTrace::ordinary_shallower(path.v, 122).index_of_first(true) == Some(2)
+            && RowTrace::ordinary_shallower(path.v, 131).index_of_first(true) == Some(4)) ==> {
+            &&& RowTrace::ordinary_shallower(extended.v, 122).index_of_first(true) == Some(2)
+            &&& RowTrace::ordinary_shallower(extended.v, 131).index_of_first(true) == Some(4)
+        }
+        &&& b.id == sites.parse && b.vm.frame == (crate::control::ReplayFrame { pc: 19, base: 0, depth: 3 })
+        &&& extended.v.last().active.kind(fs) == Kind::Call(sites.line)
+        &&& extended.v.last().heaps == path.v.last().heaps
+        &&& b.vm.stack == seq![a.slots[0], a.slots[3]] && values(b.vm.stack) == final(h).stack@
+        &&& final(h).stack@ == seq![source, cursor]
+        &&& b.slots == a.slots.update(4, current) && current.value == *final(count)
+        &&& current == expansion::tagged(final(segment).number(), final(segment).nodes().len() - 1, *final(count))
+        &&& current.value as int == previous.value as int + 1 && expansion::sourced(final(segment), current)
+        &&& b.vm.fuel == final(h).fuel && final(h).fuel + 9 == old(h).fuel
+        &&& b.heap == a.heap && b.files == a.files && b.callers == a.callers
+        &&& b.segment == *final(segment) && b.segment.shaped()
+        &&& final(segment).nodes().len() == old(segment).nodes().len() + 1
         &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0
     }),
 {
@@ -3971,31 +3985,26 @@ fn ordinary_parse_first_count_model(
         crate::front_guard::ordinary_parse_count_code(fs, parse, sites.line, sites.fields, sites.row);
         crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
     }
-    let Ghost(view) =
-        ordinary_parse_record_line_count(h, segment, count, source, cursor, Ghost((fs, compiler@, files, parse, p)));
+    let (current, Ghost(view)) = ordinary_parse_record_line_count(h, segment, count, previous, source, cursor,
+        Ghost((fs, compiler@, files, parse, p)));
     let ghost ((read, one, added, stored, input), written) = view;
     let ghost steps = seq![(read.stack@, read.fuel), (one.stack@, one.fuel), (added.stack@, added.fuel),
         (stored.stack@, stored.fuel), (input.stack@, input.fuel), (h.stack@, h.fuel)];
     proof {
+        let a = w.last();
+        let f = a.vm.fuel;
+        let n = previous.value;
         assert(stored.stack@ =~= Seq::<u64>::empty());
-        assert(steps =~= seq![(seq![0u64], 499999776u64), (seq![0u64, 1], 499999775u64),
-            (seq![1u64], 499999771u64), (Seq::<u64>::empty(), 499999770u64),
-            (seq![1u64], 499999769u64), (seq![1u64, 0], 499999768u64)]);
+        assert(steps =~= seq![(seq![n], (f-1) as u64), (seq![n, 1u64], (f-2) as u64),
+            (seq![(n+1) as u64], (f-6) as u64), (Seq::<u64>::empty(), (f-7) as u64),
+            (seq![source], (f-8) as u64), (seq![source, cursor], (f-9) as u64)]);
     }
     let ghost (turns, answers) = crate::front_guard::ordinary_parse_count_turns(
         fs, compiler@, parse, sites.line, sites.fields, sites.row, w, o, path.v.last().heaps,
         steps, *segment, written);
-    proof {
-        assert forall |i: int| 136 <= i <= 142 implies ({
-            let q = #[trigger] turns[i];
-            q.id == parse && q.vm.frame.pc == i-123
-        }) by {
-            if i == 136 { assert(turns[i] == w[i]); }
-        }
-    }
     let ghost extended = crate::front_guard::ordinary_parse_count_path(
         fs, compiler@, parse, sites.line, sites.fields, sites.row, turns, answers, path);
-    Ghost((turns, answers, extended))
+    (current, Ghost((turns, answers, extended)))
 }
 
 // Record the equality and the conditional that consumes its exact word.

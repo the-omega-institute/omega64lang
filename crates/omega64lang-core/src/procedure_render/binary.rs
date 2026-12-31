@@ -1606,7 +1606,7 @@ pub(super) fn ordinary_parse_test(
     (branch != 0, Ghost((lt, entered, read, zero, eq)))
 }
 
-// Count the first admitted line and prepare the original line_end arguments.
+// Count the admitted line and prepare the original line_end arguments.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_parse_line_count(
     h: &mut H, count: &mut u64, source: u64, cursor: u64,
@@ -1623,18 +1623,19 @@ pub(super) fn ordinary_parse_line_count(
         &&& fs[id as int].code@[17].kind == Kind::Local(crate::control::Local::Get(0))
         &&& fs[id as int].code@[18].kind == Kind::Local(crate::control::Local::Get(3))
     }),
-    *old(count) == 0 && source == 1 && cursor == 0,
+    *old(count) < u64::MAX,
     old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
-    old(h).stack@.len() == 0 && old(h).fuel == 499999777,
+    old(h).stack@.len() == 0 && old(h).fuel >= 9,
     ensures ({
         let (read, one, added, stored, input) = out@;
-        &&& read.stack@ == seq![0u64] && read.fuel == 499999776
-        &&& one.stack@ == seq![0u64, 1u64] && one.fuel == 499999775
-        &&& added.stack@ == seq![1u64] && added.fuel == 499999771
+        &&& read.stack@ == seq![*old(count)] && read.fuel + 1 == old(h).fuel
+        &&& one.stack@ == seq![*old(count), 1u64] && one.fuel + 2 == old(h).fuel
+        &&& added.stack@ == seq![*final(count)] && added.fuel + 6 == old(h).fuel
         &&& physical_binary(0, one.stack@, one.fuel, added.stack@, added.fuel, added.fault)
-        &&& stored.stack@.len() == 0 && stored.fuel == 499999770 && *final(count) == 1
-        &&& input.stack@ == seq![source] && input.fuel == 499999769
-        &&& final(h).stack@ == seq![source, cursor] && final(h).fuel == 499999768
+        &&& *final(count) as int == *old(count) as int + 1
+        &&& stored.stack@.len() == 0 && stored.fuel + 7 == old(h).fuel
+        &&& input.stack@ == seq![source] && input.fuel + 8 == old(h).fuel
+        &&& final(h).stack@ == seq![source, cursor] && final(h).fuel + 9 == old(h).fuel
         &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0
     }),
 {
@@ -1651,13 +1652,18 @@ pub(super) fn ordinary_parse_line_count(
             ordinary_guard_statement(p, fs, bytes, files, id, pc);
         }
     }
-    let _ = h.p(*count);
+    let previous = *count;
+    let _ = h.p(previous);
     let ghost read = *h;
     let _ = h.p(1);
     let ghost one = *h;
     let _ = h.op(0);
     let ghost added = *h;
-    proof { assert(added.stack@ =~= seq![1u64]); }
+    proof {
+        assert(one.stack@ =~= seq![previous, 1u64]);
+        assert(word_result(0, previous, 1, added.stack@.last()));
+        assert((previous as int + 1) % 0x10000000000000000 == previous as int + 1);
+    }
     *count = h.take();
     let ghost stored = *h;
     let _ = h.p(source);

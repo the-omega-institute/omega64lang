@@ -3345,7 +3345,7 @@ proof fn ordinary_slot_stack_edge(fs: Seq<Function>, bytes: Seq<u8>, a: RowPoint
 /// Preserve the original child input across the actual nested calls.
 /// The heap history stays equal when the observed interval has no buffer step.
 #[verifier::spinoff_prover]
-proof fn ordinary_slot_child_context(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+pub(super) proof fn ordinary_slot_child_context(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
     first: int, last: int)
     requires vm_prefix(fs, bytes, v), 0 <= first <= last < v.len(),
         forall |i: int| first <= i <= last ==> v[first].callers.len() <= (#[trigger] v[i]).callers.len(),
@@ -3829,7 +3829,7 @@ pub(super) proof fn ordinary_trial_short_dispatch(fs: Seq<Function>, bytes: Seq<
     (back, dispatch)
 }
 
-spec fn ordinary_proper_scalar_edge(fs: Seq<Function>, v: Seq<RowPoint>, first: int, id: usize,
+pub(super) open spec fn ordinary_proper_scalar_edge(fs: Seq<Function>, v: Seq<RowPoint>, first: int, id: usize,
     lo: int, pc: int) -> bool
 {
     let at = first + pc - lo;
@@ -3848,7 +3848,7 @@ spec fn ordinary_proper_scalar_edge(fs: Seq<Function>, v: Seq<RowPoint>, first: 
 /// Recover a straight sequence of scalar instructions before the
 /// terminal snapshot. Its points retain the original trace indices.
 #[verifier::spinoff_prover]
-proof fn ordinary_proper_scalar_run(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+pub(super) proof fn ordinary_proper_scalar_run(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
     first: int, limit: int, id: usize, lo: int, hi: int)
     requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
         0 <= first <= limit < path.v.len(), 0 <= lo <= hi < fs[id as int].code@.len(),
@@ -7453,7 +7453,7 @@ proof fn ordinary_short_shifted_code(fs: Seq<Function>, id: usize, neg: usize, u
 }
 
 #[verifier::spinoff_prover]
-proof fn ordinary_short_shifted_line(fs: Seq<Function>, v: Seq<RowPoint>, code: SumPart,
+pub(super) proof fn ordinary_short_shifted_line(fs: Seq<Function>, v: Seq<RowPoint>, code: SumPart,
     first: int, id: usize, lo: int, hi: int)
     requires 0 <= lo <= hi < code.at.len(), hi <= code.ready.len(),
         0 <= first && first+hi-lo < v.len(),
@@ -16875,6 +16875,515 @@ pub(super) proof fn ordinary_trial_final_long_guarded_body(fs: Seq<Function>, by
     let (next,r) = ordinary_trial_final_long_body(fs,bytes,path,start,limit,id,neg,used);
     (next,g,Some(r))
 }
+
+// Insert in leaf_clock_hard's existing verus! block after the trial and selector
+// fragments. The visit producers and their original contracts are dependencies.
+
+pub(super) enum OrdinaryFinalBodyPath {
+    Short(int, int),
+    Long(int, ClockFinal),
+}
+
+/// The short pair is PC75/76. The long pair retains the original PC116 cut
+/// and the pre-tail body table used by ordinary_trial_final_long_on_path.
+pub(super) closed spec fn ordinary_final_body_on_path(fs: Seq<Function>, v: Seq<RowPoint>,
+    first: int, next: int, r: ClockFinal, body: OrdinaryFinalBodyPath, short: bool) -> bool
+{
+    &&& 0 <= first && first+8 < next < v.len() && r.start() == v[first+8]
+    &&& match body {
+        OrdinaryFinalBodyPath::Short(call,back) => {
+            let l = v[first+26].active.slots;
+            &&& short && call == first+31 && call+1 < back && back+2 < next
+            &&& r.code.at[75] == v[call] && r.code.at[76] == v[back]
+            &&& r.used.caller == v[call] && r.used.entered == v[call+1]
+            &&& r.used.exit == v[back-1] && r.used.next == v[back]
+            &&& r.used.exit.resume(fs,r.used.next)
+            &&& r.used.entered.active.slots.take(5) == seq![l[8],l[6],l[4],l[7],arg(8)]
+            &&& RowTrace::ordinary_shallower(v,call+1).index_of_first(true) == Some(back-call-1)
+        },
+        OrdinaryFinalBodyPath::Long(q116,source) => {
+            &&& !short && first+8 < q116 < next && source.start() == r.start()
+            &&& source.end() == r.end() && r.end() == v[q116]
+            &&& r.code.at.take(117) == source.code.at.take(117)
+            &&& ordinary_trial_final_long_on_path(v,first+8,q116,source)
+        },
+    }
+}
+
+/// Use the same PC46 guard and PC116 tail for both decoded body routes.
+#[verifier::spinoff_prover]
+proof fn ordinary_trial_final_shared_visit(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize, used: usize)
+    -> (out: (int, EuclidGuard, Option<(ClockFinal,OrdinaryFinalBodyPath)>, bool))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        final_scan_code(fs,id,neg,used), 0 <= first <= limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        ({
+            let a = path.v[first];
+            &&& a.active.id == id && a.active.vm.frame.pc == 46 && a.active.slots.len() == 14
+            &&& (a.active.slots[10].value != 0) == (a.active.slots[2].value < 4)
+            &&& path.v[limit].callers.len() <= a.callers.len()
+        }),
+    ensures ({
+        let (next,g,body,full) = out;
+        let v = path.v;
+        let a = v[first];
+        let b = v[next];
+        &&& first < next <= limit && g.head == a && b.active.id == id
+        &&& b.callers == a.callers && b.heaps == a.heaps && b.active.slots.len() == 14
+        &&& b.active.slots[2] == a.active.slots[2] && b.active.slots[10] == a.active.slots[10]
+        &&& match body {
+            None => {
+                &&& !full && next == first+9 && next < limit && g.scan_steps(fs,id,neg,b,true,46)
+                &&& b.active.vm.frame.pc == 132 && b.active.kind(fs) == Kind::Loop
+            },
+            Some((r,observed)) => {
+                &&& g.scan_steps(fs,id,neg,r.start(),false,46)
+                &&& r.steps(fs,id,used) && r.tail_steps(fs,id,b,full)
+                &&& ordinary_final_body_on_path(fs,v,first,next,r,observed,a.active.slots[2].value < 4)
+                &&& if full {b.active.vm.frame.pc == 121 && b.active.kind(fs) == Kind::Return}
+                    else {next < limit && b.active.vm.frame.pc == 46}
+            },
+        }
+    }),
+{
+    let v = path.v;
+    let (body,g) = ordinary_trial_final_guard(fs,bytes,path,first,limit,id,neg,used);
+    if v[first].active.slots[4].value == 0 {
+        return (body,g,None,false);
+    }
+    let short = v[first].active.slots[2].value < 4;
+    let (q116,source,observed) = if short {
+        let (q116,back,r) = ordinary_trial_final_short_body(fs,bytes,path,body,limit,id,neg,used);
+        (q116,r,OrdinaryFinalBodyPath::Short(body+23,back))
+    } else {
+        let (q116,r) = ordinary_trial_final_long_body(fs,bytes,path,body,limit,id,neg,used);
+        (q116,r,OrdinaryFinalBodyPath::Long(q116,r))
+    };
+    let (next,full,r) = ordinary_trial_final_round_tail(fs,bytes,path,q116,limit,id,neg,used,source);
+    if short {
+        assert(r.used == source.used && r.code.at[75] == source.code.at[75]
+            && r.code.at[76] == source.code.at[76]);
+    } else {
+        assert(r.code.at.take(117) == source.code.at.take(117));
+    }
+    reveal(ordinary_final_body_on_path);
+    assert(ordinary_final_body_on_path(fs,v,first,next,r,observed,short));
+    (next,g,Some((r,observed)),full)
+}
+
+pub(super) closed spec fn ordinary_trial_first_indices(fs: Seq<Function>, v: Seq<RowPoint>,
+    first: int, next: int, scan: FinalScan, idx: Seq<int>, bodies: Seq<OrdinaryFinalBodyPath>) -> bool
+{
+    let n = scan.rounds.len() as int;
+    &&& 0 <= first < next < v.len() && scan.exit == v[next]
+    &&& idx.len() == scan.visits.len()+1 && idx[0] == first && idx[scan.visits.len() as int] == next
+    &&& n == bodies.len() && (!scan.returns ==> next == idx[n]+9)
+    &&& forall |j: int| 0 <= j < scan.visits.len() ==> {
+        let head = #[trigger] idx[j];
+        &&& first <= head < idx[j+1] <= next && scan.visits[j].head == v[head]
+    }
+    &&& forall |j: int| 0 <= j < n ==> ordinary_final_body_on_path(
+        fs,v,idx[j],idx[j+1],(#[trigger] scan.rounds[j]),bodies[j],v[first].active.slots[2].value < 4)
+}
+
+/// Assemble the first loop once. The mode bit and count survive each visit.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_trial_final_shared_scan(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize, used: usize)
+    -> (out: (int, FinalScan, Seq<int>, Seq<OrdinaryFinalBodyPath>))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        final_scan_code(fs,id,neg,used), 0 <= first <= limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        ({
+            let a = path.v[first];
+            &&& a.active.id == id && a.active.vm.frame.pc == 46 && a.active.slots.len() == 14
+            &&& (a.active.slots[10].value != 0) == (a.active.slots[2].value < 4)
+            &&& path.v[limit].callers.len() <= a.callers.len()
+        }),
+    ensures ({
+        let (next,scan,idx,bodies) = out;
+        let a = path.v[first];
+        let b = path.v[next];
+        &&& first < next <= limit && scan.start() == a && scan.exit == b && scan.steps(fs,id,neg,used)
+        &&& ordinary_trial_first_indices(fs,path.v,first,next,scan,idx,bodies)
+        &&& b.active.id == id && b.callers == a.callers && b.heaps == a.heaps
+        &&& if scan.returns {b.active.vm.frame.pc == 121 && b.active.kind(fs) == Kind::Return}
+                else {next < limit && b.active.vm.frame.pc == 132 && b.active.kind(fs) == Kind::Loop}
+    }),
+    decreases limit-first,
+{
+    let v = path.v;
+    let short = v[first].active.slots[2].value < 4;
+    reveal(FinalScan::steps);
+    reveal(ordinary_trial_first_indices);
+    let (after,g,body,full) = ordinary_trial_final_shared_visit(fs,bytes,path,first,limit,id,neg,used);
+    match body {
+        None => {
+            let scan = FinalScan {visits:seq![g],rounds:Seq::empty(),exit:v[after],returns:false};
+            (after,scan,seq![first,after],Seq::empty())
+        },
+        Some((round,observed)) => {
+            if full {
+                let scan = FinalScan {visits:seq![g],rounds:seq![round],exit:v[after],returns:true};
+                return (after,scan,seq![first,after],seq![observed]);
+            }
+            let (next,rest,rest_idx,rest_bodies) =
+                ordinary_trial_final_shared_scan(fs,bytes,path,after,limit,id,neg,used);
+            let scan = FinalScan {visits:seq![g]+rest.visits,rounds:seq![round]+rest.rounds,..rest};
+            let idx = seq![first]+rest_idx;
+            let bodies = seq![observed]+rest_bodies;
+            let n = scan.rounds.len() as int;
+            assert((v[after].active.slots[2].value < 4) == short);
+            assert forall |j: int| 0 <= j < n implies {
+                let r = #[trigger] scan.rounds[j];
+                let full = scan.returns && j+1 == n;
+                let to = if full {scan.exit} else {scan.visits[j+1].head};
+                &&& scan.visits[j].scan_steps(fs,id,neg,r.start(),false,46)
+                &&& r.steps(fs,id,used) && r.tail_steps(fs,id,to,full)
+            } by {
+                if j == 0 {
+                    assert(scan.visits[1].head == rest.start() && rest.start() == v[after]);
+                    assert(!scan.returns || rest.rounds.len() > 0);
+                } else {
+                    let i = j-1;
+                    assert(scan.visits[j] == rest.visits[i] && scan.rounds[j] == rest.rounds[i]);
+                    let full = rest.returns && i+1 == rest.rounds.len();
+                    let to = if full {rest.exit} else {rest.visits[i+1].head};
+                    assert(rest.visits[i].scan_steps(fs,id,neg,rest.rounds[i].start(),false,46));
+                    assert(rest.rounds[i].steps(fs,id,used) && rest.rounds[i].tail_steps(fs,id,to,full));
+                    if !full { assert(scan.visits[j+1] == rest.visits[i+1]); }
+                }
+            }
+            assert forall |j: int| 0 <= j < scan.visits.len() implies {
+                let head = #[trigger] idx[j];
+                &&& first <= head < idx[j+1] <= next && scan.visits[j].head == v[head]
+            } by {
+                if j > 0 {
+                    assert(idx[j] == rest_idx[j-1] && idx[j+1] == rest_idx[j]);
+                    assert(scan.visits[j] == rest.visits[j-1]);
+                    assert(after <= rest_idx[j-1] < rest_idx[j] <= next);
+                    assert(rest.visits[j-1].head == v[rest_idx[j-1]]);
+                }
+            }
+            assert forall |j: int| 0 <= j < n implies ordinary_final_body_on_path(
+                fs,v,idx[j],idx[j+1],(#[trigger] scan.rounds[j]),bodies[j],short) by {
+                if j == 0 {
+                    assert(idx[0] == first && idx[1] == after && bodies[0] == observed);
+                } else {
+                    let i = j-1;
+                    assert(scan.rounds[j] == rest.rounds[i] && bodies[j] == rest_bodies[i]);
+                    assert(idx[j] == rest_idx[i] && idx[j+1] == rest_idx[i+1]);
+                    assert(ordinary_final_body_on_path(
+                        fs,v,rest_idx[i],rest_idx[i+1],rest.rounds[i],rest_bodies[i],short));
+                }
+            }
+            if !rest.returns {
+                assert(scan.visits[n] == rest.visits[n-1] && idx[n] == rest_idx[n-1]);
+                assert(scan.visits[n].scan_steps(fs,id,neg,scan.exit,true,46));
+            }
+            assert(scan.steps(fs,id,neg,used));
+            assert(ordinary_trial_first_indices(fs,v,first,next,scan,idx,bodies));
+            (next,scan,idx,bodies)
+        },
+    }
+}
+
+
+pub(super) enum OrdinaryTrialProperVisits {
+    Short(ProperScan, Seq<ShortTrialVisit>),
+    Long(ProperScan, Seq<LongTrialVisit>),
+}
+
+impl OrdinaryTrialProperVisits {
+    pub(super) open spec fn scan(self) -> ProperScan {
+        match self {
+            Self::Short(scan,_) => scan,
+            Self::Long(scan,_) => scan,
+        }
+    }
+
+    pub(super) closed spec fn on_path(self, fs: Seq<Function>, v: Seq<RowPoint>,
+        first: int, last: int, id: usize, neg: usize, slots: usize, hard: usize, count: u64) -> bool
+    {
+        let scan = self.scan();
+        &&& 0 <= first < last < v.len() && count < 28
+        &&& scan.start() == v[first] && scan.exit == v[last]
+        &&& scan.start().active.slots[2].value == count
+        &&& v[last].active.id == id && v[last].active.vm.frame.pc == 177
+        &&& v[last].active.kind(fs) == Kind::Finish
+        &&& v[last].heaps == v[first].heaps && v[last].callers == v[first].callers
+        &&& scan.steps(fs,id,neg,slots,hard) && scan.outcome(0) && scan.rounds.len() <= count
+        &&& forall |j: int| 0 <= j < scan.rounds.len() ==> #[trigger] scan.aligned(j,slots,hard,count)
+        &&& match self {
+            Self::Short(_,visits) => {
+                &&& count < 4 && visits.len() == scan.rounds.len()
+                &&& forall |j: int| 0 <= j < visits.len() ==>
+                    (#[trigger] visits[j]).on_path(fs,v,first,last,scan.rounds[j])
+            },
+            Self::Long(_,visits) => {
+                &&& 4 <= count && visits.len() == scan.rounds.len()
+                &&& forall |j: int| 0 <= j < visits.len() ==> {
+                    let visit = #[trigger] visits[j];
+                    let r = scan.rounds[j];
+                    &&& visit.on_path(fs,v,first,last,r)
+                    &&& r.entered.active.id == hard && r.exit.active.id == hard
+                    &&& r.entered.active.vm.frame.pc == 0 && r.entered.active.slots.len() == 16
+                    &&& r.exit.callers == r.entered.callers && r.exit.heaps == r.entered.heaps
+                }
+            },
+        }
+    }
+}
+
+/// ProperScan::finish gives heap equality before ClockSelect::trial_steps
+/// exists. First shallow then identifies PC177 with the audited trial exit.
+#[verifier::spinoff_prover]
+proof fn ordinary_trial_proper_bind_exit(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    entry: int, first: int, finish: int, back: int, id: usize, neg: usize,
+    slots: usize, hard: usize, count: u64, scan: ProperScan)
+    requires vm_prefix(fs,bytes,v), 0 <= entry <= first < finish < back < v.len(),
+        RowTrace::ordinary_shallower(v,entry).index_of_first(true) == Some(back-entry),
+        v[first].callers == v[entry].callers, scan.start() == v[first] && scan.exit == v[finish],
+        proper_scan_code(fs,id,neg), trial_dispatch_code(fs,id,slots,hard),
+        scan.steps(fs,id,neg,slots,hard), count < 28, ({
+            let a = v[first].active;
+            let l = a.slots;
+            &&& a.vm.frame.pc == 132 && l.len() == 14 && l[2].value == count
+            &&& crate::native_k5::divisions(l[0].value,l[1].value) == count && l[9].value == 0
+        }),
+    ensures finish == back-1, scan.exit == v[back-1], scan.exit.resume(fs,v[back]),
+        v[finish].active.id == id && v[finish].active.vm.frame.pc == 177
+            && v[finish].active.kind(fs) == Kind::Finish,
+        scan.exit.heaps == scan.start().heaps && scan.exit.callers == scan.start().callers,
+        scan.outcome(0) && scan.rounds.len() <= count,
+        forall |j: int| 0 <= j < scan.rounds.len() ==> #[trigger] scan.aligned(j,slots,hard,count),
+{
+    scan.finish(fs,id,neg,slots,hard,count);
+    reveal(proper_scan_code);
+    assert(v[finish].active.kind(fs) == Kind::Finish);
+    RowTrace::ordinary_first_shallow(fs,bytes,v,entry);
+    if finish < back-1 {
+        assert(!matches!(v.index(finish).active.kind(fs), Kind::Return | Kind::Finish));
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_trial_proper_visits_on_call(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    entry: int, first: int, back: int, id: usize, neg: usize,
+    slots: usize, hard: usize, count: u64) -> (observed: OrdinaryTrialProperVisits)
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        0 <= entry <= first < back-1 < back < path.v.len(),
+        RowTrace::ordinary_shallower(path.v,entry).index_of_first(true) == Some(back-entry),
+        proper_scan_code(fs,id,neg), trial_dispatch_code(fs,id,slots,hard),
+        count < 28,
+        if count < 4 {clock_slots_closed(fs,slots)} else {clock_slots_closed(fs,hard)},
+        ({
+            let v = path.v;
+            let a = v[first];
+            let l = a.active.slots;
+            &&& a.active.id == id && a.active.vm.frame.pc == 132 && l.len() == 14
+            &&& l[2].value == count && l[9].value == 0
+            &&& crate::native_k5::divisions(l[0].value,l[1].value) == count
+            &&& a.callers == v[entry].callers
+        }),
+    ensures observed.on_path(fs,path.v,first,back-1,id,neg,slots,hard,count),
+        observed.scan().exit.resume(fs,path.v[back]),
+{
+    let v = path.v;
+    let last = back-1;
+    RowTrace::ordinary_first_shallow(fs,bytes,v,entry);
+    assert(v[last].resume(fs,v[back]) && v[last].callers.len() == v[first].callers.len());
+    reveal(OrdinaryTrialProperVisits::on_path);
+    if count < 4 {
+        let (finish,scan,visits) = ordinary_proper_short_scan(fs,bytes,path,first,last,id,neg,slots,hard);
+        ordinary_trial_proper_bind_exit(fs,bytes,v,entry,first,finish,back,id,neg,slots,hard,count,scan);
+        OrdinaryTrialProperVisits::Short(scan,visits)
+    } else {
+        ordinary_long_heap_from_checked_graph(fs,bytes,v,first,last,id,hard);
+        let (finish,scan,visits) = ordinary_proper_long_scan(fs,bytes,path,first,last,id,neg,slots,hard);
+        ordinary_trial_proper_bind_exit(fs,bytes,v,entry,first,finish,back,id,neg,slots,hard,count,scan);
+        OrdinaryTrialProperVisits::Long(scan,visits)
+    }
+}
+
+pub(super) struct OrdinaryClockTrialPasses {
+    pub span: ClockTrialVisit,
+    pub prefix: TrialStart,
+    pub final_scan: FinalScan,
+    pub cut: int,
+    pub first_indices: Seq<int>,
+    pub first_bodies: Seq<OrdinaryFinalBodyPath>,
+    pub proper: Option<OrdinaryTrialProperVisits>,
+}
+
+impl OrdinaryClockTrialPasses {
+    pub(super) closed spec fn on_path(self, fs: Seq<Function>, v: Seq<RowPoint>,
+        first: int, limit: int, clock: usize, trial: usize, neg: usize,
+        used: usize, slots: usize, hard: usize) -> bool
+    {
+        let span = self.span;
+        let exit = v[span.back-1];
+        let clock_slots = v[first].active.slots;
+        let entered = self.prefix.start().active.slots;
+        let final_slots = self.final_scan.exit.active.slots;
+        let count = clock_slots[11].value;
+        &&& span.on_path(fs,v,first,limit,clock,trial) && clock_slots.len() == 15 && count < 28
+        &&& self.prefix.start() == v[span.call+1] && self.prefix.steps(fs,trial,neg)
+        &&& entered.len() == 14 && entered[0] == clock_slots[0]
+        &&& entered[1] == clock_slots[1] && entered[2] == clock_slots[11]
+        &&& self.final_scan.start() == self.prefix.end() && self.final_scan.steps(fs,trial,neg,used)
+        &&& final_slots.len() == 14 && final_slots[0] == entered[0] && final_slots[1] == entered[1]
+        &&& final_slots[2] == entered[2] && final_slots[9].value == 0
+        &&& self.final_scan.start() == v[self.first_indices[0]] && self.final_scan.exit == v[self.cut]
+        &&& ordinary_trial_first_indices(fs,v,self.first_indices[0],self.cut,
+            self.final_scan,self.first_indices,self.first_bodies)
+        &&& exit.heaps == v[span.call+1].heaps
+        &&& match self.proper {
+            None => self.final_scan.returns && self.cut == span.back-1 && self.final_scan.exit == exit
+                && exit.active.vm.frame.pc == 121,
+            Some(observed) => {
+                &&& !self.final_scan.returns && self.cut < span.back-1
+                &&& self.final_scan.exit.active.vm.frame.pc == 132
+                &&& observed.on_path(fs,v,self.cut,span.back-1,trial,neg,slots,hard,count)
+            },
+        }
+    }
+}
+
+
+#[verifier::spinoff_prover]
+proof fn ordinary_clock_trial_project_passes(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, clock: usize, trial: usize, neg: usize,
+    used: usize, slots: usize, hard: usize, head: SumPart, span: ClockTrialVisit)
+    -> (passes: OrdinaryClockTrialPasses)
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        ordinary_clock_select_trial_head_on_path(fs,path.v,first,limit,clock,trial,head,Some(span)),
+        trial_graph(fs,trial,neg,used,slots,hard), ({
+            let l = path.v[first].active.slots;
+            &&& l[11].value == crate::native_k5::divisions(l[0].value,l[1].value)
+            &&& if l[11].value < 4 {clock_slots_closed(fs,slots)} else {clock_slots_closed(fs,hard)}
+        }),
+    ensures passes.span == span && passes.on_path(fs,path.v,first,limit,clock,trial,neg,used,slots,hard),
+{
+    reveal(ordinary_clock_select_trial_head_on_path);
+    reveal(trial_graph);
+    let v = path.v;
+    let entry = span.call+1;
+    let last = span.back-1;
+    let count = v[first].active.slots[11].value;
+    assert(v[last].resume(fs,v[span.back]));
+    assert(matches!(v.index(last).active.kind(fs), Kind::Return | Kind::Finish));
+    let (q46,prefix) = ordinary_trial_start_path(fs,bytes,path,entry,last,trial,neg);
+    prefix.advance(fs,trial,neg,v[span.call]);
+    let (cut,final_scan,idx,bodies) = ordinary_trial_final_shared_scan(
+        fs,bytes,path,q46,last,trial,neg,used);
+    final_scan.from_entry(fs,trial,neg,used,prefix,v[span.call]);
+    ordinary_trial_final_bind_exit(fs,bytes,v,entry,cut,span.back,final_scan);
+    let proper = if final_scan.returns {
+        assert(final_scan.exit == v[last] && v[last].heaps == v[entry].heaps);
+        None
+    } else {
+        let observed = ordinary_trial_proper_visits_on_call(
+            fs,bytes,path,entry,cut,span.back,trial,neg,slots,hard,count);
+        assert(observed.scan().exit.heaps == final_scan.exit.heaps) by {
+            reveal(OrdinaryTrialProperVisits::on_path);
+        }
+        assert(v[last].heaps == v[entry].heaps) by { reveal(OrdinaryTrialProperVisits::on_path); }
+        Some(observed)
+    };
+    let passes = OrdinaryClockTrialPasses {span,prefix,final_scan,cut,
+        first_indices:idx,first_bodies:bodies,proper};
+    reveal(OrdinaryClockTrialPasses::on_path);
+    reveal(ordinary_trial_first_indices);
+    assert(passes.on_path(fs,v,first,limit,clock,trial,neg,used,slots,hard));
+    passes
+}
+
+/// Close clock PC47 through PC60. The actual per-child result obligations
+/// are consumed separately after both physical scan intervals are fixed.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_clock_select_trial_composed(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, clock: usize, trial: usize, guard: usize, neg: usize,
+    seed: ClockSelect) -> (out: (int, ClockSelect, Option<OrdinaryClockTrialPasses>))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        select_clock_code(fs,clock,trial,guard,neg), 0 <= first < limit < path.v.len(),
+        path.v[first].active.id == clock && path.v[first].active.vm.frame.pc == 47,
+        path.v[first].active.slots.len() == 15,
+        path.v[limit].callers.len() <= path.v[first].callers.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        seed.code.at.len() > 93 && seed.code.ready.len() > 93,
+        ({
+            let l = path.v[first].active.slots;
+            let used = called_at(fs,trial,75);
+            let slots = called_at(fs,trial,146);
+            let hard = called_at(fs,trial,156);
+            l[11].value < 28 ==> {
+                &&& l[11].value == crate::native_k5::divisions(l[0].value,l[1].value)
+                &&& trial_graph(fs,trial,neg,used,slots,hard)
+                &&& if l[11].value < 4 {clock_slots_closed(fs,slots)} else {clock_slots_closed(fs,hard)}
+            }
+        }),
+    ensures ({
+        let (next,select,taken) = out;
+        let v = path.v;
+        let a = v[first];
+        let end = v[next];
+        let x = select.code;
+        &&& first < next < limit && select.start() == a && x.at[60] == end
+        &&& select.trial_steps(fs,clock,trial) && sum_frame(a,end,60,select.trial_cost())
+        &&& end.heaps == a.heaps && end.active.slots == a.active.slots.update(8,end.active.slots[8])
+        &&& end.active.slots[8].value == select.trial_mask()
+        &&& select.first == seed.first && select.second == seed.second && select.parity == seed.parity
+        &&& x.at.len() == seed.code.at.len() && x.ready.len() == seed.code.ready.len()
+        &&& forall |pc: int| 60 < pc < x.at.len() ==> (#[trigger] x.at[pc]) == seed.code.at[pc]
+        &&& forall |pc: int| 60 < pc < x.ready.len() ==> (#[trigger] x.ready[pc]) == seed.code.ready[pc]
+        &&& match taken {
+            None => a.active.slots[11].value >= 28 && next == first+7
+                && select.trial_cost() == 9 && select.trial_mask() == 65280,
+            Some(p) => {
+                let span = p.span;
+                &&& p.on_path(fs,v,first,limit,clock,trial,neg,
+                    called_at(fs,trial,75),called_at(fs,trial,146),called_at(fs,trial,156))
+                &&& next == span.back+2 && x.at[54] == v[span.call] && x.at[55] == v[span.back]
+                &&& select.entered == p.prefix.start() && select.exit == v[span.back-1]
+                &&& end.active.slots[8] == select.exit.active.vm.stack.last()
+                &&& select.trial_cost() == 14 + select.entered.active.vm.fuel - select.exit.active.vm.fuel
+            },
+        }
+    }),
+{
+    let (head,visit) = ordinary_clock_select_trial_head(fs,bytes,path,first,limit,clock,trial,guard,neg);
+    reveal(ordinary_clock_select_trial_head_on_path);
+    let taken = match visit {
+        None => None,
+        Some(span) => {
+            let p = ordinary_clock_trial_project_passes(fs,bytes,path,first,limit,clock,trial,neg,
+                called_at(fs,trial,75),called_at(fs,trial,146),called_at(fs,trial,156),head,span);
+            assert(path.v[span.call+1].heaps == path.v[span.back-1].heaps) by {
+                reveal(OrdinaryClockTrialPasses::on_path);
+            }
+            Some(p)
+        },
+    };
+    let (next,select) = ordinary_clock_select_trial_close(
+        fs,bytes,path,first,limit,clock,trial,guard,neg,head,visit,seed);
+    reveal(OrdinaryClockTrialPasses::on_path);
+    (next,select,taken)
+}
+
+impl OrdinaryClockTrialPasses {
+    pub(super) open spec fn proper_for_contract(self) -> ProperScan {
+        match self.proper {
+            Some(observed) => observed.scan(),
+            None => ProperScan {
+                visits:Seq::empty(),rounds:Seq::empty(),returned:self.final_scan.exit,
+                output:self.prefix.code,exit:self.final_scan.exit,full:false,
+            },
+        }
+    }
+}
+
 
 /// Read every short scan round and the final output from the same path.
 /// Each continuing round starts the recursion at its actual PC132 edge.
