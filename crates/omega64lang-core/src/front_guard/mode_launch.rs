@@ -8032,6 +8032,49 @@ pub(super) proof fn mode_zero_parse_zero_skip(fs: Seq<Function>, bytes: Seq<u8>,
     (extended, trace, line)
 }
 
+// Dispatch checks account for the two Get steps, Len, the argument and
+// three instructions of not, and If. The not Finish is free.
+#[verifier::spinoff_prover]
+proof fn mode_zero_parse_exit_fuel(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    i: int, parse: usize, neg: usize)
+    requires vm_prefix(fs, bytes, v), 0 <= i && i+8 < v.len(),
+        parse_exit_code(fs, parse, neg),
+        v[i].active.id == parse && v[i].active.vm.frame.pc == 43,
+    ensures v[i+8].active.vm.fuel+12 == v[i].active.vm.fuel,
+{
+    reveal(string_local);
+    let a = v[i];
+    let b = v[i+1];
+    let call = v[i+2];
+    let e = v[i+3];
+    let f = v[i+4];
+    let op = v[i+5];
+    let ret = v[i+6];
+    let test = v[i+7];
+    let dst = v[i+8];
+    RowTrace::launch_vm_step(fs, bytes, v, i);
+    a.launch_vm_data(fs, bytes, b);
+    RowTrace::launch_vm_step(fs, bytes, v, i+1);
+    b.launch_vm_data(fs, bytes, call);
+    crate::audit_rules::buffer_rows();
+    assert(call.active.vm.fuel+3 == b.active.vm.fuel);
+    RowTrace::launch_vm_step(fs, bytes, v, i+2);
+    assert(call.call(fs, e));
+    RowTrace::launch_vm_step(fs, bytes, v, i+3);
+    e.launch_vm_data(fs, bytes, f);
+    RowTrace::launch_vm_step(fs, bytes, v, i+4);
+    f.launch_vm_data(fs, bytes, op);
+    RowTrace::launch_vm_step(fs, bytes, v, i+5);
+    op.launch_vm_data(fs, bytes, ret);
+    crate::audit_rules::numeric_row(10);
+    assert(ret.active.vm.fuel+4 == op.active.vm.fuel);
+    RowTrace::launch_vm_step(fs, bytes, v, i+6);
+    assert(ret.resume(fs, test) && test.active.vm.frame.pc == 46);
+    assert(test.active.vm.fuel == ret.active.vm.fuel);
+    RowTrace::launch_vm_step(fs, bytes, v, i+7);
+    assert(dst.active.vm.fuel+1 == test.active.vm.fuel);
+}
+
 // Consume the PC43 prefix only through the branch on the rows table.
 // The following diagnostic or return belongs to the next operation.
 #[verifier::spinoff_prover]
@@ -8058,17 +8101,20 @@ pub(super) proof fn mode_zero_parse_exit(fs: Seq<Function>, bytes: Seq<u8>,
         let t = path.v[120].active.vm.stack.last().value;
         let rows = a.heaps.last().words()[t as int]@;
         &&& mode_zero_parse_prefix(fs, bytes, w, extended)
+        &&& extended.follows(path)
         &&& extended.v.len() == path.v.len()+8
         &&& extended.v.take(path.v.len() as int) == path.v
         &&& extended.seg.take(path.seg.len() as int) == path.seg
         &&& RowTrace::ordinary_walk_entry(extended.v, extended.v.take(121), parse)
         &&& trace.ordinary_walk_ready(fs, bytes, extended.v, t) && trace.points.last() == b
+        &&& parse_exit_code(fs, parse, called_at(fs, parse, 9))
         &&& trace.column_add(fs, called_at(fs, parse, 9), trace.ready.len()-3)
         &&& b.active.vm.frame.pc == if rows.len() == 0 { 47usize } else { 50usize }
         &&& b.active.id == parse && b.callers == a.callers && b.active.slots == a.active.slots
         &&& b.active.vm.stack == a.active.vm.stack && b.active.vm.frame.base == a.active.vm.frame.base
         &&& b.active.vm.frame.depth == a.active.vm.frame.depth
         &&& b.heaps == a.heaps.push(a.heaps.last()) && b.heaps.last().words()[t as int]@ == rows
+        &&& b.active.vm.fuel+12 == a.active.vm.fuel
     }),
 {
     reveal(field_sites);
@@ -8085,6 +8131,7 @@ pub(super) proof fn mode_zero_parse_exit(fs: Seq<Function>, bytes: Seq<u8>,
     assert(j+8 == trace.ready.len());
     assert(trace.points[j] == path.v.last() && trace.points[j+8] == v.last());
     trace.parse_line_exit(fs, bytes, t, j, called_at(fs, parse, 9));
+    mode_zero_parse_exit_fuel(fs, bytes, v, path.v.len()-1, parse, called_at(fs, parse, 9));
     (extended, trace)
 }
 
@@ -8119,12 +8166,14 @@ pub(super) proof fn mode_zero_parse_empty(fs: Seq<Function>, bytes: Seq<u8>,
             let a = path.v.last();
             let q = out.v.last();
             let word = q.active.vm.stack.last();
+            let t = a.active.slots[2].value as int;
             let b = w[j+1];
             &&& q.active.id == a.active.id && q.active.vm.frame.pc == 48
             &&& q.callers == a.callers && q.active.slots == a.active.slots
             &&& q.active.vm.stack == a.active.vm.stack.push(word)
             &&& word == arg(a.heaps.last().words().len() as u64)
             &&& token_bytes(&q.heaps.last(), word.value, row_code::NO_ROWS@)
+            &&& q.heaps.last().words()[t as int] == a.heaps.last().words()[t as int]
             &&& q.active.vm.fuel+1 == a.active.vm.fuel
             &&& o[j].told == Answer::Failed(word) && o[j].fault is None
             &&& b.id == w[j].id && b.callers == w[j].callers && b.slots == w[j].slots
@@ -8171,6 +8220,8 @@ pub(super) proof fn mode_zero_parse_empty(fs: Seq<Function>, bytes: Seq<u8>,
         }
     }
     assert(token_bytes(&q.heaps.last(), word.value, text));
+    let t = a.active.slots[2].value as int;
+    assert(q.heaps.last().words()[t] == a.heaps.last().words()[t]);
 
     let m = w[j];
     let b = w[j+1];
@@ -8371,6 +8422,232 @@ pub(super) proof fn mode_zero_render_store(fs: Seq<Function>, bytes: Seq<u8>,
     assert(RowTrace::ordinary_operation(fs, bytes, c, h, out.seg[i], out.seg[i+1]));
     vm_project(fs, bytes, v, (i+1) as nat);
     out
+}
+
+// Recover both calls and the four complete render words from the
+// original launch before composing the return and store.
+#[verifier::spinoff_prover]
+proof fn mode_zero_parse_table_inputs(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    scan: ParseLines, render: usize, parse: usize, parent: usize, pc: int, source: Seq<u8>)
+    requires vm_prefix(fs, bytes, v), 121 <= v.len(), scan.ordinary_parse_at(v.take(121)),
+        RowTrace::ordinary_walk_entry(v, v.take(121), parse),
+        scan.render_input(fs, render, parse, source), render_rows(fs, parse, render, parent, pc),
+    ensures ({
+        let request = v[115].active.vm.stack;
+        let l = v[118].active.slots;
+        &&& v[115].call(fs, v[116]) && v[116].active.id == render
+        &&& v[118].active.id == render && v[118].active.vm.frame.pc == 2
+        &&& v[118].call(fs, v[119]) && v[119].active.id == parse
+        &&& request.len() >= 4 && l.len() == 12
+        &&& l[0] == request[request.len()-4] && l[1] == request[request.len()-3]
+        &&& l[2] == request[request.len()-2] && l[3] == request.last()
+        &&& v[119].active.slots[0] == l[0] && v[119].active.slots[1] == l[2]
+    }),
+{
+    reveal(ParseLines::ordinary_parse_at);
+    reveal(render_rows);
+    let launch = v.take(121);
+    assert(launch[115] == v[115] && launch[116] == v[116]
+        && launch[118] == v[118] && launch[119] == v[119]);
+    assert(scan.ordinary_parse_at(v));
+    scan.ordinary_parse_calls(fs, bytes, v, parse, render, parent, pc);
+    RowTrace::launch_vm_step(fs, bytes, v, 115);
+    assert(v[115].call(fs, v[116]));
+}
+
+#[verifier::spinoff_prover]
+proof fn mode_zero_parse_table_finish(fs: Seq<Function>, bytes: Seq<u8>,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, parse: usize, render: usize,
+    parent: usize, pc: int) -> (out: DrivePath)
+    requires mode_zero_parse_prefix(fs, bytes, w, path),
+        RowTrace::ordinary_walk_entry(path.v, path.v.take(121), parse),
+        render_rows(fs, parse, render, parent, pc),
+        parse_exit_code(fs, parse, called_at(fs, parse, 9)),
+        path.v.len()+3 <= w.len() && path.v.len()+2 <= o.len(),
+        guard_turns(fs, bytes, w, o, path.v.len()-1, 2),
+        guard_turns(fs, bytes, w, o, path.v.len() as int+1, 1), ({
+            let v = path.v;
+            let a = v.last();
+            let t = a.active.slots[2].value;
+            &&& v[115].call(fs, v[116]) && v[116].active.id == render
+            &&& v[118].active.id == render && v[118].active.vm.frame.pc == 2
+            &&& v[118].active.slots.len() == 12
+            &&& v[118].call(fs, v[119]) && v[119].active.id == parse
+            &&& a.active.id == parse && a.active.vm.frame.pc == 50 && a.callers == v[119].callers
+            &&& a.active.vm.stack.len() == a.active.vm.frame.base && a.active.slots.len() == 8
+            &&& t == v[120].active.vm.stack.last().value && 0 < t < a.heaps.last().words().len()
+            &&& a.heaps.last().words()[t as int]@.len() > 0
+        }),
+    ensures out.follows(path), out.v.len() == path.v.len()+3,
+        mode_zero_parse_prefix(fs, bytes, w, out), ({
+            let v = out.v;
+            let i = path.v.len()-1;
+            let a = path.v.last();
+            let b = v.last();
+            let t = a.active.slots[2];
+            &&& v[i+1].active.id == parse && v[i+1].active.vm.frame.pc == 51
+            &&& v[i+1].active.kind(fs) == Kind::Finish && v[i+1].resume(fs, v[i+2])
+            &&& v[i+1].active.vm.stack == a.active.vm.stack.push(t)
+            &&& RowTrace::ordinary_shallower(v, 119).index_of_first(true) == Some(i+2-119)
+            &&& v[i+2].active.id == render && v[i+2].active.vm.frame.pc == 3
+            &&& b.active.id == render && b.active.vm.frame.pc == 4 && b.callers == path.v[118].callers
+            &&& b.active.slots == path.v[118].active.slots.update(4, t) && b.active.slots[4] == t
+            &&& b.active.slots.len() == 12 && b.active.slots[9] == arg(0)
+            &&& v[118].callers.len() > 0
+            &&& b.heaps == a.heaps && b.active.vm.stack == a.active.vm.stack
+            &&& b.active.vm.fuel+2 == a.active.vm.fuel
+        }),
+{
+    reveal(render_rows);
+    let v = path.v;
+    assert(v[120].active.vm.fuel < v[118].active.vm.fuel) by {
+        assert(v[119].active.vm.fuel+2 == v[118].active.vm.fuel);
+    }
+    let ret = mode_zero_parse_return(fs, bytes, w, o, path);
+    let j = path.v.len()-1;
+    assert(ret.v[j] == v.last());
+    assert(ret.v[118] == v[118] && ret.v[119] == v[119]);
+    assert(ret.v[115] == v[115] && ret.v[116] == v[116]);
+    assert(ret.v[j+2].active.slots.len() == 12);
+    let end = mode_zero_render_store(fs, bytes, w, o, ret, parent, pc);
+    assert(end.follows(path)) by {
+        assert(end.v.take(v.len() as int) =~= v);
+        assert(end.seg.take(path.seg.len() as int) =~= path.seg);
+    }
+    end
+}
+
+/// Reject the empty table on the original PC48 fault. Only successful
+/// moves precede the fault in the projected drive.
+#[verifier::spinoff_prover]
+pub(super) proof fn mode_zero_parse_table_rejected(fs: Seq<Function>, bytes: Seq<u8>,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, scan: ParseLines,
+    render: usize, parse: usize, row: usize, source: Seq<u8>) -> (out: DrivePath)
+    requires mode_zero_parse_prefix(fs, bytes, w, path),
+        RowTrace::ordinary_walk_entry(path.v, path.v.take(121), parse),
+        scan.ordinary_parse_at(path.v.take(121)), scan.render_input(fs, render, parse, source),
+        field_sites(fs, parse, scan.line, scan.fields, row),
+        column_text(fs[parse as int].code@[47].kind, bytes, row_code::NO_ROWS@),
+        fs[parse as int].code@[48].kind == Kind::Op(23), ({
+            let v = path.v;
+            let a = v.last();
+            let t = v[120].active.vm.stack.last().value;
+            let h = a.heaps.last();
+            let i = v.len()-1;
+            &&& 0 < t < h.words().len() && h.words()[t as int]@.len() == 0
+            &&& a.active.id == parse && a.active.vm.frame.pc == 43 && a.callers == v[119].callers
+            &&& a.active.vm.stack.len() == a.active.vm.frame.base
+            &&& a.active.slots.len() == 8 && a.active.slots[2].value == t
+            &&& guard_turns(fs, bytes, w, o, i, 8)
+            &&& v.len()+10 <= w.len() && v.len()+9 <= o.len()
+            &&& turned(fs, bytes, w, o, i+8) && o[i+8] == moved()
+            &&& turned(fs, bytes, w, o, i+9)
+            &&& a.active.vm.fuel >= 15 && h.used()+row_code::NO_ROWS@.len() <= quota()
+        }),
+    ensures out.follows(path), mode_zero_parse_prefix(fs, bytes, w, out), ({
+        let v = out.v;
+        let i = path.v.len()-1;
+        let a = path.v.last();
+        let t = a.active.slots[2].value as int;
+        let b = v.last();
+        let word = b.active.vm.stack.last();
+        let last = v.len()-1;
+        &&& v.len() == path.v.len()+9 && v[i+8].active.vm.frame.pc == 47
+        &&& b.active.id == parse && b.active.vm.frame.pc == 48 && b.callers == a.callers
+        &&& b.heaps.last().words()[t] == a.heaps.last().words()[t]
+        &&& token_bytes(&b.heaps.last(), word.value, row_code::NO_ROWS@)
+        &&& o[last].told == Answer::Failed(word) && o[last].fault is None
+        &&& b.active.vm.fuel+13 == a.active.vm.fuel
+        &&& w[last+1].vm.fuel+15 == a.active.vm.fuel
+        &&& forall |next: RowPoint| !(#[trigger] b.vm_step(fs, bytes, next))
+    }),
+{
+    let (test, _) = mode_zero_parse_exit(fs, bytes, w, o, path, scan, render, parse, row, source);
+    let end = mode_zero_parse_empty(fs, bytes, w, o, test);
+    assert(end.follows(path)) by {
+        assert(end.v.take(path.v.len() as int) =~= path.v);
+        assert(end.seg.take(path.seg.len() as int) =~= path.seg);
+    }
+    end
+}
+
+/// Return the nonempty table to the original render instance and store
+/// the full handle at PC3 before rendering can consume it.
+#[verifier::spinoff_prover]
+pub(super) proof fn mode_zero_parse_table_handoff(fs: Seq<Function>, bytes: Seq<u8>,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, scan: ParseLines,
+    render: usize, parse: usize, row: usize, parent: usize, pc: int, source: Seq<u8>)
+    -> (out: DrivePath)
+    requires mode_zero_parse_prefix(fs, bytes, w, path),
+        RowTrace::ordinary_walk_entry(path.v, path.v.take(121), parse),
+        scan.ordinary_parse_at(path.v.take(121)), scan.render_input(fs, render, parse, source),
+        field_sites(fs, parse, scan.line, scan.fields, row), render_rows(fs, parse, render, parent, pc),
+        ({
+            let v = path.v;
+            let a = v.last();
+            let t = v[120].active.vm.stack.last().value;
+            let h = a.heaps.last();
+            let i = v.len()-1;
+            &&& 0 < t < h.words().len() && h.words()[t as int]@.len() > 0
+            &&& a.active.id == parse && a.active.vm.frame.pc == 43 && a.callers == v[119].callers
+            &&& a.active.vm.stack.len() == a.active.vm.frame.base
+            &&& a.active.slots.len() == 8 && a.active.slots[2].value == t
+            &&& guard_turns(fs, bytes, w, o, i, 8)
+            &&& v.len()+11 <= w.len() && v.len()+10 <= o.len()
+            &&& guard_turns(fs, bytes, w, o, i+8, 2)
+            &&& guard_turns(fs, bytes, w, o, i+10, 1)
+        }),
+    ensures out.follows(path), mode_zero_parse_prefix(fs, bytes, w, out), ({
+        let v = out.v;
+        let i = path.v.len()-1;
+        let a = path.v.last();
+        let h = a.heaps.last();
+        let t = a.active.slots[2];
+        let b = v.last();
+        let ret = v[i+9];
+        let resume = v[i+10];
+        let request = v[115].active.vm.stack;
+        &&& v.len() == path.v.len()+11
+        &&& v[i] == a && 0 < t.value < b.heaps.last().words().len()
+        &&& b.heaps.last().words()[t.value as int] == h.words()[t.value as int]
+        &&& v[i+8].active.vm.frame.pc == 50 && v[i+8].active.slots[2] == t
+        &&& RowTrace::ordinary_walk_entry(v, v.take(121), parse)
+        &&& v[118].call(fs, v[119]) && v[118].callers.len() > 0
+        &&& ret.active.id == parse && ret.active.vm.frame.pc == 51
+        &&& ret.active.kind(fs) == Kind::Finish && ret.resume(fs, resume)
+        &&& ret.active.vm.stack == a.active.vm.stack.push(t)
+        &&& RowTrace::ordinary_shallower(v, 119).index_of_first(true) == Some(i+10-119)
+        &&& resume.active.id == render && resume.active.vm.frame.pc == 3
+        &&& b.active.id == render && b.active.vm.frame.pc == 4 && b.callers == v[118].callers
+        &&& b.active.slots == v[118].active.slots.update(4, t) && b.active.slots[4] == t
+        &&& b.active.slots.len() == 12 && b.active.slots[9] == arg(0)
+        &&& request.len() >= 4
+        &&& b.active.slots[0] == request[request.len()-4]
+        &&& b.active.slots[1] == request[request.len()-3]
+        &&& b.active.slots[2] == request[request.len()-2]
+        &&& b.active.slots[3] == request.last()
+        &&& v[119].active.slots[0] == b.active.slots[0]
+        &&& v[119].active.slots[1] == b.active.slots[2]
+        &&& b.active.vm.stack == a.active.vm.stack
+        &&& b.active.vm.fuel+14 == a.active.vm.fuel
+    }),
+{
+    let v = path.v;
+    let a = v.last();
+    let i = v.len()-1;
+    let (test, _) = mode_zero_parse_exit(fs, bytes, w, o, path, scan, render, parse, row, source);
+    let q = test.v.last();
+    assert(q == test.v[i+8]);
+    assert(q.heaps.last() == a.heaps.last());
+    assert(vm_prefix(fs, bytes, v)) by { reveal(mode_zero_parse_prefix); }
+    mode_zero_parse_table_inputs(fs, bytes, v, scan, render, parse, parent, pc, source);
+    let end = mode_zero_parse_table_finish(fs, bytes, w, o, test, parse, render, parent, pc);
+    assert(end.follows(path)) by {
+        assert(end.v.take(v.len() as int) =~= v);
+        assert(end.seg.take(path.seg.len() as int) =~= path.seg);
+        assert(end.v.take(121) =~= v.take(121));
+    }
+    end
 }
 
 // PC26 allocates; the next three local instructions determine the two
