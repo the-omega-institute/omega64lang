@@ -4638,7 +4638,7 @@ proof fn ordinary_field_space_source_chain(
     }
 }
 
-// One real f4 visit, on the H already stopped at fields PC21.
+// One real f4 visit on the H at either original fields Get(5) site.
 #[verifier::spinoff_prover]
 fn ordinary_field_space_model(
     h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, byte: ReplayWord, compiler: &[u8],
@@ -4648,7 +4648,7 @@ fn ordinary_field_space_model(
 ) -> (out: Result<(ReplayWord, Ghost<OrdinaryLineTrace>), crate::scalar_closure::SealFault>)
     requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
         procedure::valid_program(fs, procedure::PRIMITIVES@),
-        p.located(fs, compiler@, sites.fields, files) && p.at[21].live
+        p.located(fs, compiler@, sites.fields, files)
             && q.located(fs, compiler@, crate::front_guard::ordinary_field_space_id(fs, sites.fields), files),
         ({
             let (w, o, path) = trace;
@@ -4656,7 +4656,8 @@ fn ordinary_field_space_model(
             &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
             &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
             &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
-            &&& a.id == sites.fields && a.vm.frame == (crate::control::ReplayFrame { pc: 21, base: 0, depth: 4 })
+            &&& a.id == sites.fields && crate::front_guard::ordinary_field_space_start(a.vm.frame.pc)
+            &&& a.vm.frame.base == 0 && a.vm.frame.depth == 4 && p.at[a.vm.frame.pc as int].live
             &&& a.vm.stack.len() == 0 && a.slots.len() == 7 && a.slots[5] == byte
             &&& a.vm.fuel == old(h).fuel && a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
             &&& a.segment == *old(segment) && expansion::sourced(old(segment), byte)
@@ -4677,18 +4678,18 @@ fn ordinary_field_space_model(
             &&& turns.len() == w.len()+18 && answers.len() == o.len()+18 && v.len() == turns.len()
             &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
             &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, ext)
-            &&& turns[j+1].vm.frame.pc == 22 && turns[j+1].vm.stack == seq![byte]
+            &&& turns[j+1].vm.frame.pc == a.vm.frame.pc+1 && turns[j+1].vm.stack == seq![byte]
             &&& turns[j+2].slots == seq![byte]
             &&& v[j+1].call(fs, v[j+2]) && v[j+17].resume(fs, v[j+18])
             &&& v[j+17].callers == v[j+1].callers.push(v[j+1].active)
             &&& RowTrace::ordinary_shallower(v, j+2).index_of_first(true) == Some(16)
             &&& v.last().callers == path.v.last().callers && v.last().heaps == path.v.last().heaps
             &&& b == (ModeMachine { vm: b.vm, segment: *final(segment), ..a })
-            &&& b.vm.frame == (crate::control::ReplayFrame { pc: 23, ..a.vm.frame })
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: (a.vm.frame.pc+2) as usize, ..a.vm.frame })
             &&& b.vm.stack == seq![word] && final(h).stack@ == seq![word.value] && b.vm.fuel == final(h).fuel
             &&& word.value == ((byte.value == 32 || byte.value == 9 || byte.value == 10 || byte.value == 13) as u64)
             &&& ext.seg.last() == *final(segment) && expansion::sourced(final(segment), word)
-            &&& p.at[23].live && final(h).fuel+38 == old(h).fuel
+            &&& p.at[a.vm.frame.pc as int+2].live && final(h).fuel+38 == old(h).fuel
         }),
 {
     let ghost (w, o, path) = trace;
@@ -4696,12 +4697,12 @@ fn ordinary_field_space_model(
     let ghost space = crate::front_guard::ordinary_field_space_id(fs, sites.fields);
     let ghost heaps = path.v.last().heaps;
     proof {
-        crate::front_guard::ordinary_field_space_code(fs, sites.parse, sites.line, sites.fields, sites.row);
+        crate::front_guard::ordinary_field_space_site_code(fs, sites.parse, sites.line, sites.fields, sites.row, a.vm.frame.pc);
         crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
         crate::front_guard::ordinary_space_prefix_state(fs, compiler@, w, path);
     }
     let (actual, Ghost(loaded)) = binary::ordinary_field_space_enter(h, byte.value,
-        Ghost((fs, compiler@, files, sites.fields, space, p, q)));
+        Ghost((fs, compiler@, files, sites.fields, space, p, q, a.vm.frame.pc as int)));
     proof { binary::ordinary_field_space_body(fs, compiler@, files, space, q); }
     let ghost (call, child) = crate::front_guard::ordinary_space_enter_path(fs, compiler@,
         sites.parse, sites.line, sites.fields, sites.row, a, heaps, byte, actual, loaded, h.fuel);

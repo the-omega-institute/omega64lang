@@ -87143,6 +87143,7 @@ pub(crate) use mode_launch::{
     ordinary_field_inner_byte_start, ordinary_field_inner_byte_path,
     ordinary_field_comment_code, ordinary_field_comment_path, ordinary_field_slice_edge,
     ordinary_field_space_code, ordinary_field_space_id, OrdinarySpaceReceipt, ordinary_space_numeric, ordinary_space_round_start,
+    ordinary_field_space_start, ordinary_field_space_site_code,
     ordinary_space_piece, ordinary_space_enter_path,
     ordinary_space_measured, ordinary_space_round_path, ordinary_space_visit_start,
     ordinary_space_prefix_state,

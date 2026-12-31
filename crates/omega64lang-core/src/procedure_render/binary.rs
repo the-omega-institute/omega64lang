@@ -2255,40 +2255,40 @@ pub(super) fn ordinary_field_comment_read(
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_field_space_enter(
     h: &mut H, byte: u64,
-    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions)>,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions, int)>,
 ) -> (out: (u64, Ghost<u64>))
     requires ({
-        let (fs, bytes, files, fields, space, p, q) = site;
+        let (fs, bytes, files, fields, space, p, q, pc) = site;
         &&& space < fields < fs.len() && procedure::valid_program(fs, PRIMITIVES@)
         &&& crate::front_guard::space_code(fs, space)
-        &&& 23 < fs[fields as int].code@.len()
-        &&& fs[fields as int].code@[21].kind == Kind::Local(crate::control::Local::Get(5))
-        &&& fs[fields as int].code@[22].kind == Kind::Call(space)
-        &&& p.located(fs, bytes, fields, files) && p.at[21].live
+        &&& 0 <= pc && pc+2 < fs[fields as int].code@.len()
+        &&& fs[fields as int].code@[pc].kind == Kind::Local(crate::control::Local::Get(5))
+        &&& fs[fields as int].code@[pc+1].kind == Kind::Call(space)
+        &&& p.located(fs, bytes, fields, files) && p.at[pc].live
         &&& q.located(fs, bytes, space, files)
     }),
     old(h).fault == 0 && old(h).stack@.len() == 0 && old(h).fuel >= 2,
     ensures ({
-        let (fs, bytes, files, fields, space, p, q) = site;
+        let (fs, bytes, files, fields, space, p, q, pc) = site;
         &&& out.0 == byte && out.1@ + 1 == old(h).fuel && final(h).fuel + 2 == old(h).fuel
         &&& final(h).fault == 0 && final(h).stack@.len() == 0
         &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@
-        &&& p.at[23].live && q.at[0].live
+        &&& p.at[pc+2].live && q.at[0].live
     }),
 {
     proof {
-        let (fs, bytes, files, fields, space, p, q) = site;
-        render::flow::follow(p, fs, bytes, files, fields, 21, 22);
-        render::flow::follow(p, fs, bytes, files, fields, 22, 23);
-        render::flow::emitted(p, fs, bytes, files, fields, 21);
-        render::flow::emitted(p, fs, bytes, files, fields, 22);
-        ordinary_guard_statement(p, fs, bytes, files, fields, 21);
-        ordinary_guard_statement(p, fs, bytes, files, fields, 22);
+        let (fs, bytes, files, fields, space, p, q, pc) = site;
+        render::flow::follow(p, fs, bytes, files, fields, pc, pc+1);
+        render::flow::follow(p, fs, bytes, files, fields, pc+1, pc+2);
+        render::flow::emitted(p, fs, bytes, files, fields, pc);
+        render::flow::emitted(p, fs, bytes, files, fields, pc+1);
+        ordinary_guard_statement(p, fs, bytes, files, fields, pc);
+        ordinary_guard_statement(p, fs, bytes, files, fields, pc+1);
     }
     let _ = h.p(byte);
     let ghost fuel = h.fuel;
     proof {
-        let (fs, bytes, files, fields, space, p, q) = site;
+        let (fs, bytes, files, fields, space, p, q, _) = site;
         render::entry_step(q, fs, bytes, files, space, h.stack@, 1, 0);
     }
     let entered = h.take();

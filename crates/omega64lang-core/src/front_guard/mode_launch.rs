@@ -1686,6 +1686,43 @@ pub(crate) proof fn ordinary_field_space_code(
 
 pub(crate) type OrdinarySpaceReceipt = (Option<crate::scalar_closure::Seal>, expansion::Written, ReplaySegment);
 
+pub(crate) open spec fn ordinary_field_space_start(pc: usize) -> bool {
+    pc == 21 || pc == 46
+}
+
+// The two Get/Call sites enter the same verified f4 body.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_field_space_site_code(
+    fs: Seq<Function>, parse: usize, line: usize, fields: usize, row: usize, pc: usize,
+)
+    requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
+        ordinary_field_space_start(pc),
+    ensures ({
+        let c = fs[fields as int].code@;
+        let space = ordinary_field_space_id(fs, fields);
+        let i = pc as int;
+        &&& space < fields < fs.len() && c.len() == 85 && space_code(fs, space)
+        &&& fs[space as int].code@[15].depth == 1
+        &&& c[i].kind == Kind::Local(Local::Get(5)) && c[i].depth == 0
+        &&& c[i+1].kind == Kind::Call(space) && c[i+1].depth == 1
+        &&& c[i+2].depth == 1
+    }),
+{
+    ordinary_field_space_code(fs, parse, line, fields, row);
+    let space = ordinary_field_space_id(fs, fields);
+    assert(fs[space as int].code@[15].depth == 1);
+    if pc == 46 {
+        ordinary_field_inner_byte_code(fs, parse, line, fields, row);
+        reveal(field_sites);
+        reveal(scan_steps);
+        let f = fields as int;
+        assert(scan_steps(fs, fields));
+        crate::procedure::next_depth(fs, PRIMITIVES@, f, 45, false, 1, 0);
+        crate::procedure::next_depth(fs, PRIMITIVES@, f, 46, false, 0, 1);
+        crate::procedure::next_depth(fs, PRIMITIVES@, f, 47, false, 1, 1);
+    }
+}
+
 pub(crate) open spec fn ordinary_space_numeric(
     before: ReplaySegment, op: usize, x: ReplayWord, y: ReplayWord, receipt: OrdinarySpaceReceipt,
 ) -> bool {
@@ -1724,7 +1761,7 @@ pub(crate) proof fn ordinary_space_enter_path(
     a: ModeMachine, heaps: Seq<ReplayHeap>, byte: ReplayWord, popped: u64, loaded: u64, entered: u64,
 ) -> (out: (ModeMachine, ModeMachine))
     requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
-        a.id == fields && a.vm.frame == (crate::control::ReplayFrame { pc: 21, base: 0, depth: 4 }),
+        a.id == fields && ordinary_field_space_start(a.vm.frame.pc) && a.vm.frame.base == 0 && a.vm.frame.depth == 4,
         a.vm.stack.len() == 0 && a.slots.len() == 7 && a.slots[5] == byte && byte.value == popped,
         a.heap.kind() == 0 && a.segment.shaped(),
         heaps.len() > 0 && heaps.last().valid() && heaps.last().words() == a.heap.words(),
@@ -1732,7 +1769,7 @@ pub(crate) proof fn ordinary_space_enter_path(
     ensures ({
         let (call, child) = out;
         &&& call == (ModeMachine { vm: call.vm, ..a })
-        &&& call.vm.frame == (crate::control::ReplayFrame { pc: 22, ..a.vm.frame })
+        &&& call.vm.frame == (crate::control::ReplayFrame { pc: (a.vm.frame.pc+1) as usize, ..a.vm.frame })
         &&& call.vm.stack == seq![byte] && call.vm.fuel == loaded
         &&& child.id == ordinary_field_space_id(fs, fields)
         &&& child.vm.frame == (crate::control::ReplayFrame { pc: 0, base: 0, depth: 5 })
@@ -1742,7 +1779,7 @@ pub(crate) proof fn ordinary_space_enter_path(
         &&& ordinary_space_entered(fs, bytes, a, call, child)
     }),
 {
-    ordinary_field_space_code(fs, parse, line, fields, row);
+    ordinary_field_space_site_code(fs, parse, line, fields, row, a.vm.frame.pc);
     let space = ordinary_field_space_id(fs, fields);
     let (call, _) = ordinary_launch_tail_get(fs, bytes, a, heaps, 5, loaded as usize);
     assert(values(call.vm.stack) =~= seq![popped]);
@@ -1874,10 +1911,10 @@ pub(crate) open spec fn ordinary_space_visit_start(
     digits: (Seq<ModeMachine>, Seq<ModeMachine>, Seq<ModeMachine>, Seq<ModeMachine>),
 ) -> bool {
     let (x, y, z, t) = digits;
-    &&& a.id == fields && a.vm.frame == (crate::control::ReplayFrame { pc: 21, base: 0, depth: 4 })
+    &&& a.id == fields && ordinary_field_space_start(a.vm.frame.pc) && a.vm.frame.base == 0 && a.vm.frame.depth == 4
     &&& a.vm.stack.len() == 0 && a.slots.len() == 7
     &&& call == (ModeMachine { vm: call.vm, ..a })
-    &&& call.vm.frame == (crate::control::ReplayFrame { pc: 22, ..a.vm.frame })
+    &&& call.vm.frame == (crate::control::ReplayFrame { pc: (a.vm.frame.pc+1) as usize, ..a.vm.frame })
     &&& child.id == ordinary_field_space_id(fs, fields)
     &&& child.vm.frame == (crate::control::ReplayFrame { pc: 0, base: 0, depth: 5 })
     &&& child.slots == seq![a.slots[5]] && child.vm.fuel + 2 == a.vm.fuel
@@ -1905,10 +1942,10 @@ proof fn ordinary_space_visit(
         let b = visit[18];
         let exit = visit[17];
         &&& visit.len() == 19 && visit[0] == a && visit[1] == call && visit[2] == child
-        &&& call.id == fields && call.vm.frame.pc == 22
+        &&& call.id == fields && call.vm.frame.pc == a.vm.frame.pc+1
         &&& exit == digits.3.last() && exit.id == child.id && exit.vm.frame.pc == 15
         &&& b == (ModeMachine { vm: b.vm, segment: exit.segment, ..a })
-        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 23, ..a.vm.frame })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: (a.vm.frame.pc+2) as usize, ..a.vm.frame })
         &&& b.vm.stack == exit.vm.stack && b.vm.fuel == exit.vm.fuel && b.vm.fuel + 38 == a.vm.fuel
         &&& b.callers == call.callers
         &&& forall |i: int| 0 <= i < 18 ==> #[trigger] mode_turn(fs, bytes, visit[i], visit[i+1], moved())
@@ -1922,7 +1959,7 @@ proof fn ordinary_space_visit(
         })
     }),
 {
-    ordinary_field_space_code(fs, parse, line, fields, row);
+    ordinary_field_space_site_code(fs, parse, line, fields, row, a.vm.frame.pc);
     reveal(ordinary_space_visit_start);
     let (x, y, z, t) = digits;
     let u = ordinary_space_join(fs, bytes, child, x, y, 3, 4);
@@ -1994,9 +2031,9 @@ proof fn ordinary_space_project_return(
 )
     requires mode_zero_parse_prefix(fs, bytes, w, path), path.v.len() == w.len(),
         120 <= j && j+19 == w.len(), visit.len() == 19 && w.subrange(j, w.len() as int) == visit,
-        fields < fs.len() && 23 < fs[fields as int].code@.len() <= usize::MAX,
-        fs[fields as int].code@[22].kind == Kind::Call(space),
-        visit[1].id == fields && visit[1].vm.frame.pc == 22,
+        visit[1].id == fields && fields < fs.len(),
+        visit[1].vm.frame.pc+1 < fs[fields as int].code@.len() <= usize::MAX,
+        fs[fields as int].code@[visit[1].vm.frame.pc as int].kind == Kind::Call(space),
         visit[17].id == space && visit[17].vm.frame.pc == 15,
         visit[18].callers == visit[1].callers,
         forall |i: int| 2 <= i <= 17 ==> (#[trigger] visit[i]).callers.len() > visit[1].callers.len(),
@@ -2074,7 +2111,7 @@ pub(crate) proof fn ordinary_field_space_path(
         &&& v.last().callers == path.v.last().callers && v.last().heaps == path.v.last().heaps
         &&& v[j+17].heaps == path.v.last().heaps
         &&& b == (ModeMachine { vm: b.vm, segment: exit.segment, ..a })
-        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 23, ..a.vm.frame })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: (a.vm.frame.pc+2) as usize, ..a.vm.frame })
         &&& b.vm.stack == exit.vm.stack && b.vm.fuel == exit.vm.fuel && b.vm.fuel + 38 == a.vm.fuel
         &&& ext.seg.last() == exit.segment
     }),
@@ -2082,7 +2119,7 @@ pub(crate) proof fn ordinary_field_space_path(
     ordinary_parse_path_heap(fs, bytes, w, path);
     let visit = ordinary_space_visit(fs, bytes, parse, line, fields, row, w.last(), call, child, digits, path.v.last().heaps);
     let b = visit.last();
-    ordinary_field_space_code(fs, parse, line, fields, row);
+    ordinary_field_space_site_code(fs, parse, line, fields, row, w.last().vm.frame.pc);
     assert(visit.last() == visit[18]);
     let j = w.len()-1;
     let (turns, answers) = ordinary_parse_append_visit(fs, bytes, w, o, visit);
