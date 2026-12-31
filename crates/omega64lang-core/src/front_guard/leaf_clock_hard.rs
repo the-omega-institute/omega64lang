@@ -20251,6 +20251,824 @@ pub(super) proof fn ordinary_clock_reader_call(fs: Seq<Function>, bytes: Seq<u8>
     (back,receipt,indices)
 }
 
+// Insert in front_guard/leaf_clock_hard.rs, inside its existing verus! block.
+
+// Expose ordinary successful control edges, including Else and the loop End.
+proof fn ordinary_clock_board_control(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    i: int, limit: int)
+    requires vm_prefix(fs,bytes,v), 0 <= i <= limit < v.len(),
+        matches!(v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        ({
+            let op = v[i].active.kind(fs);
+            matches!(op, Kind::Loop | Kind::If(_) | Kind::Else(_) | Kind::Break(_) | Kind::End(_))
+        }),
+    ensures i < limit, string_dispatch(fs,v[i].active.id,v[i],v[i+1]),
+        v[i+1].active.vm.frame.pc == crate::control::selected_pc(v[i].active.vm.frame.pc,
+            crate::procedure::chosen(v[i].active.kind(fs),v[i].active.vm.stack.last().value != 0)),
+        v[i+1].active.id == v[i].active.id && v[i+1].active.slots == v[i].active.slots,
+        v[i+1].callers == v[i].callers && v[i+1].heaps == v[i].heaps,
+{
+    assert(i < limit);
+    RowTrace::launch_vm_step(fs,bytes,v,i);
+    if v[i].active.kind(fs) is If {
+        assert(v[i].active.vm.stack.len() > 0);
+    }
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_clock_board_window(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    call: int, limit: int, clock: usize, reader: usize, board: usize) -> (back: int)
+    requires vm_prefix(fs,bytes,path.v), clock_sum_code(fs,clock,reader,board),
+        0 <= call < limit < path.v.len(),
+        path.v[call].active.id == clock && path.v[call].active.vm.frame.pc == 121,
+        path.v[limit].callers.len() <= path.v[call].callers.len(),
+    ensures ({
+        let v = path.v;
+        let a = v[call];
+        let e = v[call+1];
+        let x = v[back-1];
+        let b = v[back];
+        let s = a.active.vm.stack;
+        let n = s.len()-3;
+        &&& call+1 < back <= limit
+        &&& RowTrace::ordinary_shallower(v,call+1).index_of_first(true) == Some(back-call-1)
+        &&& a.call(fs,e) && e.active.id == board && e.active.vm.frame.pc == 0
+        &&& e.active.slots.len() == 4 && s.len() >= 3
+        &&& e.active.slots[0] == s[n] && e.active.slots[1] == s[n+1]
+        &&& e.active.slots[2] == s[n+2] && e.active.slots[3] == arg(0)
+        &&& e.active.vm.stack == s.take(n) && e.active.vm.stack.len() == e.active.vm.frame.base
+        &&& e.heaps == a.heaps && e.callers == a.callers.push(a.active)
+        &&& x.resume(fs,b) && x.callers == e.callers
+        &&& b.active.id == clock && b.active.vm.frame.pc == 122 && b.active.kind(fs) == Kind::Finish
+        &&& b.callers == a.callers && b.active.slots == a.active.slots
+    }),
+{
+    reveal(clock_sum_code);
+    let v = path.v;
+    assert(v[call].active.kind(fs) == Kind::Call(board));
+    let back = RowTrace::ordinary_walk_call_return(fs,bytes,v,call,limit);
+    assert(v[call+1].active.id == board);
+    back
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_clock_board_head(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize) -> (out: (int, BoardHead))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        board_edges_code(fs,id), board_body_code(fs,id), 0 <= first <= limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        path.v[first].active.id == id && path.v[first].active.vm.frame.pc == 0,
+        path.v[first].active.slots.len() == 4,
+        path.v[first].active.vm.stack.len() == path.v[first].active.vm.frame.base,
+    ensures ({
+        let (next,h) = out;
+        let a = path.v[first];
+        let b = path.v[next];
+        let stop = a.active.slots[3].value == 20;
+        &&& first < next < limit && next == first + if stop {6int} else {5int}
+        &&& h.start == a && h.next == b && h.steps(fs,id)
+        &&& b.active.id == id && b.active.vm.frame.pc == if stop {45int} else {7int}
+        &&& b.active.slots == a.active.slots && b.callers == a.callers && b.heaps == a.heaps
+        &&& b.active.vm.stack == a.active.vm.stack && b.active.vm.frame.base == a.active.vm.frame.base
+    }),
+{
+    let v = path.v;
+    assert(v[first].active.kind(fs) == Kind::Loop);
+    ordinary_clock_board_control(fs,bytes,v,first,limit);
+    ordinary_proper_scalar_run(fs,bytes,path,first+1,limit,id,1,4);
+    assert(ordinary_proper_scalar_edge(fs,v,first+1,id,1,1));
+    assert(ordinary_proper_scalar_edge(fs,v,first+1,id,1,2));
+    assert(ordinary_proper_scalar_edge(fs,v,first+1,id,1,3));
+    let test = first+4;
+    assert(v[test].active.kind(fs) == Kind::If(7));
+    ordinary_clock_board_control(fs,bytes,v,test,limit);
+    let take = v[test].active.vm.stack.last().value != 0;
+    let next = if take {
+        assert(v[first+5].active.vm.frame.pc == 5 && v[first+5].active.kind(fs) == Kind::Break(45));
+        ordinary_clock_board_control(fs,bytes,v,first+5,limit);
+        first+6
+    } else {
+        first+5
+    };
+    let at = Seq::new(6,|p: int| {
+        if p < 5 || take {v[first+p].active.vm} else {v[first].active.vm}
+    });
+    let h = BoardHead {start:v[first],at,next:v[next]};
+    assert(h.steps(fs,id)) by { reveal(BoardHead::steps); }
+    h.advance(fs,id);
+    assert(take == (v[first].active.slots[3].value == 20));
+    assert(v[next].active.kind(fs) is Local) by {
+        reveal(board_body_code);
+        assert(BOARD_BODY@[0] == Kind::Local(Local::Get(1))) by(compute);
+        ordinary_clock_board_table(fs,id);
+        if take {
+            assert(v[next].active.vm.frame.pc == 45);
+        } else {
+            assert(v[next].active.vm.frame.pc == 7);
+        }
+    }
+    assert(next < limit);
+    (next,h)
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_clock_board_bit(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    call: int, limit: int, id: usize) -> (out: (int, SelBitCall))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        board_body_code(fs,id), 0 <= call < limit < path.v.len(),
+        path.v[call].active.id == id && path.v[call].active.vm.frame.pc == 9,
+        path.v[limit].callers.len() <= path.v[call].callers.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+    ensures ({
+        let (back,bit) = out;
+        let v = path.v;
+        &&& back == call+7 && back < limit
+        &&& RowTrace::ordinary_shallower(v,call+1).index_of_first(true) == Some(back-call-1)
+        &&& bit.caller == v[call] && bit.entered == v[call+1]
+        &&& bit.exit == v[back-1] && bit.next == v[back] && bit.steps(fs,53)
+        &&& v[back].active.id == id && v[back].active.vm.frame.pc == 10
+        &&& v[back].active.slots == v[call].active.slots
+        &&& v[back].callers == v[call].callers && v[back].heaps == v[call].heaps
+    }),
+{
+    reveal(board_body_code);
+    assert(BOARD_BODY@[2] == Kind::Call(53) && BOARD_BODY@[3] == Kind::If(34)) by(compute);
+    ordinary_clock_board_table(fs,id);
+    let v = path.v;
+    assert(v[call].active.kind(fs) == Kind::Call(53));
+    let back = RowTrace::ordinary_walk_call_return(fs,bytes,v,call,limit);
+    let entry = call+1;
+    let limit53 = back-1;
+    assert(v[call].call(fs,v[entry]) && v[entry].active.id == 53);
+    assert(v[limit53].resume(fs,v[back]));
+    assert(matches!(v.index(limit53).active.kind(fs), Kind::Return | Kind::Finish));
+    ordinary_proper_scalar_run(fs,bytes,path,entry,limit53,53,0,5);
+    let finish = entry+5;
+    assert(v[finish].active.kind(fs) == Kind::Finish);
+    assert(finish == limit53) by {
+        if finish < limit53 {
+            assert(v[finish].callers.len() == v[call].callers.len()+1);
+            assert(!matches!(v.index(finish).active.kind(fs), Kind::Return | Kind::Finish));
+        }
+    }
+    assert(ordinary_proper_scalar_edge(fs,v,entry,53,0,0));
+    assert(ordinary_proper_scalar_edge(fs,v,entry,53,0,1));
+    assert(ordinary_proper_scalar_edge(fs,v,entry,53,0,2));
+    assert(ordinary_proper_scalar_edge(fs,v,entry,53,0,3));
+    assert(ordinary_proper_scalar_edge(fs,v,entry,53,0,4));
+    assert(v[entry+1].active.slots == v[entry].active.slots);
+    assert(v[entry+2].active.slots == v[entry].active.slots);
+    assert(v[entry+3].active.slots == v[entry].active.slots);
+    assert(v[entry+4].active.slots == v[entry].active.slots);
+    assert(v[finish].active.slots == v[entry].active.slots);
+    let bit = SelBitCall {
+        caller:v[call], entered:v[entry], word:v[entry+1].active.vm,
+        position:v[entry+2].active.vm, shifted:v[entry+3].active.vm,
+        mask:v[entry+4].active.vm, exit:v[finish], next:v[back],
+    };
+    assert(bit.steps(fs,53)) by { reveal(SelBitCall::steps); }
+    bit.advance(fs,53);
+    assert(v[back].active.kind(fs) == Kind::If(34) && back < limit);
+    (back,bit)
+}
+
+// Use the real pre-dispatch state for each successful buffer primitive.
+#[verifier::spinoff_prover]
+proof fn ordinary_clock_board_buffer_edge(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, j: int)
+    requires vm_prefix(fs,bytes,v), 0 <= j && j+1 < v.len(),
+        ({
+            let op = v[j].active.kind(fs);
+            matches!(op, Kind::Op(14 | 17))
+        }),
+    ensures ({
+        let a = v[j];
+        let b = v[j+1];
+        let ready = a.dispatch_input(fs,b);
+        &&& a.moved(fs,seq![],b,ready)
+        &&& b.active.id == a.active.id && b.active.vm.frame.pc == a.active.vm.frame.pc+1
+        &&& b.active.slots == a.active.slots && b.callers == a.callers
+        &&& b.heaps == a.heaps.push(b.heaps.last()) && b.heaps.last().valid()
+    }),
+{
+    let a = v[j];
+    let b = v[j+1];
+    let ready = a.dispatch_input(fs,b);
+    RowTrace::launch_vm_step(fs,bytes,v,j);
+    a.launch_vm_data(fs,bytes,b);
+    assert(a.data_done(fs,bytes,b,ready));
+    assert(a.moved(fs,bytes,b,ready)) by {
+        let trace = vm_trace(fs,v,(j+1) as nat);
+        vm_project(fs,bytes,v,(j+1) as nat);
+        assert(trace.edge(fs,bytes,j));
+        assert(trace.points[j] == a && trace.points[j+1] == b && trace.ready[j] == ready);
+    }
+    a.launch_vm_buffer(fs,bytes,b,ready);
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_clock_board_cat(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    get: int, limit: int, id: usize, pc: int) -> (out: BoardCat)
+    requires vm_prefix(fs,bytes,v), 0 <= get <= limit < v.len(),
+        matches!(v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        id < fs.len(), 0 <= pc && pc+2 < fs[id as int].code@.len(),
+        fs[id as int].code@[pc].kind == Kind::Op(14) && fs[id as int].code@[pc+1].kind == Kind::Op(17),
+        v[get].active.id == id && v[get].active.vm.frame.pc == pc,
+        v[get].heaps.len() > 0 && v[get].heaps.last().valid(),
+    ensures get+2 <= limit, out.steps(fs,id),
+        out.start == v[get] && out.cat == v[get+1] && out.next == v[get+2],
+        out.read == out.start.dispatch_input(fs,out.cat) && out.write == out.cat.dispatch_input(fs,out.next),
+        out.next.active.id == id && out.next.active.vm.frame.pc == pc+2,
+        out.next.callers == out.start.callers && out.next.active.slots == out.start.active.slots,
+        out.next.heaps == out.start.heaps.push(out.cat.heaps.last()).push(out.next.heaps.last()),
+        out.next.heaps.last().valid(),
+{
+    assert(v[get].active.kind(fs) == Kind::Op(14) && get < limit);
+    ordinary_clock_board_buffer_edge(fs,bytes,v,get);
+    assert(v[get+1].active.kind(fs) == Kind::Op(17) && get+1 < limit);
+    ordinary_clock_board_buffer_edge(fs,bytes,v,get+1);
+    let out = BoardCat {start:v[get],read:v[get].dispatch_input(fs,v[get+1]),cat:v[get+1],
+        write:v[get+1].dispatch_input(fs,v[get+2]),next:v[get+2]};
+    assert(out.steps(fs,id)) by { reveal(BoardCat::steps); }
+    out
+}
+
+spec fn ordinary_clock_board_scalar(lo: int, hi: int) -> bool
+    decreases hi-lo,
+{
+    if lo < hi {
+        let op = BOARD_BODY@[lo-7];
+        matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+            && ordinary_clock_board_scalar(lo+1,hi)
+    } else {true}
+}
+
+proof fn ordinary_clock_board_scalar_at(lo: int, hi: int, pc: int)
+    requires 7 <= lo <= pc < hi <= 44, ordinary_clock_board_scalar(lo,hi),
+    ensures ({
+        let op = BOARD_BODY@[pc-7];
+        matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+    }),
+    decreases pc-lo,
+{
+    if lo < pc { ordinary_clock_board_scalar_at(lo+1,hi,pc); }
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_clock_board_table(fs: Seq<Function>, id: usize)
+    requires board_body_code(fs,id),
+    ensures 53 < id < fs.len(), fs[id as int].code@.len() == 52,
+        ({
+            let c = fs[id as int].code@;
+            &&& c[7].kind == Kind::Local(Local::Get(1)) && c[9].kind == Kind::Call(53)
+            &&& c[10].kind == Kind::If(34) && c[14].kind == Kind::If(21)
+            &&& c[18].kind == Kind::Op(14) && c[19].kind == Kind::Op(17)
+            &&& c[30].kind == Kind::Op(14) && c[31].kind == Kind::Op(17)
+            &&& c[37].kind == Kind::Op(14) && c[38].kind == Kind::Op(17)
+            &&& c[20].kind == Kind::Else(33) && c[32].kind == Kind::End(None)
+            &&& c[33].kind == Kind::Else(40) && c[39].kind == Kind::End(None)
+            &&& c[44].kind == Kind::End(Some(0))
+        }),
+        forall |p: int| 7 <= p < 9 || 11 <= p < 14 || 15 <= p < 18
+            || 21 <= p < 30 || 34 <= p < 37 || 40 <= p < 44 ==> {
+            let op = (#[trigger] fs[id as int].code@[p]).kind;
+            matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+        },
+{
+    reveal(board_body_code);
+    let c = fs[id as int].code@;
+    assert(BOARD_BODY@[0] == Kind::Local(Local::Get(1)) && BOARD_BODY@[2] == Kind::Call(53)
+        && BOARD_BODY@[3] == Kind::If(34) && BOARD_BODY@[7] == Kind::If(21)
+        && BOARD_BODY@[11] == Kind::Op(14) && BOARD_BODY@[12] == Kind::Op(17)
+        && BOARD_BODY@[23] == Kind::Op(14) && BOARD_BODY@[24] == Kind::Op(17)
+        && BOARD_BODY@[30] == Kind::Op(14) && BOARD_BODY@[31] == Kind::Op(17)
+        && BOARD_BODY@[13] == Kind::Else(33) && BOARD_BODY@[25] == Kind::End(None)
+        && BOARD_BODY@[26] == Kind::Else(40) && BOARD_BODY@[32] == Kind::End(None)) by(compute);
+    let positions = seq![7,9,10,14,18,19,20,30,31,32,33,37,38,39];
+    assert forall |p: int| positions.contains(p) implies (#[trigger] c[p]).kind == BOARD_BODY@[p-7] by {
+        assert(7 <= p < 44);
+        assert(c[7+(p-7)].kind == BOARD_BODY@[p-7]);
+    }
+    assert(c[7].kind == BOARD_BODY@[0] && c[9].kind == BOARD_BODY@[2]);
+    assert(c[10].kind == BOARD_BODY@[3] && c[14].kind == BOARD_BODY@[7]);
+    assert(c[18].kind == BOARD_BODY@[11] && c[19].kind == BOARD_BODY@[12]);
+    assert(c[20].kind == BOARD_BODY@[13] && c[30].kind == BOARD_BODY@[23]);
+    assert(c[31].kind == BOARD_BODY@[24] && c[32].kind == BOARD_BODY@[25]);
+    assert(c[33].kind == BOARD_BODY@[26] && c[37].kind == BOARD_BODY@[30]);
+    assert(c[38].kind == BOARD_BODY@[31] && c[39].kind == BOARD_BODY@[32]);
+    assert(ordinary_clock_board_scalar(7,9) && ordinary_clock_board_scalar(11,14)
+        && ordinary_clock_board_scalar(15,18) && ordinary_clock_board_scalar(21,30)
+        && ordinary_clock_board_scalar(34,37) && ordinary_clock_board_scalar(40,44)) by(compute);
+    assert forall |p: int| 7 <= p < 9 || 11 <= p < 14 || 15 <= p < 18
+        || 21 <= p < 30 || 34 <= p < 37 || 40 <= p < 44 implies {
+        let op = (#[trigger] c[p]).kind;
+        matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+    } by {
+        let (lo,hi) = if p < 9 {(7int,9int)} else if p < 14 {(11int,14int)}
+            else if p < 18 {(15int,18int)} else if p < 30 {(21int,30int)}
+            else if p < 37 {(34int,37int)} else {(40int,44int)};
+        ordinary_clock_board_scalar_at(lo,hi,p);
+        assert(c[7+(p-7)].kind == BOARD_BODY@[p-7]);
+    }
+}
+
+spec fn ordinary_clock_board_get(lo: int) -> int {
+    if lo == 15 {18int} else if lo == 21 {30int} else {37int}
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_clock_board_arm(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, lo: int) -> (out: (int, BoardCat))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        board_body_code(fs,id), lo == 15 || lo == 21 || lo == 34,
+        0 <= first <= limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        path.v[first].active.id == id && path.v[first].active.vm.frame.pc == lo,
+        path.v[first].heaps.len() > 0 && path.v[first].heaps.last().valid(),
+    ensures ({
+        let (join,cat) = out;
+        let v = path.v;
+        let hi = ordinary_clock_board_get(lo);
+        let g = first+hi-lo;
+        let after = g+2;
+        &&& join == after + if lo == 34 {1int} else {2int}
+        &&& first < join <= limit && v[join].active.vm.frame.pc == 40 && v[join].active.id == id
+        &&& v[join].callers == v[first].callers && v[join].heaps == cat.next.heaps
+        &&& cat.start == v[g] && cat.cat == v[g+1] && cat.next == v[after] && cat.steps(fs,id)
+        &&& cat.start.heaps == v[first].heaps && cat.next.heaps.last().valid()
+        &&& cat.next.heaps == cat.start.heaps.push(cat.cat.heaps.last()).push(cat.next.heaps.last())
+        &&& v[after].active.vm.frame.pc == hi+2 && v[after].active.id == id
+        &&& v[after].active.kind(fs) == (if lo == 15 {Kind::Else(33)} else {Kind::End(None)})
+        &&& lo != 34 ==> v[join-1].active.vm.frame.pc == 33
+            && v[join-1].active.id == id && v[join-1].active.kind(fs) == Kind::Else(40)
+        &&& string_dispatch(fs,id,v[after],v[after+1])
+        &&& lo != 34 ==> string_dispatch(fs,id,v[join-1],v[join])
+        &&& forall |p: int| lo <= p < hi ==>
+            #[trigger] ordinary_proper_scalar_edge(fs,v,first,id,lo,p)
+    }),
+{
+    ordinary_clock_board_table(fs,id);
+    let v = path.v;
+    let hi = ordinary_clock_board_get(lo);
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,id,lo,hi);
+    let get = first+hi-lo;
+    let cat = ordinary_clock_board_cat(fs,bytes,v,get,limit,id,hi);
+    let after = get+2;
+    let join = if lo == 34 {
+        assert(v[after].active.kind(fs) == Kind::End(None));
+        ordinary_clock_board_control(fs,bytes,v,after,limit);
+        after+1
+    } else {
+        assert(v[after].active.kind(fs) == (if lo == 15 {Kind::Else(33)} else {Kind::End(None)}));
+        ordinary_clock_board_control(fs,bytes,v,after,limit);
+        assert(v[after+1].active.vm.frame.pc == 33 && v[after+1].active.kind(fs) == Kind::Else(40));
+        ordinary_clock_board_control(fs,bytes,v,after+1,limit);
+        after+2
+    };
+    (join,cat)
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_clock_board_bind_line(fs: Seq<Function>, v: Seq<RowPoint>, id: usize,
+    body: BoardBody, first: int, lo: int, hi: int)
+    requires board_body_code(fs,id), body.at.len() == 45, 7 <= lo <= hi <= 44,
+        0 <= first && first+hi-lo < v.len(),
+        forall |p: int| lo <= p <= hi ==> (#[trigger] body.at[p]) == v[first+p-lo],
+        forall |p: int| lo <= p < hi ==> #[trigger] ordinary_proper_scalar_edge(fs,v,first,id,lo,p),
+    ensures forall |p: int| lo <= p < hi ==> #[trigger] body.edge(fs,id,p),
+{
+    reveal(board_body_code);
+    reveal(BoardBody::edge);
+    assert forall |p: int| lo <= p < hi implies #[trigger] body.edge(fs,id,p) by {
+        assert(ordinary_proper_scalar_edge(fs,v,first,id,lo,p));
+        assert(body.at[p] == v[first+p-lo] && body.at[p+1] == v[first+p+1-lo]);
+        assert(fs[id as int].code@[7+(p-7)].kind == BOARD_BODY@[p-7]);
+        assert(body.dest(p) == p+1);
+    }
+}
+
+proof fn ordinary_clock_board_bind_control(fs: Seq<Function>, id: usize,
+    body: BoardBody, pc: int, dest: int, a: RowPoint, b: RowPoint)
+    requires body.at.len() == 45, 7 <= pc < 44, 7 <= dest <= 44,
+        body.at[pc] == a && body.at[dest] == b && body.dest(pc) == dest,
+        ({
+            let op = a.active.kind(fs);
+            matches!(op, Kind::If(_) | Kind::Else(_) | Kind::End(None))
+        }),
+        string_dispatch(fs,id,a,b),
+    ensures body.edge(fs,id,pc),
+{
+    reveal(BoardBody::edge);
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_clock_board_body(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize) -> (out: (int, BoardBody))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        board_edges_code(fs,id), board_body_code(fs,id),
+        0 <= first <= limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        path.v[limit].callers.len() <= path.v[first].callers.len(),
+        path.v[first].active.id == id && path.v[first].active.vm.frame.pc == 7,
+        path.v[first].heaps.len() > 0 && path.v[first].heaps.last().valid(),
+    ensures ({
+        let (next,b) = out;
+        let v = path.v;
+        let n = if !b.taken(10) {21int} else if b.taken(14) {26int} else {32int};
+        &&& first < next < limit && next == first+n
+        &&& b.start == v[first] && b.next == v[next] && b.steps(fs,id)
+        &&& b.bit.caller == v[first+2] && b.bit.entered == v[first+3]
+        &&& b.bit.exit == v[first+8] && b.bit.next == v[first+9]
+        &&& b.bit.steps(fs,53)
+        &&& RowTrace::ordinary_shallower(v,first+3).index_of_first(true) == Some(6)
+        &&& b.append.start.heaps == v[first].heaps && b.next.heaps == b.append.next.heaps
+        &&& b.next.heaps == v[first].heaps.push(b.append.cat.heaps.last()).push(b.next.heaps.last())
+        &&& b.next.heaps.last().valid()
+        &&& v[next].active.id == id && v[next].active.vm.frame.pc == 0
+        &&& v[next].callers == v[first].callers
+    }),
+{
+    ordinary_clock_board_table(fs,id);
+    let v = path.v;
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,id,7,9);
+    let call = first+2;
+    assert(v[call].active.kind(fs) == Kind::Call(53) && call < limit);
+    let (q10,bit) = ordinary_clock_board_bit(fs,bytes,path,call,limit,id);
+    let take10 = v[q10].active.vm.stack.last().value != 0;
+    assert(v[q10].active.kind(fs) == Kind::If(34));
+    ordinary_clock_board_control(fs,bytes,v,q10,limit);
+    let q11 = q10+1;
+    let test14 = q11+3;
+    let (arm,lo) = if take10 {
+        ordinary_proper_scalar_run(fs,bytes,path,q11,limit,id,11,14);
+        let small = v[test14].active.vm.stack.last().value != 0;
+        assert(v[test14].active.kind(fs) == Kind::If(21));
+        ordinary_clock_board_control(fs,bytes,v,test14,limit);
+        (test14+1,if small {15int} else {21int})
+    } else {
+        (q11,34int)
+    };
+    assert(v[arm].active.vm.frame.pc == lo && v[arm].active.id == id);
+    assert(v[arm].heaps == v[first].heaps && v[arm].callers == v[first].callers);
+    let (join,append) = ordinary_clock_board_arm(fs,bytes,path,arm,limit,id,lo);
+    ordinary_proper_scalar_run(fs,bytes,path,join,limit,id,40,44);
+    let end = join+4;
+    let next = end+1;
+    assert(v[end].active.kind(fs) == Kind::End(Some(0)));
+    ordinary_clock_board_control(fs,bytes,v,end,limit);
+    assert(v[next].active.kind(fs) == Kind::Loop && next < limit);
+
+    let get = ordinary_clock_board_get(lo);
+    let after = arm+get-lo+2;
+    let at = Seq::new(45, |p: int| {
+        if 7 <= p <= 9 {v[first+p-7]}
+        else if p == 10 {v[q10]}
+        else if take10 && 11 <= p <= 14 {v[q11+p-11]}
+        else if lo <= p <= get+2 {v[arm+p-lo]}
+        else if take10 && p == 33 {v[join-1]}
+        else if 40 <= p <= 44 {v[join+p-40]}
+        else {v[first]}
+    });
+    let b = BoardBody {start:v[first],at,bit,append,next:v[next]};
+    assert(b.taken(10) == take10);
+    if take10 {
+        assert(b.at[14] == v[test14]);
+        assert(b.taken(14) == (lo == 15));
+    }
+    assert(b.get_pc() == get);
+    assert(b.at[7] == v[first] && b.at[9] == bit.caller && b.at[10] == bit.next);
+    assert(b.at[get] == append.start && b.at[get+1] == append.cat && b.at[get+2] == append.next);
+    assert forall |p: int| 7 <= p <= 9 implies (#[trigger] b.at[p]) == v[first+p-7] by {}
+    assert forall |p: int| lo <= p <= get implies (#[trigger] b.at[p]) == v[arm+p-lo] by {}
+    assert forall |p: int| 40 <= p <= 44 implies (#[trigger] b.at[p]) == v[join+p-40] by {}
+    ordinary_clock_board_bind_line(fs,v,id,b,first,7,9);
+    ordinary_clock_board_bind_line(fs,v,id,b,arm,lo,get);
+    ordinary_clock_board_bind_line(fs,v,id,b,join,40,44);
+    assert(b.edge(fs,id,9)) by {
+        reveal(BoardBody::edge);
+        assert(b.dest(9) == 10);
+        assert(b.at[9].heaps == b.at[10].heaps && b.at[9].callers == b.at[10].callers);
+    }
+
+    if take10 {
+        assert forall |p: int| 11 <= p <= 14 implies (#[trigger] b.at[p]) == v[q11+p-11] by {}
+        ordinary_clock_board_bind_line(fs,v,id,b,q11,11,14);
+        ordinary_clock_board_bind_control(fs,id,b,10,11,v[q10],v[q11]);
+        ordinary_clock_board_bind_control(fs,id,b,14,lo,v[test14],v[arm]);
+        assert(v[after].active.vm.frame.pc == get+2 && v[after].active.id == id);
+        assert(v[join-1].active.vm.frame.pc == 33 && v[join-1].active.id == id);
+        if lo == 15 {
+            assert(get == 18 && v[after].active.kind(fs) == Kind::Else(33));
+        } else {
+            assert(lo == 21 && get == 30 && v[after].active.kind(fs) == Kind::End(None));
+        }
+        ordinary_clock_board_bind_control(fs,id,b,get+2,33,v[after],v[join-1]);
+        ordinary_clock_board_bind_control(fs,id,b,33,40,v[join-1],v[join]);
+    } else {
+        ordinary_clock_board_bind_control(fs,id,b,10,34,v[q10],v[arm]);
+        ordinary_clock_board_bind_control(fs,id,b,39,40,v[after],v[join]);
+    }
+
+    assert forall |p: int| 7 <= p < 44 && b.live(p) implies #[trigger] b.edge(fs,id,p) by {
+        if p < 9 || 40 <= p { assert(b.edge(fs,id,p)); }
+        else if p == 9 || p == 10 { assert(b.edge(fs,id,p)); }
+        else if !take10 {
+            assert(34 <= p < 37 || p == 39);
+            assert(b.edge(fs,id,p));
+        } else if p <= 14 || p == 33 {
+            assert(b.edge(fs,id,p));
+        } else {
+            assert(lo <= p < get || p == get+2);
+            assert(b.edge(fs,id,p));
+        }
+    }
+    assert(string_dispatch(fs,id,b.at[44],b.next));
+    assert(b.steps(fs,id));
+    (next,b)
+}
+
+/// One actual visit. Some(body) returns to the next PC0. None returns to PC45.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_clock_board_visit(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize) -> (out: (int, BoardHead, Option<BoardBody>))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        board_edges_code(fs,id), board_body_code(fs,id),
+        0 <= first <= limit < path.v.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        path.v[limit].callers.len() <= path.v[first].callers.len(),
+        ({
+            let a = path.v[first];
+            &&& a.active.id == id && a.active.vm.frame.pc == 0
+            &&& a.active.slots.len() == 4 && a.active.slots[3].value <= 20
+            &&& a.active.vm.stack.len() == a.active.vm.frame.base
+            &&& a.heaps.len() > 0 && a.heaps.last().valid()
+        }),
+    ensures ({
+        let (next,head,body) = out;
+        let v = path.v;
+        let a = v[first];
+        let b = v[next];
+        &&& first < next < limit && head.start == a && head.steps(fs,id)
+        &&& b.active.id == id && b.callers == a.callers && b.active.slots.len() == 4
+        &&& b.active.vm.stack == a.active.vm.stack && b.active.vm.frame.base == a.active.vm.frame.base
+        &&& b.heaps.len() > 0 && b.heaps.last().valid()
+        &&& match body {
+            None => {
+                &&& a.active.slots[3].value == 20 && next == first+6
+                &&& head.next == b && b.active.vm.frame.pc == 45
+                &&& b.heaps == a.heaps && b.active.slots == a.active.slots
+            },
+            Some(r) => {
+                &&& a.active.slots[3].value < 20 && head.next == v[first+5]
+                &&& r.start == head.next && r.start.active.vm.frame.pc == 7 && r.steps(fs,id)
+                &&& r.next == b && b.active.vm.frame.pc == 0
+                &&& b.active.slots[3].value == a.active.slots[3].value+1
+                &&& b.heaps.len() == a.heaps.len()+2
+                &&& next == first + if !r.taken(10) {26int} else if r.taken(14) {31int} else {37int}
+            },
+        }
+    }),
+{
+    let v = path.v;
+    let (at,head) = ordinary_clock_board_head(fs,bytes,path,first,limit,id);
+    if v[at].active.vm.frame.pc == 45 {
+        (at,head,None)
+    } else {
+        assert(v[first].active.slots[3].value < 20 && v[at].active.vm.frame.pc == 7);
+        let (next,body) = ordinary_clock_board_body(fs,bytes,path,at,limit,id);
+        body.advance(fs,id);
+        (next,head,Some(body))
+    }
+}
+
+/// Close the actual PC45 tail against the board window's first resume.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_clock_board_end(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    entry: int, first: int, back: int, id: usize) -> (end: BoardEnd)
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        board_edges_code(fs,id), 0 <= entry <= first < back-1 && back < path.v.len(),
+        RowTrace::ordinary_shallower(path.v,entry).index_of_first(true) == Some(back-entry),
+        ({
+            let a = path.v[first];
+            &&& a.active.id == id && a.active.vm.frame.pc == 45 && a.active.slots.len() == 4
+            &&& a.active.vm.stack.len() == a.active.vm.frame.base
+            &&& a.callers == path.v[entry].callers
+            &&& a.heaps.len() > 0 && a.heaps.last().valid()
+        }),
+    ensures ({
+        let v = path.v;
+        &&& end.start == v[first] && end.steps(fs,id)
+        &&& end.append.start == v[first+3] && end.append.cat == v[first+4]
+        &&& end.append.next == v[first+5] && end.next == v[first+6]
+        &&& first+6 == back-1 && end.next.resume(fs,v[back])
+        &&& end.next.active.id == id && end.next.active.vm.frame.pc == 51
+        &&& end.next.callers == v[first].callers && end.next.heaps.len() == v[first].heaps.len()+2
+    }),
+{
+    let v = path.v;
+    let limit = back-1;
+    RowTrace::ordinary_first_shallow(fs,bytes,v,entry);
+    assert(v[limit].resume(fs,v[back]));
+    assert(matches!(v.index(limit).active.kind(fs), Kind::Return | Kind::Finish));
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,id,45,48);
+    assert(ordinary_proper_scalar_edge(fs,v,first,id,45,45));
+    assert(ordinary_proper_scalar_edge(fs,v,first,id,45,46));
+    assert(ordinary_proper_scalar_edge(fs,v,first,id,45,47));
+    let append = ordinary_clock_board_cat(fs,bytes,v,first+3,limit,id,48);
+    ordinary_proper_scalar_run(fs,bytes,path,first+5,limit,id,50,51);
+    assert(ordinary_proper_scalar_edge(fs,v,first+5,id,50,50));
+    let finish = first+6;
+    assert(v[finish].active.kind(fs) == Kind::Finish);
+    assert(v[finish].callers == v[entry].callers);
+    assert(finish == limit) by {
+        if finish < limit {
+            assert(!matches!(v.index(finish).active.kind(fs), Kind::Return | Kind::Finish));
+        }
+    }
+    assert(v[first+1].active.slots == v[first].active.slots);
+    assert(v[first+2].active.slots == v[first].active.slots);
+    let end = BoardEnd {start:v[first],dst:v[first+1].active.vm,pairs:v[first+2].active.vm,
+        append,next:v[finish]};
+    assert(end.steps(fs,id)) by { reveal(BoardEnd::steps); }
+    end.advance(fs,id);
+    end
+}
+
+// Insert after clock-columns-board-first.part.rs, in the same verus! block.
+
+spec fn ordinary_clock_board_round_indexed(fs: Seq<Function>, v: Seq<RowPoint>, id: usize,
+    first: int, last: int, scan: BoardLoop, indices: Seq<int>, j: int) -> bool
+{
+    let h = scan.heads[j];
+    let b = scan.bodies[j];
+    let start = indices[j];
+    let next = indices[j+1];
+    &&& first <= start < next <= last
+    &&& h.start == v[start] && h.steps(fs,id)
+    &&& h.next == v[start+5] && h.next == b.start && b.start.active.vm.frame.pc == 7
+    &&& b.steps(fs,id) && b.next == v[next] && b.next == scan.heads[j+1].start
+    &&& next == start + if !b.taken(10) {26int} else if b.taken(14) {31int} else {37int}
+}
+
+#[verifier::opaque]
+pub(super) closed spec fn ordinary_clock_board_loop_on_path(fs: Seq<Function>, v: Seq<RowPoint>,
+    id: usize, first: int, back: int, scan: BoardLoop, indices: Seq<int>) -> bool
+{
+    let n = scan.bodies.len() as int;
+    let last = indices[n];
+    &&& 0 <= first <= last && last+13 == back < v.len()
+    &&& scan.heads.len() == n+1 && indices.len() == n+1 && indices[0] == first
+    &&& scan.start == v[first] && scan.heads[0].start == scan.start
+    &&& scan.heads[n].start == v[last] && scan.heads[n].steps(fs,id)
+    &&& scan.heads[n].next == v[last+6] && scan.end.start == v[last+6]
+    &&& scan.end.steps(fs,id) && scan.end.next == v[back-1]
+    &&& forall |j: int| 0 <= j < n ==>
+        #[trigger] ordinary_clock_board_round_indexed(fs,v,id,first,last,scan,indices,j)
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_clock_board_loop_path(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    entry: int, first: int, back: int, id: usize) -> (out: (BoardLoop, Seq<int>))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        board_edges_code(fs,id), board_body_code(fs,id),
+        0 <= entry <= first < back-1 && back < path.v.len(),
+        RowTrace::ordinary_shallower(path.v,entry).index_of_first(true) == Some(back-entry),
+        path.v[back-1].resume(fs,path.v[back]),
+        path.v[back-1].callers == path.v[entry].callers,
+        ({
+            let a = path.v[first];
+            &&& a.active.id == id && a.active.vm.frame.pc == 0
+            &&& a.active.slots.len() == 4 && a.active.slots[3].value <= 20
+            &&& a.active.vm.stack.len() == a.active.vm.frame.base
+            &&& a.callers == path.v[entry].callers
+            &&& a.heaps.len() > 0 && a.heaps.last().valid()
+        }),
+    ensures ({
+        let (scan,indices) = out;
+        let v = path.v;
+        &&& ordinary_clock_board_loop_on_path(fs,v,id,first,back,scan,indices)
+        &&& scan.start == v[first] && scan.end.next == v[back-1]
+        &&& scan.end.next.resume(fs,v[back])
+        &&& scan.end.next.heaps.len() == v[first].heaps.len()+2*(scan.bodies.len()+1)
+    }),
+    decreases back-1-first,
+{
+    let v = path.v;
+    let limit = back-1;
+    assert(matches!(v.index(limit).active.kind(fs), Kind::Return | Kind::Finish));
+    let (next,head,body) = ordinary_clock_board_visit(fs,bytes,path,first,limit,id);
+    reveal(ordinary_clock_board_loop_on_path);
+    match body {
+        None => {
+            let end = ordinary_clock_board_end(fs,bytes,path,entry,next,back,id);
+            let scan = BoardLoop {start:v[first],heads:seq![head],bodies:Seq::<BoardBody>::empty(),end};
+            let indices = seq![first];
+            assert(next == first+6 && back == first+13);
+            assert(ordinary_clock_board_loop_on_path(fs,v,id,first,back,scan,indices));
+            (scan,indices)
+        },
+        Some(r) => {
+            let (rest,rest_indices) = ordinary_clock_board_loop_path(fs,bytes,path,entry,next,back,id);
+            let heads = seq![head] + rest.heads;
+            let bodies = seq![r] + rest.bodies;
+            let scan = BoardLoop {start:v[first],heads,bodies,end:rest.end};
+            let indices = seq![first] + rest_indices;
+            let n = rest.bodies.len() as int;
+            let last = rest_indices[n];
+
+            assert(rest.heads.len() == n+1 && rest_indices.len() == n+1);
+            assert(rest_indices[0] == next && rest.heads[0].start == v[next]);
+            assert(bodies.len() == n+1 && heads.len() == n+2 && indices.len() == n+2);
+            assert(indices[0] == first && indices[1] == next && indices[n+1] == last);
+            assert(heads[0] == head && heads[1] == rest.heads[0] && heads[n+1] == rest.heads[n]);
+
+            assert forall |j: int| 0 <= j < scan.bodies.len() implies
+                #[trigger] ordinary_clock_board_round_indexed(fs,v,id,first,last,scan,indices,j) by {
+                if j == 0 {
+                    assert(bodies[0] == r && next <= last);
+                    assert(r.next == v[next] && heads[1].start == v[next]);
+                } else {
+                    let k = j-1;
+                    assert(0 <= k < n && k+1 < rest_indices.len());
+                    assert(ordinary_clock_board_round_indexed(fs,v,id,next,last,rest,rest_indices,k));
+                    assert(bodies[j] == rest.bodies[k]);
+                    assert(heads[j] == rest.heads[k] && heads[j+1] == rest.heads[k+1]);
+                    assert(indices[j] == rest_indices[k] && indices[j+1] == rest_indices[k+1]);
+                    assert(first < next <= rest_indices[k] < rest_indices[k+1] <= last);
+                }
+            }
+            assert(ordinary_clock_board_loop_on_path(fs,v,id,first,back,scan,indices));
+            (scan,indices)
+        },
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_clock_board_bind_loop(fs: Seq<Function>, v: Seq<RowPoint>, id: usize,
+    first: int, back: int, scan: BoardLoop, indices: Seq<int>)
+    requires ordinary_clock_board_loop_on_path(fs,v,id,first,back,scan,indices),
+    ensures scan.steps(fs,id),
+{
+    reveal(ordinary_clock_board_loop_on_path);
+    let n = scan.bodies.len() as int;
+    let last = indices[n];
+    assert(scan.heads[n].next == scan.end.start);
+    assert forall |j: int| 0 <= j < n implies {
+        let b = #[trigger] scan.bodies[j];
+        &&& scan.heads[j].steps(fs,id) && scan.heads[j].next == b.start
+        &&& b.start.active.vm.frame.pc == 7 && b.steps(fs,id)
+        &&& b.next == scan.heads[j+1].start
+    } by {
+        assert(ordinary_clock_board_round_indexed(fs,v,id,first,last,scan,indices,j));
+    }
+    assert(scan.steps(fs,id));
+}
+
+/// Produce the BoardLoop at clock PC121 and retain its actual PC122 resume.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_clock_columns_board(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    call: int, limit: int, clock: usize, reader: usize, board: usize)
+    -> (out: (int, BoardLoop, Seq<int>))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        clock_sum_code(fs,clock,reader,board), 0 <= call < limit < path.v.len(),
+        path.v[call].active.id == clock && path.v[call].active.vm.frame.pc == 121,
+        path.v[limit].callers.len() <= path.v[call].callers.len(),
+        path.v[call].heaps.len() > 0 && path.v[call].heaps.last().valid(),
+    ensures ({
+        let (back,scan,indices) = out;
+        let v = path.v;
+        let stack = v[call].active.vm.stack;
+        let n = stack.len()-3;
+        &&& call+1 < back <= limit
+        &&& RowTrace::ordinary_shallower(v,call+1).index_of_first(true) == Some(back-call-1)
+        &&& scan.start == v[call+1] && v[call].call(fs,scan.start)
+        &&& scan.start.active.id == board && scan.start.active.vm.frame.pc == 0
+        &&& scan.start.active.slots.len() == 4 && stack.len() >= 3
+        &&& scan.start.active.slots[0] == stack[n] && scan.start.active.slots[1] == stack[n+1]
+        &&& scan.start.active.slots[2] == stack[n+2] && scan.start.active.slots[3] == arg(0)
+        &&& scan.steps(fs,board)
+        &&& ordinary_clock_board_loop_on_path(fs,v,board,call+1,back,scan,indices)
+        &&& scan.end.next == v[back-1] && scan.end.next.resume(fs,v[back])
+        &&& v[back].active.id == clock && v[back].active.vm.frame.pc == 122
+        &&& v[back].active.kind(fs) == Kind::Finish && v[back].callers == v[call].callers
+        &&& v[back].heaps.len() == v[call].heaps.len()+2*(scan.bodies.len()+1)
+    }),
+{
+    reveal(clock_sum_code);
+    let v = path.v;
+    let back = ordinary_clock_board_window(fs,bytes,path,call,limit,clock,reader,board);
+    let entry = call+1;
+    assert(entry < back-1) by {
+        if entry == back-1 {
+            assert(v[entry].active.kind(fs) == Kind::Loop);
+            assert(v[entry].resume(fs,v[back]));
+        }
+    }
+    let (scan,indices) = ordinary_clock_board_loop_path(fs,bytes,path,entry,entry,back,board);
+    ordinary_clock_board_bind_loop(fs,v,board,entry,back,scan,indices);
+    assert(v[back].heaps == scan.end.next.heaps);
+    (back,scan,indices)
+}
+
 /// Read every short scan round and the final output from the same path.
 /// Each continuing round starts the recursion at its actual PC132 edge.
 #[verifier::spinoff_prover]
