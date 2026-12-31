@@ -8405,6 +8405,7 @@ pub(crate) proof fn ordinary_parse_guard_path(
         &&& mode_zero_parse_prefix(fs, bytes, w, out) && RowTrace::ordinary_prefix(fs, bytes, v)
         &&& out.seg[136] == w[136].segment
         &&& v[136] == w[136].launch_point(heaps.push(heaps.last())) && v[136] == v.last()
+        &&& v.last().heaps.last() == heaps.last()
         &&& v[130].call(fs, v[131]) && v[134].resume(fs, v[135])
         &&& RowTrace::ordinary_shallower(v, 122).index_of_first(true) == Some(2)
         &&& RowTrace::ordinary_shallower(v, 131).index_of_first(true) == Some(4)

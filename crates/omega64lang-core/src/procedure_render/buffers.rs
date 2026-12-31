@@ -2340,8 +2340,12 @@ spec fn ordinary_parse_ready(
     &&& a.heap.kind() == 0 && a.heap.valid() && a.heap.balanced() && a.heap.size() == 43
     &&& heaps.len() > 0 && heaps.last().valid() && crate::mode_heap::covered(&heaps.last(), &a.heap)
     &&& heaps.last().used() + 64 <= 32_000_000
+    &&& heaps.last().used() <= ordinary_initial_replay_charge()
     &&& a.heap.active() + 64 <= 32_000_000 && a.heap.free() >= 512
 }
+
+// Two admitted reads and the original launch receipt through w[120].
+spec fn ordinary_initial_replay_charge() -> int { 2int*524288 + 9*120 }
 
 #[verifier::spinoff_prover]
 proof fn ordinary_parse_setup_capacity(
@@ -2428,6 +2432,7 @@ where
             &&& a.slots[3] == expansion::lit(0) && a.slots[4] == expansion::lit(0)
             &&& a.heap.words() == final(h).heap@ && a.heap.free() == final(h).memory
             &&& a.heap.kind() == 0 && a.heap.valid() && a.heap.balanced() && a.heap.size() == 44
+            &&& path.v.last().heaps.last().used() <= ordinary_initial_replay_charge()+64
             &&& final(h).mode == 0 && final(h).table == 0 && final(h).fault == 0
             &&& a.vm.fuel == final(h).fuel && final(h).fuel == 499999795 && final(h).stack@.len() == 0
         }),
@@ -3436,6 +3441,7 @@ fn ordinary_parse_init_model(
         &&& a.segment == w[120].segment && a.callers == w[120].callers
         &&& a.heap.words() == final(h).heap@ && a.heap.free() == final(h).memory
         &&& a.heap.kind() == 0 && a.heap.valid() && a.heap.balanced() && a.heap.size() == 44
+        &&& extended.v.last().heaps.last().used() == path.v.last().heaps.last().used()+64
         &&& final(h).mode == 0 && final(h).table == 0
         &&& a.vm.fuel == final(h).fuel && final(h).fuel == 499999795
         &&& final(h).fault == 0 && final(h).stack@.len() == 0
@@ -3479,6 +3485,7 @@ fn ordinary_parse_init_model(
         (stored.stack@, stored.fuel), (copied.stack@, copied.fuel), (h.stack@, h.fuel), output, index, heap);
     proof { assert(turns.take(121) == w); }
     let ghost extended = crate::front_guard::ordinary_parse_init_path(fs, compiler@, turns, path, point);
+    proof { assert(extended.v.last() == point); }
     ([output, index], Ghost((turns, answers, extended)))
 }
 
@@ -3730,6 +3737,7 @@ fn ordinary_parse_first_guard_model(
         &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, extended)
         &&& extended.start == path.start && extended.budget == path.budget
         &&& extended.v.len() == 137 && extended.v.take(126) == path.v && extended.seg.take(126) == path.seg
+        &&& extended.v.last().heaps.last() == path.v.last().heaps.last()
         &&& RowTrace::ordinary_shallower(extended.v, 122).index_of_first(true) == Some(2)
         &&& RowTrace::ordinary_shallower(extended.v, 131).index_of_first(true) == Some(4)
         &&& a.id == sites.parse && a.vm.frame == (crate::control::ReplayFrame { pc: 13, base: 0, depth: 3 })
@@ -7584,6 +7592,43 @@ spec fn ordinary_line_fields_cost(input: Seq<u8>, start: ReplayWord) -> int {
     let end = crate::front_guard::line_limit(input, start.value as int);
     5 + 30*(end-start.value) + (if end == input.len() { 14int } else { 26int })
 }
+// The launch, Text and first guard bound the heap entering the first count.
+// That count reaches PC19 in nine ticks and preserves the last replay heap.
+#[verifier::spinoff_prover]
+proof fn ordinary_first_line_field_allowance(
+    h: &H, segment: &crate::scalar_closure::ReplaySegment, fs: Seq<procedure::Function>,
+    bytes: Seq<u8>, parse: usize, trace: OrdinaryLineTrace, source: u64, cursor: ReplayWord, input: Seq<u8>,
+)
+    requires ordinary_line_fields_input(h, segment, fs, bytes, parse, trace, source, cursor, input),
+        h.fuel == 499999768, trace.0.last().heap.size() == 44,
+        trace.2.v.last().heaps.last().used() <= ordinary_initial_replay_charge()+64,
+    ensures ({
+        let a = trace.0.last();
+        let before = trace.2.v.last().heaps.last();
+        let lf = crate::front_guard::line_limit(input, cursor.value as int);
+        let (ticks, cells, handles) = crate::front_guard::FieldTrace::ordinary_remaining(
+            input, cursor.value as int, lf, 0);
+        let need = ordinary_line_fields_cost(input, cursor)+ticks+15;
+        &&& h.fuel >= ordinary_line_fields_cost(input, cursor)+15
+        &&& h.fuel >= need
+        &&& handles > 0 ==> h.fuel >= need+10
+        &&& 8*cells <= h.memory && a.heap.active()+cells <= 32_000_000
+        &&& before.used()+cells <= crate::mode_transfer::quota()
+        &&& a.heap.size()+1+handles <= crate::buffer_rules::HANDLE_LIMIT+1
+    }),
+{
+    let a = trace.0.last();
+    let before = trace.2.v.last().heaps.last();
+    let c = cursor.value as int;
+    let lf = crate::front_guard::line_limit(input, c);
+    crate::front_guard::ordinary_line_limit_step(input,c);
+    crate::front_guard::FieldTrace::ordinary_remaining_nonnegative(input,c,lf,0);
+    crate::front_guard::ordinary_parse_path_heap(fs, bytes, trace.0, trace.2);
+    crate::buffer_rules::byte_units();
+    assert(before.words() == a.heap.words());
+    assert(a.heap.active() == before.active() <= before.used());
+}
+
 
 #[verifier::spinoff_prover]
 fn ordinary_line_fields_model(
