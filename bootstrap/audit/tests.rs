@@ -2938,6 +2938,30 @@ fn runtime_method_requires_a_body_after_publish_and_the_startup_wrapper() {
                 file.as_bytes()[first], changed.as_bytes()[first]));
     }
 
+    // Compare against matching projections so that only the entry contract
+    // distinguishes the altered projections from the original runtime.
+    let model = include_str!("../../crates/omega64lang-core/src/procedure_render/buffers.rs");
+    let publication = super::project_publish(model).unwrap();
+    let canonical_launch = super::project_launch(model).unwrap();
+    let canonical_run = std::str::from_utf8(&run.bytes).unwrap();
+    for (launch, run) in [
+        (canonical_launch.replacen("entry(self);", "// entry(self);", 1), canonical_run.to_owned()),
+        (canonical_launch.replacen("entry(self);", "entry(self);\nentry(self);", 1), canonical_run.to_owned()),
+        (canonical_launch.replacen("entry:fn", "other:fn", 1), canonical_run.to_owned()),
+        (canonical_launch.clone(), canonical_run.replacen("entry:fn", "other:fn", 1)),
+        (canonical_launch.clone(), canonical_run.replacen("h.launch(entry);", "h.launch(other);", 1)),
+        (canonical_launch.clone(), canonical_run.replacen("h.launch(entry);", "h.launch(entry);\nh.launch(entry);", 1)),
+    ] {
+        let candidate = format!("{start}{publication}{launch}{run}");
+        let result = super::procedure_render::prepare_runtime(
+            candidate.as_bytes(), super::read_runtime_reference, super::approve_runtime_methods,
+            || Ok((publication.clone(), launch)), |line, _, _| Ok((line, run.into_bytes())),
+        );
+        let error = result.err().expect("accepted invalid entry projection");
+        assert_eq!(super::runtime_preparation_error(candidate.as_bytes(), error),
+            "invalid runtime entry projection");
+    }
+
     for (from, to, subject) in [
         ("fuel:u64,", "fuel:u32,", "state"),
         ("}\nimpl H{", "}\n// extra\nimpl H{", "state"),

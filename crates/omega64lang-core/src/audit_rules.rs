@@ -865,6 +865,129 @@ pub enum LaunchSectionFault {
     Launch { start: usize, end: usize, first: usize },
 }
 
+pub const LAUNCH_HEAD: &str = "fn launch(&mut self,entry:fn(&mut H),)->u64{\n";
+pub const ENTRY_CALL: &str = "entry(self);\n";
+pub const LAUNCH_CALL: &str = "h.launch(entry);\n";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn runtime_line_at(text: Seq<u8>, line: Seq<u8>, at: int) -> bool {
+    &&& 0 <= at <= at + line.len() <= text.len()
+    &&& (at == 0 || text[at - 1] == b'\n')
+    &&& text.subrange(at, at + line.len()) == line
+}
+
+pub open spec fn sole_runtime_line(text: Seq<u8>, line: Seq<u8>, at: int) -> bool {
+    &&& runtime_line_at(text, line, at)
+    &&& forall |i: int| #[trigger] runtime_line_at(text, line, i) ==> i == at
+}
+
+/// Both calls lie on unique lines in their own approved projections.
+pub open spec fn native_entry_shape(
+    launch: Seq<u8>, run: Seq<u8>, entry_call: int, launch_call: int,
+) -> bool {
+    let head = crate::business_runtime::RUN_HEAD.spec_bytes();
+    let tail = crate::business_runtime::RUN_TAIL.spec_bytes();
+    let launch_head = LAUNCH_HEAD.spec_bytes();
+    &&& launch_head.len() <= launch.len()
+    &&& launch.take(launch_head.len() as int) == launch_head
+    &&& head.len() + tail.len() <= run.len()
+    &&& run.take(head.len() as int) == head
+    &&& run.skip(run.len() - tail.len()) == tail
+    &&& launch_call == run.len() - tail.len() + 3
+    &&& sole_runtime_line(launch, ENTRY_CALL.spec_bytes(), entry_call)
+    &&& sole_runtime_line(run, LAUNCH_CALL.spec_bytes(), launch_call)
+}
+
+pub open spec fn native_entry_projected(launch: Seq<u8>, run: Seq<u8>) -> bool {
+    exists |entry: (usize, usize)| #[trigger]
+        native_entry_shape(launch, run, entry.0 as int, entry.1 as int)
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures result.is_some() ==> sole_runtime_line(text@, line@, result.unwrap() as int),
+))]
+fn unique_runtime_line(text: &[u8], line: &[u8]) -> Option<usize> {
+    if line.is_empty() || line.len() > text.len() {
+        return None;
+    }
+    let mut at = 0;
+    let mut found: Option<usize> = None;
+    let last = text.len() - line.len();
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant line.len() > 0, at <= last + 1, last + line.len() == text.len(),
+            found.is_some() ==> found.unwrap() < at
+                && runtime_line_at(text@, line@, found.unwrap() as int),
+            forall |i: int| i < at && #[trigger] runtime_line_at(text@, line@, i) ==>
+                found.is_some() && i == found.unwrap(),
+        decreases last + 1 - at,
+    ))]
+    while at <= last {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost previous = found; }
+        if (at == 0 || text[at - 1] == b'\n')
+            && first_difference(line, &text[at..at + line.len()]).is_none()
+        {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(at);
+        }
+        #[cfg(verus_keep_ghost)]
+        vstd::prelude::proof! {
+            assert(runtime_line_at(text@, line@, at as int) <==> found == Some(at));
+            assert forall |i: int| i <= at && #[trigger] runtime_line_at(text@, line@, i)
+                implies found.is_some() && i == found.unwrap() by {
+                if i < at {
+                    assert(previous.is_some());
+                    assert(found == previous);
+                }
+            }
+        }
+        at += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    vstd::prelude::proof! {
+        if let Some(candidate) = found {
+            assert forall |i: int| #[trigger] runtime_line_at(text@, line@, i)
+                implies i == candidate by {
+                assert(i <= last);
+            }
+        }
+    }
+    found
+}
+
+/// Recognize the original entry and constructor calls in the approved text.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_some() ==> native_entry_shape(launch@, run@,
+        out.unwrap().0 as int, out.unwrap().1 as int),
+))]
+pub(crate) fn native_entry_offsets(launch: &[u8], run: &[u8]) -> Option<(usize, usize)> {
+    let launch_head = LAUNCH_HEAD.as_bytes();
+    let run_head = crate::business_runtime::RUN_HEAD.as_bytes();
+    let run_tail = crate::business_runtime::RUN_TAIL.as_bytes();
+    if launch.len() < launch_head.len() || run.len() < run_head.len()
+        || run.len() - run_head.len() < run_tail.len()
+    {
+        return None;
+    }
+    let tail = run.len() - run_tail.len();
+    if first_difference(launch_head, &launch[..launch_head.len()]).is_some()
+        || first_difference(run_head, &run[..run_head.len()]).is_some()
+        || first_difference(run_tail, &run[tail..]).is_some()
+    {
+        return None;
+    }
+    let entry_call = unique_runtime_line(launch, ENTRY_CALL.as_bytes())?;
+    let launch_call = unique_runtime_line(run, LAUNCH_CALL.as_bytes())?;
+    if launch_call.checked_sub(tail) != Some(3) {
+        return None;
+    }
+    Some((entry_call, launch_call))
+}
+
 /// Compare publication and launch in their original order on the same prefix.
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires start <= prefix.len(),

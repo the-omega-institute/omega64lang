@@ -2355,6 +2355,7 @@ where
         && input@ == prefix
         && prepared_runtime_sections(prefix, run, marks@, methods@,
             encode_utf8(startup.0@), encode_utf8(startup.1@))
+        && crate::audit_rules::native_entry_projected(encode_utf8(startup.1@), run.bytes@)
 }
 
 /// The host preparation and the final comparison concern one prefix and run.
@@ -2407,7 +2408,8 @@ pub fn compare_runtime_run(prefix: &[u8], run: &RuntimeRun) -> Result<(), usize>
     ensures match out {
         Ok(run) => exists |text: (String, String)| #[trigger] project.ensures((), Ok(text))
             && prepared_runtime_sections(prefix@, run, marks@, methods@,
-                encode_utf8(text.0@), encode_utf8(text.1@)),
+                encode_utf8(text.0@), encode_utf8(text.1@))
+            && crate::audit_rules::native_entry_projected(encode_utf8(text.1@), run.bytes@),
         Err(_) => true,
     },
 ))]
@@ -2446,12 +2448,18 @@ where
         Ok(out) => out,
         Err(e) => return Err(RuntimeSectionFault::Projection(e)),
     };
+    let Some(_entry) = crate::audit_rules::native_entry_offsets(launch.as_str().as_bytes(), &bytes) else {
+        return Err(RuntimeSectionFault::EntryProjection);
+    };
     let run = RuntimeRun { line, start, bytes };
     #[cfg(verus_keep_ghost)]
     vstd::prelude::proof! {
         assert(project.ensures((), Ok((publication, launch))));
         assert(prepared_runtime_sections(prefix@, run, marks@, methods@,
             encode_utf8(publication@), encode_utf8(launch@)));
+        assert(crate::audit_rules::native_entry_shape(
+            encode_utf8(launch@), run.bytes@, _entry.0 as int, _entry.1 as int));
+        assert(crate::audit_rules::native_entry_projected(encode_utf8(launch@), run.bytes@));
     }
     Ok(run)
 }
@@ -2466,6 +2474,7 @@ pub enum RuntimeSectionFault<E> {
         error: crate::audit_rules::LaunchSectionFault,
     },
     Projection(E),
+    EntryProjection,
 }
 
 pub enum RuntimePreparationFault<E> {

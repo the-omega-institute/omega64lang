@@ -20,7 +20,7 @@ mod meter;
 
 use omega64lang_core::audit_rules::{
     compare_next, first_difference, LaunchSectionFault, RuntimeMark, RuntimeMethodFault,
-    RUNTIME_MARKERS,
+    ENTRY_CALL, LAUNCH_HEAD, RUNTIME_MARKERS,
 };
 use omega64lang_core::procedure::ARTIFACT_LIMIT;
 use omega64lang_core::procedure_render::{self, RuntimePreparationFault, RuntimeRun, RuntimeSectionFault};
@@ -402,7 +402,7 @@ fn project_run(src: &str) -> Result<Vec<u8>, String> {
 
 // The two halves of the launch contract meet at the user entry. No claim
 // about the user code or the host filesystem is inferred from this splice.
-// verus-boundary 02806e74e5afdb91ceeacd0d7cb9aadb0e13960885fb9fd09d32fcba99deaf7b 按实参和输入顺序恢复入口前后的标准库调用、用户函数调用、首错和发布请求。
+// verus-boundary 9f1f70c1ab0d2058b8741304c474b60978636e275903cfa0d35cfbc7709260e7 按实参和输入顺序恢复入口前后的标准库调用、用户函数调用、首错和发布请求。
 fn project_launch(src: &str) -> Result<String, String> {
     let invalid = "invalid launch method projection";
     let (_, rest) = src.split_once("\n// Begin launch methods\n").ok_or(invalid)?;
@@ -411,7 +411,7 @@ fn project_launch(src: &str) -> Result<String, String> {
         return Err(invalid.into());
     }
     let methods = project_host_calls(body, &[
-        ("fn launch_before(&mut self,args:&Arguments,)->u64{", "fn launch(&mut self,entry:fn(&mut H),)->u64{\n"),
+        ("fn launch_before(&mut self,args:&Arguments,)->u64{", LAUNCH_HEAD),
         ("let mut cleanup=false;", "self.args=std::env::args().collect();\n"),
         ("let s0=args.count as u64;", "let s0=self.args.len() as u64;\n"),
         ("let s0=if args.tag==3 {1u64}else{0u64};", "let s0=u64::from(self.args[1]==\"--self\");\n"),
@@ -421,7 +421,7 @@ fn project_launch(src: &str) -> Result<String, String> {
         ("let s0=self.read_into(s0,s1,args.src_error,&args.source,&mut cleanup,);", "let s0=self.read_into(s0,s1,);\n"),
         ("let s0=self.read_into(s0,s1,args.aux_error,&args.extra,&mut cleanup,);", "let s0=self.read_into(s0,s1,);\n"),
         ("return 0u64;}", ""),
-        ("fn launch_after(&mut self,count:u64,publish:&mut bool,)->u64{", "entry(self);\n"),
+        ("fn launch_after(&mut self,count:u64,publish:&mut bool,)->u64{", ENTRY_CALL),
         ("let s1=count;", "let s1=self.files.len() as u64;\n"),
         ("let s0={*publish=true;0u64};", "let s0=self.publish();\n"),
     ])?;
@@ -523,7 +523,7 @@ fn project_runtime_run(line: usize, publication: &str, launch: &str) -> Result<(
     Ok((line + publication.lines().count() + launch.lines().count(), project_run(binary)?))
 }
 
-// verus-boundary b09302b1be1cab2689df0ea0db6b31be4491e018a8ff290b01b90d61a479ea0b 保留联合核心产生的首个宿主拒绝并还原其原诊断文本。
+// verus-boundary d3b07e15eabaae7af9d60b54b463e12d0c0e7e88eab05a428106b966a70178bc 保留联合核心产生的首个宿主拒绝并还原其原诊断文本。
 fn runtime_preparation_error(prefix: &[u8], failure: RuntimePreparationFault<String>) -> String {
     let (fault, marks, methods) = match failure {
         RuntimePreparationFault::Reference(error) | RuntimePreparationFault::Approval(error) => return error,
@@ -555,6 +555,7 @@ fn runtime_preparation_error(prefix: &[u8], failure: RuntimePreparationFault<Str
             ),
         },
         RuntimeSectionFault::Projection(error) => error,
+        RuntimeSectionFault::EntryProjection => "invalid runtime entry projection".into(),
     }
 }
 

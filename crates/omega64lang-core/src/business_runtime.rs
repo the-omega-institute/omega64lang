@@ -36,8 +36,8 @@ const RUN_REOPEN: [u8; 24] = *b"// Begin run constructor";
 pub const RUN_CONSTRUCTOR_HEAD: &str =
     "fn start_machine()->H{\nlet mut heap=Vec::new();\nheap.push(Vec::new());\nH{\n";
 pub const RUN_CONSTRUCTOR_TAIL: &str = "fault: 0,\n}\n}\n";
-const RUN_HEAD: &str = "}\nfn run(entry:fn(&mut H)){\nlet mut h=H{\n";
-const RUN_TAIL: &str = "};\nh.launch(entry);\n}\n";
+pub const RUN_HEAD: &str = "}\nfn run(entry:fn(&mut H)){\nlet mut h=H{\n";
+pub const RUN_TAIL: &str = "};\nh.launch(entry);\n}\n";
 pub const INVALID_RUN_FIELDS: &str = "invalid runtime host call projection";
 const RUN_FIELDS: [(&str, &str); 6] = [
     ("stack: Vec::new(),", "stack: vec![],\n"),
