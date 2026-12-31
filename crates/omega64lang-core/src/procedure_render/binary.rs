@@ -2379,6 +2379,47 @@ pub(super) fn ordinary_field_blank_read(
     (taken, Ghost(measured))
 }
 
+// Save the cursor in the token-start slot before the first inner test.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_field_body_enter_read(
+    h: &mut H, cursor: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+) -> (out: (u64, Ghost<(u64, u64)>))
+    requires ({
+        let (fs, bytes, files, fields, p) = site;
+        &&& fields < fs.len() && procedure::valid_function(fs, PRIMITIVES@, fields as int)
+        &&& 36 < fs[fields as int].code@.len() && p.located(fs, bytes, fields, files) && p.at[33].live
+        &&& fs[fields as int].code@[33].kind == Kind::Local(crate::control::Local::Get(1))
+        &&& fs[fields as int].code@[34].kind == Kind::Local(crate::control::Local::Set(6))
+        &&& fs[fields as int].code@[35].kind == Kind::Loop
+    }),
+    old(h).fault == 0 && old(h).stack@.len() == 0 && old(h).fuel >= 3,
+    ensures ({
+        let (saved, measured) = out;
+        &&& saved == cursor && measured@.0 + 1 == old(h).fuel && measured@.1 + 2 == old(h).fuel
+        &&& final(h).fuel + 3 == old(h).fuel && final(h).stack@.len() == 0 && final(h).fault == 0
+        &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && site.4.at[36].live
+    }),
+{
+    proof {
+        let (fs, bytes, files, fields, p) = site;
+        render::flow::follow(p, fs, bytes, files, fields, 33, 34);
+        render::flow::follow(p, fs, bytes, files, fields, 34, 35);
+        render::flow::follow(p, fs, bytes, files, fields, 35, 36);
+        assert forall |pc: int| 33 <= pc <= 35 implies #[trigger] p.emit[pc] by {
+            assert(p.at[pc].live);
+            render::flow::emitted(p, fs, bytes, files, fields, pc);
+            ordinary_guard_statement(p, fs, bytes, files, fields, pc);
+        }
+    }
+    let _ = h.p(cursor);
+    let ghost loaded = h.fuel;
+    let saved = h.take();
+    let ghost stored = h.fuel;
+    let _ = h.tick();
+    (saved, Ghost((loaded, stored)))
+}
+
 pub(super) open spec fn ordinary_fields_head_site(
     site: (Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions),
 ) -> bool {

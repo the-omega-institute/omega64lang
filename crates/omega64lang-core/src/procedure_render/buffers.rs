@@ -4801,6 +4801,64 @@ fn ordinary_field_blank_model(
     Ok((blank, Ghost(result)))
 }
 
+// The physical token start is the current cursor; its checked origin comes
+// from slot 1 of this invocation's ordinary path.
+#[verifier::spinoff_prover]
+fn ordinary_field_body_enter_model(
+    h: &mut H, segment: &crate::scalar_closure::ReplaySegment, cursor: ReplayWord, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>, Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: (u64, Ghost<OrdinaryLineTrace>))
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        p.located(fs, compiler@, sites.fields, files) && p.at[33].live,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == sites.fields && a.vm.frame == (crate::control::ReplayFrame { pc: 33, base: 0, depth: 4 })
+            &&& a.vm.stack.len() == 0 && a.slots.len() == 7 && a.slots[1] == cursor
+            &&& a.vm.fuel == old(h).fuel && a.heap.words() == old(h).heap@
+            &&& a.heap.free() == old(h).memory && a.segment == *segment
+        }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0 && old(h).stack@.len() == 0 && old(h).fuel >= 3,
+    ensures ({
+        let (saved, view) = out;
+        let (w, o, path) = trace;
+        let (turns, answers, extended) = view@;
+        let j = w.len()-1;
+        let a = w.last();
+        let b = turns.last();
+        let v = extended.v;
+        &&& ordinary_line_extends(trace, view@)
+        &&& turns.len() == w.len()+3 && answers.len() == o.len()+3 && v.len() == turns.len()
+        &&& extended.seg.len() == turns.len()
+        &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
+        &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, extended)
+        &&& crate::front_guard::ordinary_field_body_entry_edges(fs, sites.fields, v, j)
+        &&& turns[j+1].vm.frame.pc == 34 && turns[j+1].vm.stack == seq![cursor]
+        &&& turns[j+2].vm.frame.pc == 35 && turns[j+2].vm.stack.len() == 0
+        &&& b == (ModeMachine { vm: b.vm, slots: a.slots.update(6, cursor), ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 36, ..a.vm.frame })
+        &&& b.vm.stack.len() == 0 && b.vm.fuel == final(h).fuel && b.heap.words() == final(h).heap@
+        &&& saved == cursor.value && b.slots[6] == cursor && extended.seg.last() == *segment
+        &&& v.last().heaps == path.v.last().heaps && v.last().callers == path.v.last().callers
+        &&& p.at[36].live && final(h).stack@.len() == 0 && final(h).fuel + 3 == old(h).fuel
+        &&& final(h).fault == 0 && old(h).env(final(h)) && final(h).heap@ == old(h).heap@
+    }),
+{
+    proof { crate::front_guard::ordinary_field_body_entry_code(fs, sites.parse, sites.line, sites.fields, sites.row); }
+    let (saved, Ghost(measured)) = binary::ordinary_field_body_enter_read(h, cursor.value,
+        Ghost((fs, compiler@, files, sites.fields, p)));
+    let ghost (loaded, stored) = measured;
+    let ghost (w, o, path) = trace;
+    let ghost result = crate::front_guard::ordinary_field_body_entry_path(fs, compiler@,
+        sites.parse, sites.line, sites.fields, sites.row, w, o, path, saved, (loaded, stored, h.fuel));
+    (saved, Ghost(result))
+}
+
 // Carry the one physical Slice into the projected path at the same PC.
 #[verifier::spinoff_prover]
 fn ordinary_field_slice_model(

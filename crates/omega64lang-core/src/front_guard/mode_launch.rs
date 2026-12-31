@@ -2400,6 +2400,164 @@ proof fn ordinary_field_blank_existing_contract(
     assert(step_result::<()>(fs, fields as int, v[j+4].active.vm, v[j+5].active.vm, Ok(ReplayProgress::Moved)));
 }
 
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_field_body_entry_code(
+    fs: Seq<Function>, parse: usize, line: usize, fields: usize, row: usize,
+)
+    requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
+    ensures ({
+        let c = fs[fields as int].code@;
+        &&& fields < fs.len() && c.len() == 85
+        &&& crate::procedure::valid_function(fs, PRIMITIVES@, fields as int)
+        &&& c[33].kind == Kind::Local(Local::Get(1)) && c[33].depth == 0
+        &&& c[34].kind == Kind::Local(Local::Set(6)) && c[34].depth == 1
+        &&& c[35].kind == Kind::Loop && c[35].depth == 0
+    }),
+{
+    ordinary_field_blank_code(fs, parse, line, fields, row);
+    reveal(field_sites);
+    reveal(scan_steps);
+    let id = fields as int;
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 33, false, 0, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 34, false, 1, 0);
+}
+
+// The three entry edges form the store, head and first inner-loop point
+// used by FieldBody::steps.
+pub(crate) open spec fn ordinary_field_body_entry_edges(
+    fs: Seq<Function>, fields: usize, v: Seq<RowPoint>, j: int,
+) -> bool {
+    let a = v[j].active;
+    let store = v[j+1].active;
+    let head = v[j+2].active;
+    let next = v[j+3].active;
+    &&& parse_local(fs, fields, a.vm, store.vm, a.slots, a.slots)
+    &&& parse_local(fs, fields, store.vm, head.vm, a.slots, next.slots)
+    &&& step_result::<()>(fs, fields as int, head.vm, next.vm, Ok(ReplayProgress::Moved))
+    &&& next.id == fields && v[j+3].heaps == v[j].heaps && v[j+3].callers == v[j].callers
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_field_body_entry_projection(
+    fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, path: DrivePath, j: int, fields: usize,
+)
+    requires mode_zero_parse_prefix(fs, bytes, w, path), 120 <= j && j+4 == w.len() == path.v.len(),
+        fields < fs.len() && 36 < fs[fields as int].code@.len(),
+        ({
+            let c = fs[fields as int].code@;
+            &&& c[33].kind == Kind::Local(Local::Get(1)) && c[34].kind == Kind::Local(Local::Set(6))
+            &&& c[35].kind == Kind::Loop
+        }),
+        forall |i: int| j <= i <= j+3 ==> ({
+            let x = #[trigger] w[i];
+            &&& x.id == fields && x.vm.frame.pc == 33+i-j
+            &&& x.callers == w[j].callers && x.segment == w[j].segment
+        }),
+        w[j+1].slots == w[j].slots && w[j+2].slots == w[j+3].slots,
+    ensures ordinary_field_body_entry_edges(fs, fields, path.v, j),
+        path.seg[j] == w[j].segment && path.seg.last() == w[j].segment,
+{
+    reveal(mode_zero_parse_prefix);
+    reveal(projected_launch);
+    reveal(ModeMachine::launch_point);
+    let v = path.v;
+    assert forall |i: int| j <= i < j+3 implies !buffer_kind((#[trigger] v[i]).active.kind(fs)) by {
+        assert(w[i].id == fields && w[i].vm.frame.pc == 33+i-j);
+        assert(v[i] == w[i].launch_point(v[i].heaps));
+        assert(i-j == 0 || i-j == 1 || i-j == 2);
+    }
+    ordinary_parse_count_history(fs, bytes, v, j, j+3);
+    ordinary_line_project_record_at(fs, bytes, w, path, j);
+    ordinary_line_project_record_at(fs, bytes, w, path, j+1);
+    ordinary_line_project_record_at(fs, bytes, w, path, j+2);
+    ordinary_line_project_record_at(fs, bytes, w, path, j+3);
+    ordinary_parse_guard_edge(fs, bytes, v, j);
+    ordinary_parse_guard_edge(fs, bytes, v, j+1);
+    ordinary_parse_guard_edge(fs, bytes, v, j+2);
+    assert(v[j].active.kind(fs) is Local && v[j+1].active.kind(fs) is Local);
+    assert(v[j+2].active.kind(fs) == Kind::Loop);
+    v[j].launch_vm_data(fs, bytes, v[j+1]);
+    v[j+1].launch_vm_data(fs, bytes, v[j+2]);
+    reveal(string_local);
+    assert(v[j+3].callers =~= v[j].callers);
+    assert(path.seg.last() == path.seg[j+3]);
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_field_body_entry_path(
+    fs: Seq<Function>, bytes: Seq<u8>, parse: usize, line: usize, fields: usize, row: usize,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, saved: u64, fuel: (u64, u64, u64),
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
+        mode_zero_parse_prefix(fs, bytes, w, path), ({
+            let a = w.last();
+            &&& a.id == fields && a.vm.frame == (crate::control::ReplayFrame { pc: 33, base: 0, depth: 4 })
+            &&& a.vm.stack.len() == 0 && a.slots.len() == 7 && saved == a.slots[1].value
+            &&& fuel.0 + 1 == a.vm.fuel && fuel.1 + 2 == a.vm.fuel && fuel.2 + 3 == a.vm.fuel
+        }),
+    ensures ({
+        let (turns, answers, extended) = out;
+        let j = w.len()-1;
+        let a = w.last();
+        let b = turns.last();
+        let v = extended.v;
+        &&& turns.len() == w.len()+3 && answers.len() == o.len()+3
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
+        &&& extended.start == path.start && extended.budget == path.budget
+        &&& v.len() == turns.len() && extended.seg.len() == turns.len()
+        &&& v.take(w.len() as int) == path.v && extended.seg.take(w.len() as int) == path.seg
+        &&& v.last().heaps == path.v.last().heaps && v.last().callers == path.v.last().callers
+        &&& ordinary_field_body_entry_edges(fs, fields, v, j) && extended.seg.last() == a.segment
+        &&& turns[j+1].vm.frame.pc == 34 && turns[j+1].vm.stack == seq![a.slots[1]]
+        &&& turns[j+2].vm.frame.pc == 35 && turns[j+2].vm.stack.len() == 0
+        &&& b == (ModeMachine { vm: b.vm, slots: a.slots.update(6, a.slots[1]), ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 36, ..a.vm.frame })
+        &&& b.vm.stack.len() == 0 && b.vm.fuel == fuel.2 && b.vm.fuel + 3 == a.vm.fuel
+    }),
+{
+    ordinary_field_body_entry_code(fs, parse, line, fields, row);
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    ordinary_space_prefix_state(fs, bytes, w, path);
+    let a = w.last();
+    let h = path.v.last().heaps;
+    let (loaded, _) = ordinary_launch_tail_get(fs, bytes, a, h, 1, fuel.0 as usize);
+    let (stored, _) = ordinary_parse_init_store(fs, bytes, loaded, h, 6, fuel.1 as usize);
+    let b = ordinary_parse_guard_loop(fs, bytes, stored, h, fuel.2 as usize);
+    let visit = seq![a, loaded, stored, b];
+    assert forall |i: int| 0 <= i < 3 implies #[trigger] mode_turn(fs, bytes, visit[i], visit[i+1], moved()) by {
+        assert(i == 0 || i == 1 || i == 2);
+    }
+    assert forall |i: int| 0 <= i < 3 implies (#[trigger] visit[i]).callers == visit[0].callers by {
+        assert(i == 0 || i == 1 || i == 2);
+    }
+    assert forall |i: int| 0 <= i < 3 implies ({
+        let x = #[trigger] visit[i];
+        &&& x.id < fs.len() && x.vm.frame.pc < fs[x.id as int].code@.len()
+        &&& projected_parse_kind(fs, bytes, x)
+        &&& projected_buffer_growth(fs[x.id as int].code@[x.vm.frame.pc as int].kind, x.vm.stack) == 0
+    }) by {
+        assert(i == 0 || i == 1 || i == 2);
+    }
+    let j = w.len()-1;
+    let (turns, answers, extended) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
+    assert forall |i: int| j <= i <= j+3 implies ({
+        let x = #[trigger] turns[i];
+        &&& x.id == fields && x.vm.frame.pc == 33+i-j && x.callers == turns[j].callers
+        &&& x.segment == turns[j].segment
+    }) by {
+        assert(turns[i] == visit[i-j]);
+        assert(i == j || i == j+1 || i == j+2 || i == j+3);
+    }
+    assert(turns[j+1] == loaded && turns[j+2] == stored && turns.last() == b && turns[j+3] == b);
+    ordinary_field_body_entry_projection(fs, bytes, turns, extended, j, fields);
+    assert(extended.v[j] == path.v.last() && turns[j] == a);
+    (turns, answers, extended)
+}
+
 // The completed ordinary slice supplies the actual receiver's stack,
 // remaining fuel, and copied heap.
 #[verifier::spinoff_prover]
