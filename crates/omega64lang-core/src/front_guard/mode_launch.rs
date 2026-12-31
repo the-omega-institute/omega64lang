@@ -13056,13 +13056,13 @@ pub(crate) open spec fn ordinary_lookup_first_branch_start(a: ModeMachine, looku
 pub(crate) open spec fn ordinary_lookup_first_branch_measured(a: ModeMachine,
     measured: Seq<(Seq<u64>, u64)>) -> bool {
     let word = a.slots[2].value;
-    let length = a.heap.words()[word as int]@.len() as u64;
+    let length = a.heap.words()[word as int]@.len();
     &&& measured.len() == 7
     &&& measured[0].0 == seq![word] && measured[0].1+1 == a.vm.fuel
-    &&& measured[1].0 == seq![length] && measured[1].1+4 == a.vm.fuel
+    &&& measured[1].0.len() == 1 && measured[1].0[0] == length && measured[1].1+4 == a.vm.fuel
     &&& measured[2].0.len() == 0 && measured[2].1+5 == a.vm.fuel
-    &&& measured[3].0 == seq![length] && measured[3].1+6 == a.vm.fuel
-    &&& measured[4].0 == seq![length, 2u64] && measured[4].1+7 == a.vm.fuel
+    &&& measured[3].0 == seq![measured[1].0[0]] && measured[3].1+6 == a.vm.fuel
+    &&& measured[4].0 == seq![measured[1].0[0], 2u64] && measured[4].1+7 == a.vm.fuel
     &&& measured[5].0 == seq![(length < 2) as u64] && measured[5].1+11 == a.vm.fuel
     &&& measured[6].0.len() == 0 && measured[6].1+12 == a.vm.fuel
 }
@@ -13111,7 +13111,9 @@ proof fn ordinary_lookup_first_branch_turns(
 {
     ordinary_lookup_first_branch_code(fs, row, lookup);
     let (word, _) = ordinary_launch_tail_get(fs, bytes, a, heaps, 2, measured[0].1 as usize);
-    let length = measured[1].0.last();
+    assert(word.vm.stack =~= seq![a.slots[2]]);
+    crate::buffer_rules::byte_units();
+    let length = measured[1].0[0];
     let read = ordinary_parse_read_word(fs, bytes, word, heaps, 13, length, measured[1].1 as usize);
     let (stored, _) = ordinary_parse_init_store(fs, bytes, read, heaps, 3, measured[2].1 as usize);
     let (loaded, _) = ordinary_launch_tail_get(fs, bytes, stored, heaps, 3, measured[3].1 as usize);
@@ -13202,6 +13204,13 @@ pub(crate) proof fn ordinary_lookup_first_branch_path(
         ordinary_parse_guard_heap_step(fs, bytes, v[j+i], v[j+i+1]);
     }
     assert(v[j+7] == v.last() && turns[j+7] == turns.last());
+    assert(v[j+1].heaps == v[j].heaps);
+    assert(v[j+2].heaps == v[j+1].heaps.push(v[j+1].heaps.last()));
+    assert(v[j+3].heaps == v[j+2].heaps);
+    assert(v[j+4].heaps == v[j+3].heaps);
+    assert(v[j+5].heaps == v[j+4].heaps);
+    assert(v[j+6].heaps == v[j+5].heaps);
+    assert(v[j+7].heaps == v[j+6].heaps);
     (turns, answers, extended)
 }
 
