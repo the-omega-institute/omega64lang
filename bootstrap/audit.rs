@@ -523,7 +523,7 @@ fn project_runtime_run(line: usize, publication: &str, launch: &str) -> Result<(
     Ok((line + publication.lines().count() + launch.lines().count(), project_run(binary)?))
 }
 
-// verus-boundary d3b07e15eabaae7af9d60b54b463e12d0c0e7e88eab05a428106b966a70178bc 保留联合核心产生的首个宿主拒绝并还原其原诊断文本。
+// verus-boundary 5ace79262a1539fb9da7999e6a83f3fb8af2bd783757fbe755cf18929483f2a5 保留联合核心产生的首个宿主拒绝并还原其原诊断文本。
 fn runtime_preparation_error(prefix: &[u8], failure: RuntimePreparationFault<String>) -> String {
     let (fault, marks, methods) = match failure {
         RuntimePreparationFault::Reference(error) | RuntimePreparationFault::Approval(error) => return error,
@@ -556,6 +556,7 @@ fn runtime_preparation_error(prefix: &[u8], failure: RuntimePreparationFault<Str
         },
         RuntimeSectionFault::Projection(error) => error,
         RuntimeSectionFault::EntryProjection => "invalid runtime entry projection".into(),
+        RuntimeSectionFault::Run(run, first) => runtime_run_error(prefix, &run, first),
     }
 }
 

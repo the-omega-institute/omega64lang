@@ -882,7 +882,8 @@ pub open spec fn sole_runtime_line(text: Seq<u8>, line: Seq<u8>, at: int) -> boo
     &&& forall |i: int| #[trigger] runtime_line_at(text, line, i) ==> i == at
 }
 
-/// Both calls lie on unique lines in their own approved projections.
+/// The two spellings each occupy a unique line in the approved text.
+/// The relation describes bytes and offsets, with Rust binding checked separately.
 pub open spec fn native_entry_shape(
     launch: Seq<u8>, run: Seq<u8>, entry_call: int, launch_call: int,
 ) -> bool {

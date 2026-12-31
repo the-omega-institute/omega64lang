@@ -2962,6 +2962,17 @@ fn runtime_method_requires_a_body_after_publish_and_the_startup_wrapper() {
             "invalid runtime entry projection");
     }
 
+    let invalid_run = canonical_run.replacen("h.launch(entry);", "h.launch(other);", 1);
+    let error = super::procedure_render::prepare_runtime(
+        file.as_bytes(), super::read_runtime_reference, super::approve_runtime_methods,
+        || Ok((publication, canonical_launch)), |line, _, _| Ok((line, invalid_run.into_bytes())),
+    ).err().expect("accepted a conflicting run projection");
+    let super::RuntimePreparationFault::Sections(
+        super::RuntimeSectionFault::Run(rejected, first), _, _,
+    ) = error else { panic!("lost the original run mismatch"); };
+    assert_eq!(rejected.start, run.start);
+    assert_eq!(first, canonical_run.find("h.launch(entry);").unwrap() + "h.launch(".len());
+
     for (from, to, subject) in [
         ("fuel:u64,", "fuel:u32,", "state"),
         ("}\nimpl H{", "}\n// extra\nimpl H{", "state"),

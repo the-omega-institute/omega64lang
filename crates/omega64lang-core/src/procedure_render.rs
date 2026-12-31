@@ -2448,10 +2448,15 @@ where
         Ok(out) => out,
         Err(e) => return Err(RuntimeSectionFault::Projection(e)),
     };
-    let Some(_entry) = crate::audit_rules::native_entry_offsets(launch.as_str().as_bytes(), &bytes) else {
-        return Err(RuntimeSectionFault::EntryProjection);
-    };
     let run = RuntimeRun { line, start, bytes };
+    let Some(_entry) = crate::audit_rules::native_entry_offsets(launch.as_str().as_bytes(), &run.bytes) else {
+        // The successful preparation is compared by the joint audit. On
+        // this early failure, report its original suffix discrepancy first.
+        return match compare_runtime_run(prefix, &run) {
+            Ok(()) => Err(RuntimeSectionFault::EntryProjection),
+            Err(first) => Err(RuntimeSectionFault::Run(run, first)),
+        };
+    };
     #[cfg(verus_keep_ghost)]
     vstd::prelude::proof! {
         assert(project.ensures((), Ok((publication, launch))));
@@ -2475,6 +2480,7 @@ pub enum RuntimeSectionFault<E> {
     },
     Projection(E),
     EntryProjection,
+    Run(RuntimeRun, usize),
 }
 
 pub enum RuntimePreparationFault<E> {
@@ -2670,5 +2676,11 @@ where
             assert(runtime_checked_with(rust@, split, check, prepared));
         }
     }
-    out
+    match out {
+        Err(RuntimeAuditError::Runtime(RuntimePreparationFault::Sections(
+            RuntimeSectionFault::Run(run, first), _, _,
+        ))) =>
+            Err(RuntimeAuditError::Run(run, first)),
+        other => other,
+    }
 }
