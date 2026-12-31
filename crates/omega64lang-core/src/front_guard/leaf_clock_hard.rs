@@ -7086,7 +7086,7 @@ proof fn ordinary_short_ones_endpoint(fs: Seq<Function>, bytes: Seq<u8>, path: D
 
 /// Copy just the scalar edges selected by the observed code.
 #[verifier::spinoff_prover]
-proof fn ordinary_short_ones_copy_steps(fs: Seq<Function>, id: usize, from: SumPart, to: SumPart,
+pub(super) proof fn ordinary_short_ones_copy_steps(fs: Seq<Function>, id: usize, from: SumPart, to: SumPart,
     lo: int, hi: int)
     requires from.steps(fs,id,lo,hi), 0 <= lo <= hi < to.at.len(), hi <= to.ready.len(),
         forall |pc: int| lo <= pc <= hi ==> (#[trigger] to.at[pc]) == from.at[pc],
