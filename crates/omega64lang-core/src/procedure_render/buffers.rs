@@ -9895,6 +9895,7 @@ fn ordinary_line_scan_gate_model(
             &&& final(h).fault == 0 && final(h).mode == 0 && final(h).table == 0 && final(h).stack@.len() == 0
             &&& final(h).fuel + ordinary_line_fields_cost(input, cursor) + ticks + 15 == old(h).fuel
             &&& parse_at.at[b.vm.frame.pc as int].live
+            &&& run.heap.len() > 0 && run.heap.last() == next.2.v.last().heaps.last()
             &&& crate::front_guard::front_execution(fs, sites.line, sites.fields, input, cursor.value as int,
                 source.value, table.value, &trace.2.v.last().heaps.last(), run)
         }),
@@ -9931,7 +9932,10 @@ fn ordinary_line_scan_gate_model(
         Ghost(files), Ghost(parse_at), Ghost(sites), Ghost(receipt.0));
     proof { ordinary_field_space_source_chain(*old(segment), after_fields, *segment); }
     let (length, Ghost(gated)) = result?;
-    proof { ordinary_line_chain(trace, receipt.0, gated); }
+    proof {
+        ordinary_line_chain(trace, receipt.0, gated);
+        assert(gated.2.v.last().heaps == receipt.0.2.v.last().heaps.push(receipt.0.2.v.last().heaps.last()));
+    }
     Ok((table, length, Ghost((gated, receipt.1, receipt.2, receipt.3))))
 }
 
@@ -9954,6 +9958,7 @@ spec fn ordinary_nonempty_line_scan_result(
     &&& crate::front_guard::ordinary_after_second_mode(fs, bytes, next.0, next.1, 5, next.1.len() as int)
     &&& crate::front_guard::mode_zero_parse_prefix(fs, bytes, next.0, next.2)
     &&& length == run.log.len() <= 5
+    &&& run.heap.len() > 0 && run.heap.last() == next.2.v.last().heaps.last()
     &&& b.vm.stack.len() == 0 && b.vm.fuel == after.fuel
     &&& b.heap.words() == after.heap@ && b.heap.free() == after.memory && b.segment == *segment
     &&& after.heap@.take(table.value as int) == before.heap@
@@ -10075,6 +10080,10 @@ fn ordinary_nonempty_line_scan_model(
     let ghost (measured, row) = entered;
     proof {
         ordinary_line_chain(trace, gated, measured);
+        let start = gated.0.len()-1;
+        assert(measured.2.v.last().heaps
+            == measured.2.v[start+6].heaps.push(measured.2.v[start+6].heaps.last()));
+        assert(measured.2.v[start+6].heaps == gated.2.v.last().heaps);
         assert(h.heap@.take(table.value as int)[row_locals[0] as int] == h.heap@[row_locals[0] as int]);
     }
     Ok((table, length, Some((actual, rows_length)),
