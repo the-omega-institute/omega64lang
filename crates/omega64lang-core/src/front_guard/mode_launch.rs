@@ -3327,7 +3327,7 @@ proof fn ordinary_parse_guard_control(
         valid_program(fs, PRIMITIVES@),
         ({
             let ins = fs[a.id as int].code@[a.vm.frame.pc as int];
-            &&& matches!(ins.kind, Kind::Loop | Kind::If(_) | Kind::Break(_))
+            &&& matches!(ins.kind, Kind::Loop | Kind::If(_) | Kind::Break(_) | Kind::End(Some(0)))
             &&& a.vm.frame.base == 0 && a.vm.stack.len() == ins.depth
             &&& crate::procedure::recorded_dispatch(a.vm.stack, a.vm.frame,
                 fs[a.id as int].code@.len() as usize, a.vm.fuel, ins.kind,
@@ -4671,27 +4671,78 @@ pub(crate) proof fn ordinary_parse_line_enter(
         &&& RowTrace::ordinary_shallower(v, 131).index_of_first(true) == Some(4)
     }),
 {
+    reveal(mode_zero_parse_prefix);
+    let (turns, answers, extended) = ordinary_parse_line_enter_at(
+        fs, bytes, parse, line, fields, row, w, o, path, entered, slots);
+    keep_first_return(path.v, extended.v, 122, 124);
+    keep_first_return(path.v, extended.v, 131, 135);
+    (turns, answers, extended)
+}
+
+pub(crate) closed spec fn ordinary_line_waiting_caller(line: ModeMachine, caller: ModeMachine) -> bool {
+    line.callers == caller.callers.push(Waiting { id: caller.id, vm: caller.vm, slots: caller.slots })
+}
+
+// Consume an ordinary call's actual two pops at any position in the parse.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_parse_line_enter_at(
+    fs: Seq<Function>, bytes: Seq<u8>, parse: usize, line: usize, fields: usize, row: usize,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, entered: (Seq<u64>, u64), slots: Seq<u64>,
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
+        fs[parse as int].code@.len() <= usize::MAX,
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int), mode_zero_parse_prefix(fs, bytes, w, path),
+        ({
+            let a = w.last();
+            &&& a.id == parse && a.vm.frame == (crate::control::ReplayFrame { pc: 19, base: 0, depth: 3 })
+            &&& a.vm.stack.len() == 2 && a.segment.shaped() && a.heap.kind() == 0
+            &&& entered.0.len() == 0 && entered.1 + 2 == a.vm.fuel
+            &&& slots == values(a.vm.stack)
+        }),
+    ensures ({
+        let (turns, answers, extended) = out;
+        let a = w.last();
+        let b = turns.last();
+        let j = w.len()-1;
+        let v = extended.v;
+        &&& turns.len() == w.len()+1 && answers.len() == o.len()+1
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& mode_zero_parse_prefix(fs, bytes, turns, extended) && RowTrace::ordinary_prefix(fs, bytes, v)
+        &&& extended.start == path.start && extended.budget == path.budget
+        &&& v.len() == turns.len() && extended.seg.len() == turns.len()
+        &&& v.take(w.len() as int) == path.v && extended.seg.take(w.len() as int) == path.seg
+        &&& b.id == line && b.vm.frame == (crate::control::ReplayFrame { pc: 0, base: 0, depth: 4 })
+        &&& values(b.vm.stack) == entered.0 && b.vm.fuel == entered.1
+        &&& b.slots == a.vm.stack && b.callers == a.callers.push(Waiting { id: parse, vm: a.vm, slots: a.slots })
+        &&& ordinary_line_waiting_caller(b, a)
+        &&& b.heap == a.heap && b.segment == a.segment && b.files == a.files
+        &&& v[j].call(fs, v[j+1]) && v[j+1].heaps == v[j].heaps
+        &&& v[j+1] == b.launch_point(v[j+1].heaps) && extended.seg[j+1] == b.segment
+    }),
+{
+    reveal(ordinary_line_waiting_caller);
     ordinary_parse_count_code(fs, parse, line, fields, row);
     ordinary_parse_path_heap(fs, bytes, w, path);
-    let a = w[142];
+    let a = w.last();
+    let j = w.len()-1;
     let heaps = path.v.last().heaps;
     let f = fs[line as int];
     assert(slots =~= crate::procedure_render::entry_slots(f, values(a.vm.stack), 2));
     let (b, rowpoint) = ordinary_launch_tail_call(fs, bytes, a, heaps, line, entered.1 as usize, slots);
     let (turns, answers) = ordinary_launch_tail_extend(fs, bytes, w, o, b);
-    assert(turns.take(143) =~= w && answers.take(142) =~= o);
+    assert(turns.take(w.len() as int) =~= w && answers.take(o.len() as int) =~= o);
     assert(values(b.vm.stack) =~= entered.0 && b.slots =~= a.vm.stack);
     ordinary_parse_keep_prefix(fs, bytes, turns, path);
-    ordinary_parse_turn_at(fs, bytes, turns, answers, 142, 143);
+    ordinary_parse_turn_at(fs, bytes, turns, answers, j, j+1);
     reveal(projected_launch);
     let (v, seg) = mode_zero_parse_project_edge(fs, bytes, turns, answers, path.v, path.seg);
     let extended = DrivePath { v, seg, ..path };
-    ordinary_parse_guard_edge(fs, bytes, v, 142);
-    ordinary_parse_guard_heap_step(fs, bytes, v[142], v[143]);
-    assert(v[142] == a.launch_point(heaps) && v[143] == rowpoint);
+    ordinary_parse_guard_edge(fs, bytes, v, j);
+    ordinary_parse_guard_heap_step(fs, bytes, v[j], v[j+1]);
+    assert(v[j] == a.launch_point(heaps) && v[j+1] == rowpoint);
     assert(mode_zero_parse_prefix(fs, bytes, turns, extended));
-    keep_first_return(path.v, v, 122, 124);
-    keep_first_return(path.v, v, 131, 135);
     (turns, answers, extended)
 }
 
@@ -5311,6 +5362,255 @@ pub(crate) proof fn ordinary_line_head_path(
     ordinary_line_project_record_at(fs, bytes, turns, extended, j+6);
     assert(extended.seg.last() == extended.seg[j+6]);
     assert(extended.seg[j+5] == visit[5].segment && extended.seg.last() == visit[6].segment);
+    (turns, answers, extended)
+}
+
+// Check the actual byte and branch on the recorded Eq result of that byte.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_line_byte_path(
+    fs: Seq<Function>, bytes: Seq<u8>, parse: usize, line: usize, fields: usize, row: usize,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath,
+    steps: Seq<(Seq<u64>, u64)>, middle: ReplaySegment, after: ReplaySegment,
+    equal: (Option<crate::scalar_closure::Seal>, expansion::Written),
+    branch: (Option<crate::scalar_closure::Seal>, expansion::Written),
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
+        fs[parse as int].code@.len() <= usize::MAX,
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
+        mode_zero_parse_prefix(fs, bytes, w, path),
+        ({
+            let a = w.last();
+            let source = a.slots[0].value;
+            let cursor = a.slots[1].value;
+            let cells = a.heap.words()[source as int]@;
+            let byte = cells[cursor as int];
+            let e = expansion::Expansion::Numeric(10, ReplayWord { value: byte, origin: None },
+                ReplayWord { value: 10, origin: None });
+            &&& a.id == line && a.vm.frame.pc == 8 && a.vm.frame.base == 0 && a.vm.stack.len() == 0
+            &&& a.slots.len() == 2 && a.heap.valid() && a.heap.kind() == 0 && a.segment.shaped()
+            &&& a.heap.handle(source as int) && !crate::buffer_rules::is_stream_spec(0, source)
+            &&& cursor < cells.len() <= 524288
+            &&& steps.len() == 6 && steps[0].1 + 1 == a.vm.fuel && steps[1].1 + 2 == a.vm.fuel
+            &&& steps[2].1 + 6 == a.vm.fuel && steps[3].1 + 7 == a.vm.fuel
+            &&& steps[4].1 + 11 == a.vm.fuel && steps[5].1 + 12 == a.vm.fuel
+            &&& steps[4].0 == seq![if byte == 10 { 1u64 } else { 0u64 }]
+            &&& expansion::transition(&a.segment, &middle, e, Ok((equal.0, Some(equal.1))))
+            &&& after.shaped()
+            &&& expansion::transition(&middle, &after, expansion::Expansion::Condition(equal.1.0),
+                Ok((branch.0, Some(branch.1))))
+        }),
+    ensures ({
+        let (turns, answers, extended) = out;
+        let a = w.last();
+        let b = turns.last();
+        let j = w.len()-1;
+        &&& turns.len() == w.len()+6 && answers.len() == o.len()+6
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
+        &&& extended.start == path.start && extended.budget == path.budget
+        &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
+        &&& extended.v.take(w.len() as int) == path.v && extended.seg.take(w.len() as int) == path.seg
+        &&& b == (ModeMachine { vm: b.vm, segment: after, ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame {
+            pc: if equal.1.0.value != 0 { 14 } else { 16 }, ..a.vm.frame })
+        &&& b.vm.stack.len() == 0 && b.vm.fuel + 12 == a.vm.fuel
+        &&& turns[j+5].vm.stack == seq![equal.1.0]
+        &&& extended.seg[j+5] == middle && extended.seg.last() == after
+    }),
+{
+    ordinary_line_lf_code(fs, parse, line, fields, row);
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    crate::buffer_rules::byte_units();
+    let a = w.last();
+    let heaps = path.v.last().heaps;
+    let (x, _) = ordinary_launch_tail_get(fs, bytes, a, heaps, 0, steps[0].1 as usize);
+    let (y, _) = ordinary_launch_tail_get(fs, bytes, x, heaps, 1, steps[1].1 as usize);
+    assert(y.vm.stack =~= a.slots);
+    let byte = a.heap.words()[a.slots[0].value as int]@[a.slots[1].value as int];
+    let n = ordinary_parse_read_word(fs, bytes, y, heaps, 14, byte, steps[2].1 as usize);
+    let p = ordinary_parse_push(fs, bytes, n, heaps, 10, steps[3].1 as usize);
+    assert(p.vm.stack =~= seq![arg(byte), arg(10)]);
+    let e = ordinary_parse_recorded_numeric(fs, bytes, p, heaps, 10, steps[4], middle, equal);
+    let b = ordinary_parse_recorded_if(fs, bytes, e, heaps, 16, steps[5].1 as usize, after, branch);
+    let visit = seq![a, x, y, n, p, e, b];
+    assert forall |i: int| 0 <= i < 6 implies #[trigger] mode_turn(fs, bytes, visit[i], visit[i+1], moved()) by {
+        assert(visit[0] == a && visit[1] == x && visit[2] == y && visit[3] == n);
+        assert(visit[4] == p && visit[5] == e && visit[6] == b);
+    }
+    assert forall |i: int| 0 <= i < 6 implies ({
+        let point = #[trigger] visit[i];
+        &&& point.id < fs.len() && point.vm.frame.pc < fs[point.id as int].code@.len()
+        &&& projected_parse_kind(fs, bytes, point)
+        &&& projected_buffer_growth(fs[point.id as int].code@[point.vm.frame.pc as int].kind, point.vm.stack) == 0
+    }) by {
+        assert(visit[0] == a && visit[1] == x && visit[2] == y && visit[3] == n && visit[4] == p && visit[5] == e);
+        assert(visit[i].id == line && visit[i].vm.frame.pc == 8+i);
+    }
+    let j = w.len()-1;
+    let (turns, answers, extended) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
+    assert(turns[j+5] == e && turns[j+6] == b && turns.last() == b);
+    ordinary_line_project_record_at(fs, bytes, turns, extended, j+5);
+    ordinary_line_project_record_at(fs, bytes, turns, extended, j+6);
+    assert(extended.seg.last() == extended.seg[j+6]);
+    (turns, answers, extended)
+}
+
+// The cursor written at PC19 carries the actual Add record into the next visit.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_line_advance_path(
+    fs: Seq<Function>, bytes: Seq<u8>, parse: usize, line: usize, fields: usize, row: usize,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath,
+    steps: Seq<(Seq<u64>, u64)>, after: ReplaySegment,
+    recorded: (Option<crate::scalar_closure::Seal>, expansion::Written),
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
+        fs[parse as int].code@.len() <= usize::MAX,
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
+        mode_zero_parse_prefix(fs, bytes, w, path),
+        ({
+            let a = w.last();
+            let cursor = a.slots[1];
+            let e = expansion::Expansion::Numeric(0, cursor, ReplayWord { value: 1, origin: None });
+            &&& a.id == line && a.vm.frame.pc == 16 && a.vm.frame.base == 0 && a.vm.stack.len() == 0
+            &&& a.slots.len() == 2 && a.heap.valid() && a.heap.kind() == 0 && a.segment.shaped()
+            &&& cursor.value < u64::MAX
+            &&& steps.len() == 4 && steps[0].1 + 1 == a.vm.fuel && steps[1].1 + 2 == a.vm.fuel
+            &&& steps[2].1 + 6 == a.vm.fuel && steps[3].1 + 7 == a.vm.fuel
+            &&& steps[2].0 == seq![(cursor.value+1) as u64]
+            &&& expansion::transition(&a.segment, &after, e, Ok((recorded.0, Some(recorded.1))))
+        }),
+    ensures ({
+        let (turns, answers, extended) = out;
+        let a = w.last();
+        let b = turns.last();
+        &&& turns.len() == w.len()+5 && answers.len() == o.len()+5
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
+        &&& extended.start == path.start && extended.budget == path.budget
+        &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
+        &&& extended.v.take(w.len() as int) == path.v && extended.seg.take(w.len() as int) == path.seg
+        &&& b == (ModeMachine { vm: b.vm, segment: after, slots: a.slots.update(1, recorded.1.0), ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 0, ..a.vm.frame })
+        &&& b.vm.stack.len() == 0 && b.vm.fuel + 7 == a.vm.fuel && extended.seg.last() == after
+    }),
+{
+    ordinary_line_lf_code(fs, parse, line, fields, row);
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    let a = w.last();
+    let heaps = path.v.last().heaps;
+    let (x, _) = ordinary_launch_tail_get(fs, bytes, a, heaps, 1, steps[0].1 as usize);
+    let y = ordinary_parse_push(fs, bytes, x, heaps, 1, steps[1].1 as usize);
+    assert(y.vm.stack =~= seq![a.slots[1], arg(1)]);
+    assert((a.slots[1].value as int+1) % 0x10000000000000000 == a.slots[1].value as int + 1);
+    let added = ordinary_parse_recorded_numeric(fs, bytes, y, heaps, 0, steps[2], after, recorded);
+    let (stored, _) = ordinary_parse_init_store(fs, bytes, added, heaps, 1, steps[3].1 as usize);
+    let vm = ReplayState { frame: crate::control::ReplayFrame { pc: 0, ..stored.vm.frame }, ..stored.vm };
+    let back = ModeMachine { vm, ..stored };
+    let len = fs[line as int].code@.len() as usize;
+    let status: DispatchStatus = (Ok(ReplayProgress::Moved), None);
+    assert(crate::procedure::recorded_dispatch(stored.vm.stack, stored.vm.frame, len, stored.vm.fuel,
+        Kind::End(Some(0)), vm.stack, vm.frame, vm.fuel, &stored.segment, &back.segment, status));
+    ordinary_parse_guard_control(fs, bytes, stored, back, heaps, status);
+    let visit = seq![a, x, y, added, stored, back];
+    assert forall |i: int| 0 <= i < 5 implies #[trigger] mode_turn(fs, bytes, visit[i], visit[i+1], moved()) by {
+        assert(visit[0] == a && visit[1] == x && visit[2] == y && visit[3] == added);
+        assert(visit[4] == stored && visit[5] == back);
+    }
+    assert forall |i: int| 0 <= i < 5 implies ({
+        let point = #[trigger] visit[i];
+        &&& point.id < fs.len() && point.vm.frame.pc < fs[point.id as int].code@.len()
+        &&& projected_parse_kind(fs, bytes, point)
+        &&& projected_buffer_growth(fs[point.id as int].code@[point.vm.frame.pc as int].kind, point.vm.stack) == 0
+    }) by {
+        assert(visit[0] == a && visit[1] == x && visit[2] == y && visit[3] == added && visit[4] == stored);
+        assert(visit[i].id == line && visit[i].vm.frame.pc == 16+i);
+    }
+    let j = w.len()-1;
+    let (turns, answers, extended) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
+    assert(turns[j+5] == back && turns.last() == back);
+    ordinary_line_project_record_at(fs, bytes, turns, extended, j+5);
+    assert(extended.seg.last() == extended.seg[j+5]);
+    (turns, answers, extended)
+}
+
+// The final Get supplies the same tagged cursor to the waiting parse frame.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_line_return_path(
+    fs: Seq<Function>, bytes: Seq<u8>, parse: usize, line: usize, fields: usize, row: usize,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, call: int, fuel: usize,
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
+        fs[parse as int].code@.len() <= usize::MAX,
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
+        mode_zero_parse_prefix(fs, bytes, w, path), 120 <= call < w.len()-1,
+        ({
+            let a = w.last();
+            let caller = w[call];
+            &&& caller.id == parse && caller.vm.frame == (crate::control::ReplayFrame { pc: 19, base: 0, depth: 3 })
+            &&& a.id == line && matches!(a.vm.frame.pc, 6 | 14) && a.vm.frame.base == 0 && a.vm.stack.len() == 0
+            &&& ordinary_line_waiting_caller(a, caller)
+            &&& a.slots.len() == 2 && a.heap.kind() == 0 && a.segment.shaped()
+            &&& fuel + 1 == a.vm.fuel
+        }),
+    ensures ({
+        let (turns, answers, extended) = out;
+        let a = w.last();
+        let caller = w[call];
+        let b = turns.last();
+        let j = w.len()-1;
+        &&& turns.len() == w.len()+3 && answers.len() == o.len()+3
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
+        &&& extended.start == path.start && extended.budget == path.budget
+        &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
+        &&& extended.v.take(w.len() as int) == path.v && extended.seg.take(w.len() as int) == path.seg
+        &&& b == (ModeMachine { id: parse, vm: b.vm, callers: caller.callers, slots: caller.slots, ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 20, ..caller.vm.frame })
+        &&& b.vm.stack == seq![a.slots[1]] && b.vm.fuel == fuel && extended.seg.last() == a.segment
+        &&& extended.v[j+2].resume(fs, extended.v[j+3])
+        &&& extended.v[j+1].callers == path.v.last().callers
+        &&& extended.v[j+2].callers == path.v.last().callers
+        &&& extended.v.last().callers == path.v[call].callers
+    }),
+{
+    ordinary_line_lf_code(fs, parse, line, fields, row);
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    let a = w.last();
+    let caller = w[call];
+    reveal(ordinary_line_waiting_caller);
+    let heaps = path.v.last().heaps;
+    let stopped = ordinary_line_break(fs, bytes, a, heaps, 21);
+    let (loaded, _) = ordinary_launch_tail_get(fs, bytes, stopped, heaps, 1, fuel);
+    let (b, _) = ordinary_parse_resume(fs, bytes, loaded, heaps, caller);
+    let visit = seq![a, stopped, loaded, b];
+    assert forall |i: int| 0 <= i < 3 implies #[trigger] mode_turn(fs, bytes, visit[i], visit[i+1], moved()) by {
+        assert(visit[0] == a && visit[1] == stopped && visit[2] == loaded && visit[3] == b);
+    }
+    assert forall |i: int| 0 <= i < 3 implies ({
+        let point = #[trigger] visit[i];
+        &&& point.id < fs.len() && point.vm.frame.pc < fs[point.id as int].code@.len()
+        &&& projected_parse_kind(fs, bytes, point)
+        &&& projected_buffer_growth(fs[point.id as int].code@[point.vm.frame.pc as int].kind, point.vm.stack) == 0
+    }) by {
+        assert(visit[0] == a && visit[1] == stopped && visit[2] == loaded);
+    }
+    let j = w.len()-1;
+    let (turns, answers, extended) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
+    assert(turns[j+1] == stopped && turns[j+2] == loaded && turns[j+3] == b && turns.last() == b);
+    reveal(mode_zero_parse_prefix);
+    reveal(projected_launch);
+    assert(extended.v[j+2] == loaded.launch_point(extended.v[j+2].heaps));
+    assert(extended.v[j+3] == b.launch_point(extended.v[j+3].heaps));
+    assert(path.v[call] == caller.launch_point(path.v[call].heaps));
+    ordinary_parse_guard_edge(fs, bytes, extended.v, j+2);
+    ordinary_line_project_record_at(fs, bytes, turns, extended, j+3);
+    assert(extended.seg.last() == extended.seg[j+3]);
     (turns, answers, extended)
 }
 
