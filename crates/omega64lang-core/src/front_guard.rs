@@ -69641,7 +69641,7 @@ impl SumPart {
 
 impl MixedScan {
     #[verifier::opaque]
-    spec fn head_steps(self,fs:Seq<Function>,id:usize,neg:usize) -> bool {
+    pub(super) open spec fn head_steps(self,fs:Seq<Function>,id:usize,neg:usize) -> bool {
         let t = mixed_id(fs,id);
         let c = self.code;
         let z = c.at;
@@ -69740,7 +69740,7 @@ impl MixedScan {
 
 impl SumPart {
     #[verifier::opaque]
-    spec fn mix_steps(self,fs:Seq<Function>,t:usize,end:RowPoint,last:bool) -> bool {
+    pub(super) open spec fn mix_steps(self,fs:Seq<Function>,t:usize,end:RowPoint,last:bool) -> bool {
         let z = self.at;
         &&& z.len() > 69 && string_dispatch(fs,t,z[30],z[31])
         &&& self.steps(fs,t,31,34) && self.trial_start_if(fs,t,34,37)
@@ -69879,7 +69879,7 @@ impl SumPart {
 
 impl MixedScan {
     #[verifier::opaque]
-    spec fn loop_steps(self,fs:Seq<Function>,id:usize) -> bool {
+    pub(super) open spec fn loop_steps(self,fs:Seq<Function>,id:usize) -> bool {
         &&& self.visits.len() > 0 && self.visits[0].at[30] == self.code.at[30]
         &&& forall |i:int| 0 <= i < self.visits.len() ==> {
             let last = i+1 == self.visits.len();
@@ -69949,7 +69949,7 @@ impl MixedScan {
 
 impl MixedScan {
     #[verifier::opaque]
-    spec fn split_steps(self,fs:Seq<Function>,id:usize) -> bool {
+    pub(super) open spec fn split_steps(self,fs:Seq<Function>,id:usize) -> bool {
         let c = self.code;
         let t = mixed_id(fs,id);
         &&& c.steps(fs,t,70,74)
@@ -70031,12 +70031,12 @@ impl MixedScan {
 
 
 impl MixedScan {
-    spec fn exit(self) -> RowPoint {
+    pub(super) open spec fn exit(self) -> RowPoint {
         self.code.at[if self.code.trial_start_taken(135) {141int} else {144int}]
     }
 
     #[verifier::opaque]
-    spec fn return_steps(self,fs:Seq<Function>,id:usize,neg:usize) -> bool {
+    pub(super) open spec fn return_steps(self,fs:Seq<Function>,id:usize,neg:usize) -> bool {
         let c = self.code;
         let t = mixed_id(fs,id);
         let z = c.at;
@@ -70094,7 +70094,7 @@ impl MixedScan {
         }
     }
 
-    spec fn steps(self,fs:Seq<Function>,id:usize,neg:usize) -> bool {
+    pub(super) open spec fn steps(self,fs:Seq<Function>,id:usize,neg:usize) -> bool {
         self.head_steps(fs,id,neg) && self.loop_steps(fs,id)
             && self.split_steps(fs,id) && self.return_steps(fs,id,neg)
     }
@@ -70151,7 +70151,7 @@ impl MixedScan {
 
 impl SingleScan {
     #[verifier::opaque]
-    pub(super) closed spec fn mixed_steps(self,fs:Seq<Function>,id:usize,neg:usize,r:TrialDispatch) -> bool {
+    pub(super) open spec fn mixed_steps(self,fs:Seq<Function>,id:usize,neg:usize,r:TrialDispatch) -> bool {
         let c = self.code;
         let z = c.at;
         let m = self.mixed;
