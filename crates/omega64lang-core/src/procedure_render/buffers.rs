@@ -2560,9 +2560,9 @@ fn ordinary_guard_initialized_parser(
     Ok((segment, handles, at_end, Ghost((guarded, p))))
 }
 
-// Continue the admitted startup through the first actual parser guard.
+// Continue the admitted startup through the first physical line.
 #[verifier::spinoff_prover]
-fn native_ordinary_parse_guarded_entry<'a, E, A, P>(
+fn native_ordinary_parse_first_visit<'a, E, A, P>(
     h: &mut H, argv: &[String], source: NativeRead, table: NativeRead, compiler: &[u8],
     program: &[procedure::Function], root: crate::procedure::ReplayStart, parse: usize,
     Ghost(rust): Ghost<Seq<u8>>, Ghost(split): Ghost<usize>, Ghost(nodes): Ghost<Seq<u8>>,
@@ -2570,7 +2570,7 @@ fn native_ordinary_parse_guarded_entry<'a, E, A, P>(
     Ghost(seal): Ghost<Option<crate::scalar_closure::Seal>>,
     Ghost(witness): Ghost<crate::front_guard::DrivePath>, Ghost(target): Ghost<usize>,
     Ghost(sites): Ghost<OrdinaryParseSites>,
-) -> (out: Result<Option<NativeOrdinaryGuarded>, crate::scalar_closure::SealFault>)
+) -> (out: Result<Option<NativeOrdinaryFirstVisit>, crate::scalar_closure::SealFault>)
 where
     A: FnOnce(&'a [u8], (usize, usize), &[crate::audit_rules::RuntimeMark]) -> Result<[String; 14], E>,
     P: FnOnce() -> Result<(String, String), E>,
@@ -2587,17 +2587,20 @@ where
         crate::front_guard::render_rows(program@, sites.parse, sites.renderer, sites.parent, sites.caller_pc),
         crate::front_guard::field_sites(program@, sites.parse, sites.line, sites.fields, sites.row),
         parse == sites.parse && crate::front_guard::lookup_index(program@, compiler@, parse),
+        crate::front_guard::parse_write_code(program@, sites.row),
+        program@[parse as int].code@.len() <= usize::MAX
+            && program@[sites.row as int].code@.len() <= usize::MAX,
     ensures native_entry_sources(rust, split, approve, project),
-        out.is_ok(),
-        out.unwrap().is_some() == (native_ordinary_status(source, table) == 0),
-        out.unwrap().is_none() ==> ({
+        native_ordinary_status(source, table) != 0 ==> out.is_ok(),
+        out.is_ok() ==> out.unwrap().is_some() == (native_ordinary_status(source, table) == 0),
+        out.is_ok() && out.unwrap().is_none() ==> ({
             &&& final(h).fault == native_ordinary_status(source, table)
             &&& final(h).mode == 0 && final(h).stack@.len() == 0
             &&& final(h).heap@.len() == if !source.is_some() { 1nat }
                 else if !table.is_some() { 2nat } else { 3nat }
         }),
-        out.unwrap().is_some() ==> ordinary_native_guarded(program@, compiler@,
-            render::Output { rust: rust.skip(split as int), nodes }, root, parse, native_read_bytes(source),
+        out.is_ok() && out.unwrap().is_some() ==> ordinary_native_first_visit(program@, compiler@,
+            render::Output { rust: rust.skip(split as int), nodes }, root, sites, native_read_bytes(source),
             final(h), out.unwrap().unwrap()),
 {
     hide(native_entry_sources);
@@ -2611,7 +2614,10 @@ where
     let ghost files = render::Output { rust: rust.skip(split as int), nodes };
     let guarded = ordinary_guard_initialized_parser(h, initialized, compiler, Ghost(program@), Ghost(files),
         Ghost(initial), Ghost(sites), Ghost(native_read_bytes(source)))?;
-    Ok(Some(guarded))
+    let (_, input) = native_read_arguments(source);
+    let visit = ordinary_first_visit_from_native_guard(h, guarded, compiler, input,
+        Ghost(program@), Ghost(files), Ghost(initial), Ghost(sites))?;
+    Ok(Some(visit))
 }
 
 // Extend the modeled second mode read with both original receipts.
@@ -10812,6 +10818,96 @@ fn ordinary_first_lf_from_native_guard(
         Ghost(fs), Ghost(files), Ghost(parse_at), Ghost(line_at), Ghost(fields_at), Ghost(sites), Ghost(trace))?;
     let ghost (resumed, scan) = view;
     Ok((segment, at_end, current, counted, Ghost((resumed, scan, parse_at))))
+}
+
+enum NativeOrdinaryFirstVisit {
+    End(NativeOrdinaryGuarded),
+    Lf(NativeOrdinaryFirstLf),
+    Line(NativeOrdinaryFirstLine, Ghost<render::Positions>),
+}
+
+#[verifier::opaque]
+spec fn ordinary_native_first_visit(
+    fs: Seq<procedure::Function>, bytes: Seq<u8>, files: render::Output, root: crate::procedure::ReplayStart,
+    sites: OrdinaryParseSites, input: Seq<u8>, h: &H, visit: NativeOrdinaryFirstVisit,
+) -> bool {
+    match visit {
+        NativeOrdinaryFirstVisit::End(guarded) => {
+            &&& input.len() == 0 && guarded.2
+            &&& ordinary_native_guarded(fs, bytes, files, root, sites.parse, input, h, guarded)
+        },
+        NativeOrdinaryFirstVisit::Lf((segment, at_end, current, counted, view)) => {
+            let (resumed, scan, parse_at) = view@;
+            let a = resumed.0.last();
+            &&& 0 < input.len() <= 524288 && input[0] == 10
+            &&& parse_at.located(fs, bytes, sites.parse, files)
+            &&& at_end == (input.len() == 1) && current.value == 1 && counted.value == 1
+            &&& resumed.2.start == root && resumed.2.budget == 500_000_000
+            &&& resumed.0.len() == resumed.1.len()+1 && resumed.2.v.len() == resumed.0.len()
+            &&& resumed.2.seg.len() == resumed.0.len()
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, bytes, resumed.0, resumed.2)
+            &&& crate::front_guard::ordinary_after_second_mode(fs, bytes, resumed.0, resumed.1, 5, resumed.1.len() as int)
+            &&& a.id == sites.parse && a.vm.frame == (crate::control::ReplayFrame {
+                pc: if at_end { 43 } else { 13 }, base: 0, depth: 3 })
+            &&& a.slots[3] == current && a.slots[4] == counted && a.slots[5] == scan.end.slots[1]
+            &&& scan.passes.len() == 1 && scan.end.slots[1].value == 0
+            &&& a.segment == segment && segment.shaped()
+            &&& expansion::sourced(&segment, current) && expansion::sourced(&segment, counted)
+            &&& a.heap.words() == h.heap@ && a.heap.free() == h.memory
+            &&& a.vm.fuel == h.fuel && h.fuel == 499999690
+            &&& h.mode == 0 && h.table == 0 && h.fault == 0 && h.stack@.len() == 0
+            &&& (if at_end { parse_at.at[43].live } else { parse_at.at[13].live })
+        },
+        NativeOrdinaryFirstVisit::Line((segment, counted, scan, view), parse_at) => {
+            let (ready, before, row_at) = view@;
+            &&& 0 < crate::front_guard::line_limit(input, 0) <= input.len() <= 524288
+            &&& parse_at@.located(fs, bytes, sites.parse, files) && row_at.located(fs, bytes, sites.row, files)
+            &&& ready.0.len() >= 121 && ready.0.last().slots.len() == 8
+            &&& before.heap@.len() == 44 && before.heap@[42]@.len() == 0 && before.fuel == 499999768
+            &&& ready.0.last().slots[2] == expansion::lit(42)
+            &&& ready.0.last().slots[0] == expansion::lit(1) && ready.0.last().slots[3] == expansion::lit(0)
+            &&& ready.0.last().slots[1] == expansion::lit(7) && ready.0.last().slots[7] == expansion::lit(43)
+            &&& ready.0.last().slots[4] == counted && counted.value == 1 && expansion::sourced(&segment, counted)
+            &&& segment.shaped()
+            &&& ordinary_nonempty_line_scan_result(fs, bytes, parse_at@, row_at, sites, input,
+                ready, expansion::lit(1), expansion::lit(0), seq![42u64, 7u64, 43u64, counted.value],
+                &before, h, &segment, scan)
+        },
+    }
+}
+
+// Select a verified first visit using the bytes from the original read.
+#[verifier::spinoff_prover]
+fn ordinary_first_visit_from_native_guard(
+    h: &mut H, entered: NativeOrdinaryGuarded, compiler: &[u8], input: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(root): Ghost<crate::procedure::ReplayStart>, Ghost(sites): Ghost<OrdinaryParseSites>,
+) -> (out: Result<NativeOrdinaryFirstVisit, crate::scalar_closure::SealFault>)
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        crate::front_guard::parse_write_code(fs, sites.row), procedure::valid_program(fs, procedure::PRIMITIVES@),
+        fs[sites.parse as int].code@.len() <= usize::MAX && fs[sites.row as int].code@.len() <= usize::MAX,
+        ordinary_native_guarded(fs, compiler@, files, root, sites.parse, input@, old(h), entered),
+    ensures out.is_ok() ==> ordinary_native_first_visit(fs, compiler@, files, root, sites, input@,
+        final(h), out.unwrap()),
+{
+    reveal(ordinary_native_guarded);
+    reveal(ordinary_native_first_visit);
+    if entered.2 {
+        return Ok(NativeOrdinaryFirstVisit::End(entered));
+    }
+    let ghost (_, at) = entered.3@;
+    proof {
+        crate::front_guard::ordinary_line_limit_step(input@, 0);
+    }
+    if input[0] == b'\n' {
+        let visit = ordinary_first_lf_from_native_guard(h, entered, compiler, Ghost(fs), Ghost(files),
+            Ghost(root), Ghost(sites), Ghost(input@))?;
+        Ok(NativeOrdinaryFirstVisit::Lf(visit))
+    } else {
+        let visit = ordinary_first_line_from_native_guard(h, entered, compiler, Ghost(fs), Ghost(files),
+            Ghost(root), Ghost(sites), Ghost(input@))?;
+        Ok(NativeOrdinaryFirstVisit::Line(visit, Ghost(at)))
+    }
 }
 
 // Feed the actual f4 result and saved byte to the original blank decision.
