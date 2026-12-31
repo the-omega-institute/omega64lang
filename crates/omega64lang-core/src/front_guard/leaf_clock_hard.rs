@@ -6775,6 +6775,564 @@ pub(super) proof fn ordinary_short_child_early_trace(fs: Seq<Function>, bytes: S
     (next,trace)
 }
 
+// Insert inside leaf_clock_hard.rs's verus! block, after ordinary_short_used_call.
+// The input index is the PC331 snapshot returned by the unsaturated early/late trace.
+
+#[verifier::spinoff_prover]
+proof fn ordinary_short_ones_code(fs: Seq<Function>, id: usize, neg: usize, used: usize)
+    requires slots_ones_code(fs,id,neg,used),
+    ensures id < fs.len(), fs[id as int].code@.len() > 392,
+        neg_code(fs,neg), used_code(fs,used),
+        ({
+            let c = fs[id as int].code@;
+            &&& c[339].kind == Call(neg) && c[344].kind == Call(neg)
+            &&& c[346].kind == If(392)
+            &&& c[354].kind == Call(used) && c[363].kind == Call(used)
+            &&& c[355].kind == L(Set(0)) && c[364].kind == L(Set(0))
+            &&& c[372].kind == If(378) && c[377].kind == End(None)
+            &&& c[383].kind == If(389) && c[388].kind == End(None)
+            &&& c[389].kind == L(Get(0)) && c[390].kind == Return
+        }),
+        forall |pc: int| 331 <= pc < 339 || 340 <= pc < 344 || pc == 345
+            || 347 <= pc < 354 || pc == 355 || 356 <= pc < 363 || pc == 364
+            || 365 <= pc < 372 || 373 <= pc < 377 || 378 <= pc < 383
+            || 384 <= pc < 388 || pc == 389 ==> {
+            let op = (#[trigger] fs[id as int].code@[pc]).kind;
+            matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+        },
+{
+    reveal(slots_ones_code);
+    reveal(slots_early_code);
+    reveal(ones_op);
+    let c = fs[id as int].code@;
+    let instructions = seq![
+        L(Get(13)),L(Get(5)),Op(11),L(Get(13)),L(Get(13)),L(Push(1)),Op(0),Op(7),Call(0),
+        Op(7),L(Get(13)),L(Push(0)),Op(10),Call(0),Op(7),If(392),
+        L(Get(0)),L(Get(13)),L(Get(2)),L(Get(13)),L(Get(2)),Op(1),L(Push(8)),Call(0),L(Set(0)),
+        L(Get(0)),L(Push(1)),L(Get(2)),L(Push(1)),L(Get(2)),Op(1),L(Push(8)),Call(0),L(Set(0)),
+        L(Get(13)),L(Push(1)),Op(5),L(Set(11)),
+        L(Get(11)),L(Get(2)),Op(7),If(378),L(Get(0)),L(Push(1024)),Op(8),L(Set(0)),End(None),
+        L(Get(11)),L(Get(2)),Op(8),L(Get(2)),Op(9),If(389),
+        L(Get(0)),L(Push(256)),Op(8),L(Set(0)),End(None),L(Get(0)),
+    ];
+    assert(SLOTS_ONES@ == instructions) by(compute);
+    assert forall |pc: int| 331 <= pc < 339 || 340 <= pc < 344 || pc == 345
+        || 347 <= pc < 354 || pc == 355 || 356 <= pc < 363 || pc == 364
+        || 365 <= pc < 372 || 373 <= pc < 377 || 378 <= pc < 383
+        || 384 <= pc < 388 || pc == 389 implies {
+        let op = (#[trigger] c[pc]).kind;
+        matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+    } by {
+        assert(c[pc].kind == instructions[pc-331]);
+    }
+}
+
+/// Project the actual two not calls and the PC346 branch.
+#[verifier::spinoff_prover]
+proof fn ordinary_short_ones_guard(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize, used: usize) -> (out: (int, SlotsOnesTrace))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        slots_ones_code(fs,id,neg,used), 0 <= first <= limit < path.v.len(),
+        ({
+            let a = path.v[first];
+            &&& a.active.id == id && a.active.vm.frame.pc == 331 && a.active.slots.len() == 19
+            &&& path.v[limit].callers == a.callers
+            &&& matches!(path.v.index(limit).active.kind(fs), Return | Finish)
+        }),
+    ensures ({
+        let (next, trace) = out;
+        let v = path.v;
+        let a = v[first];
+        let target = if trace.code.trial_start_taken(346) {347int} else {392int};
+        &&& next == first+24 && next <= limit
+        &&& trace.guard_steps(fs,id,neg) && trace.code.at.len() == 502
+        &&& trace.code.ready == Seq::new(502, |pc: int| trace.code.at[pc].active.vm)
+        &&& trace.code.at[331] == a && trace.code.at[target] == v[next]
+        &&& trace.code.steps(fs,id,331,339) && trace.code.steps(fs,id,340,344)
+        &&& trace.code.steps(fs,id,345,346)
+        &&& trace.run.caller == v[first+8] && trace.run.next == v[first+13]
+        &&& trace.nonzero.caller == v[first+17] && trace.nonzero.next == v[first+22]
+        &&& trace.code.trial_start_taken(346) == ones_guard(a.active.slots[13].value,a.active.slots[5].value)
+        &&& v[next].active.id == id && v[next].active.vm.frame.pc == target
+        &&& v[next].active.vm.stack == a.active.vm.stack && v[next].active.slots == a.active.slots
+        &&& v[next].active.vm.fuel + 46 == a.active.vm.fuel
+        &&& v[next].callers == a.callers && v[next].heaps == a.heaps
+    }),
+{
+    ordinary_short_ones_code(fs,id,neg,used);
+    let v = path.v;
+    let a = v[first];
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,id,331,339);
+    let q339 = first+8;
+    assert(q339 < limit && v[q339].active.kind(fs) == Call(neg));
+    let run = ordinary_short_child_not(fs,bytes,path,q339,limit,neg);
+    run.advance(fs,neg);
+    let q340 = q339+5;
+    ordinary_proper_scalar_run(fs,bytes,path,q340,limit,id,340,344);
+    let q344 = q340+4;
+    assert(q344 < limit && v[q344].active.kind(fs) == Call(neg));
+    let nonzero = ordinary_short_child_not(fs,bytes,path,q344,limit,neg);
+    nonzero.advance(fs,neg);
+    let q345 = q344+5;
+    ordinary_proper_scalar_run(fs,bytes,path,q345,limit,id,345,346);
+    let q346 = q345+1;
+    let take = v[q346].active.vm.stack.last().value != 0;
+    RowTrace::parse_recover_line_control(fs,bytes,v,q346,limit);
+    let next = q346+1;
+    let target = if take {347int} else {392int};
+    assert(v[next].active.vm.frame.pc == target);
+    let at = Seq::new(502, |pc: int| {
+        if 331 <= pc <= 339 {v[first+pc-331]}
+        else if 340 <= pc <= 344 {v[q340+pc-340]}
+        else if 345 <= pc <= 346 {v[q345+pc-345]}
+        else if pc == target {v[next]}
+        else {a}
+    });
+    let code = SumPart {at, ready: Seq::new(502, |pc: int| at[pc].active.vm)};
+    reveal(SumPart::steps);
+    reveal(SumPart::edge);
+    assert forall |pc: int| 331 <= pc < 339 || 340 <= pc < 344 || pc == 345
+        implies #[trigger] code.edge(fs,id,pc) by {
+        let (start, lo) = if pc < 340 {(first,331int)}
+            else if pc < 345 {(q340,340int)} else {(q345,345int)};
+        assert(ordinary_proper_scalar_edge(fs,v,start,id,lo,pc));
+        let i = start+pc-lo;
+        assert(at[pc] == v[i] && at[pc+1] == v[i+1]);
+    }
+    // Only guard_steps is certified here. The true arm fills wide and one;
+    // the false arm uses the observed PC392 point to continue the trace.
+    let unused = ordinary_short_used_frame(seq![a]);
+    let trace = SlotsOnesTrace {
+        code, run, nonzero, wide: unused, one: unused,
+        contiguous: run, ordered: run, reached: run, large: run, power: run,
+        tail: ClockTailTrace {code, short: run, high: run, holes: run},
+        band_test: run, not_max: run, within: run, solid: run, no_top: run,
+        no_gap: run, no_second: run, done: run, gap_empty: run,
+    };
+    assert(code.steps(fs,id,331,339) && code.steps(fs,id,340,344) && code.steps(fs,id,345,346));
+    assert(code.trial_start_if(fs,id,346,392));
+    assert(trace.guard_steps(fs,id,neg));
+    trace.guard(fs,id,neg,used);
+    (next,trace)
+}
+
+// An earlier pop of the same waiting frame cannot be followed by a push of
+// that frame again. After entering div_used the fuel is strictly smaller.
+#[verifier::spinoff_prover]
+proof fn ordinary_short_ones_waiting(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    call: int, at: int, last: int)
+    requires vm_prefix(fs,bytes,v), 0 <= call && call+1 <= at <= last < v.len(),
+        v[call+1].active.vm.fuel < v[call].active.vm.fuel,
+        v[last].callers == v[call].callers.push(v[call].active),
+    ensures v[at].callers.len() > v[call].callers.len(),
+        v[at].callers[v[call].callers.len() as int] == v[call].active,
+    decreases last-at,
+{
+    let depth = v[call].callers.len() as int;
+    if at < last {
+        ordinary_short_ones_waiting(fs,bytes,v,call,at+1,last);
+        RowTrace::launch_vm_step(fs,bytes,v,at);
+        let a = v[at];
+        let b = v[at+1];
+        match a.active.kind(fs) {
+            Kind::Call(_) => {
+                assert(a.call(fs,b));
+                if a.callers.len() == depth {
+                    RowTrace::ordinary_parse_fuel(fs,bytes,v,call+1,at);
+                    assert(b.callers[depth] == a.active);
+                    assert(false);
+                }
+            },
+            Return | Finish => {
+                assert(a.resume(fs,b));
+            },
+            _ => {
+                assert(a.callers == b.callers);
+            },
+        }
+        assert(depth < a.callers.len() && a.callers[depth] == b.callers[depth]);
+    }
+}
+
+/// Replay seven scalar argument instructions, the actual div_used child
+/// and the Set(0) in the original slots frame.
+#[verifier::spinoff_prover]
+proof fn ordinary_short_ones_endpoint(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize, used: usize, pc: int)
+    -> (out: (int, int, SumPart, UsedCall))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        slots_ones_code(fs,id,neg,used), pc == 347 || pc == 356,
+        0 <= first <= limit < path.v.len(),
+        path.v[first].active.id == id && path.v[first].active.vm.frame.pc == pc,
+        path.v[limit].callers == path.v[first].callers,
+        matches!(path.v.index(limit).active.kind(fs), Return | Finish),
+    ensures ({
+        let (next, back, code, child) = out;
+        let v = path.v;
+        let call = first+7;
+        &&& call+1 < back && next == back+1 && next <= limit
+        &&& RowTrace::ordinary_shallower(v,call+1).index_of_first(true) == Some(back-call-1)
+        &&& code.at.len() == pc+10 && code.at[pc] == v[first] && code.at[pc+9] == v[next]
+        &&& code.ready == Seq::new((pc+10) as nat, |p: int| code.at[p].active.vm)
+        &&& code.steps(fs,id,pc,pc+7)
+        &&& child.caller == v[call] && child.entered == v[call+1]
+        &&& child.exit == v[back-1] && child.next == v[back]
+        &&& child.entered.callers == v[call].callers.push(v[call].active)
+        &&& child.exit.callers == child.entered.callers && child.exit.resume(fs,child.next)
+        &&& v[call].active.vm.frame.pc == pc+7 && v[back].active.vm.frame.pc == pc+8
+        &&& child.caller == code.at[pc+7] && child.steps(fs,used) && child.next == code.at[pc+8]
+        &&& string_local(fs,id,code.at[pc+8],code.at[pc+9])
+        &&& v[next].active.id == id && v[next].active.vm.frame.pc == pc+9
+        &&& v[next].callers == v[first].callers && v[next].heaps == v[first].heaps
+    }),
+{
+    ordinary_short_ones_code(fs,id,neg,used);
+    let v = path.v;
+    let a = v[first];
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,id,pc,pc+7);
+    let call = first+7;
+    assert(v[call].active.kind(fs) == Call(used) && call < limit);
+    let (back, child) = ordinary_short_used_call(fs,bytes,path,call,limit,used);
+    child.advance(fs,used);
+    reveal(UsedCall::steps);
+    reveal(used_code);
+    assert(v[call+1].active.vm.fuel + 5 == v[call].active.vm.fuel);
+    assert(v[back-1].callers == v[call].callers.push(v[call].active));
+    let shallower = RowTrace::ordinary_shallower(v,call+1);
+    let offset = back-call-1;
+    reveal(RowTrace::ordinary_shallower);
+    assert(0 < offset < shallower.len());
+    assert(v[back].callers == v[call].callers);
+    assert(shallower[offset]);
+    assert forall |j: int| 0 <= j < offset implies !(#[trigger] shallower[j]) by {
+        ordinary_short_ones_waiting(fs,bytes,v,call,call+1+j,back-1);
+    }
+    shallower.index_of_first_ensures(true);
+    assert(shallower.index_of_first(true) is Some);
+    let k = shallower.index_of_first(true).unwrap();
+    assert(k == offset) by {
+        if k < offset { assert(!shallower[k]); }
+        if k > offset { assert(!shallower[offset]); }
+    };
+    ordinary_proper_scalar_run(fs,bytes,path,back,limit,id,pc+8,pc+9);
+    assert(ordinary_proper_scalar_edge(fs,v,back,id,pc+8,pc+8));
+    let next = back+1;
+    let at = Seq::new((pc+10) as nat, |p: int| {
+        if pc <= p <= pc+7 {v[first+p-pc]}
+        else if pc+8 <= p <= pc+9 {v[back+p-(pc+8)]}
+        else {a}
+    });
+    let code = SumPart {at, ready: Seq::new((pc+10) as nat, |p: int| at[p].active.vm)};
+    reveal(SumPart::edge);
+    reveal(SumPart::steps);
+    assert forall |p: int| pc <= p < pc+7 implies #[trigger] code.edge(fs,id,p) by {
+        assert(ordinary_proper_scalar_edge(fs,v,first,id,pc,p));
+        assert(at[p] == v[first+p-pc] && at[p+1] == v[first+p-pc+1]);
+    }
+    (next,back,code,child)
+}
+
+/// Copy just the scalar edges selected by the observed code.
+#[verifier::spinoff_prover]
+proof fn ordinary_short_ones_copy_steps(fs: Seq<Function>, id: usize, from: SumPart, to: SumPart,
+    lo: int, hi: int)
+    requires from.steps(fs,id,lo,hi), 0 <= lo <= hi < to.at.len(), hi <= to.ready.len(),
+        forall |pc: int| lo <= pc <= hi ==> (#[trigger] to.at[pc]) == from.at[pc],
+        forall |pc: int| lo <= pc < hi ==> (#[trigger] to.ready[pc]) == from.ready[pc],
+    ensures to.steps(fs,id,lo,hi),
+{
+    reveal(SumPart::steps);
+    reveal(SumPart::edge);
+    assert forall |pc: int| lo <= pc < hi implies #[trigger] to.edge(fs,id,pc) by {
+        assert(from.edge(fs,id,pc));
+        assert(to.at[pc] == from.at[pc] && to.at[pc+1] == from.at[pc+1]);
+        assert(to.ready[pc] == from.ready[pc]);
+    }
+}
+
+// The conditional body has four scalar edges. Its End edge is in ordinary_short_flag.
+proof fn ordinary_short_ones_flag_heap(fs: Seq<Function>, v: Seq<RowPoint>,
+    first: int, next: int, id: usize, pc: int)
+    requires 0 <= first < next < v.len(),
+        string_dispatch(fs,id,v[first],v[first+1]),
+        ({
+            let take = v[first].active.vm.stack.last().value != 0;
+            &&& next == first + if take {6int} else {1int}
+            &&& take ==> {
+                &&& forall |p: int| pc+1 <= p < pc+5 ==>
+                    #[trigger] ordinary_proper_scalar_edge(fs,v,first+1,id,pc+1,p)
+                &&& string_dispatch(fs,id,v[first+5],v[next])
+            }
+        }),
+    ensures v[next].heaps == v[first].heaps,
+{
+    if v[first].active.vm.stack.last().value != 0 {
+        assert(ordinary_proper_scalar_edge(fs,v,first+1,id,pc+1,pc+1));
+        assert(ordinary_proper_scalar_edge(fs,v,first+1,id,pc+1,pc+2));
+        assert(ordinary_proper_scalar_edge(fs,v,first+1,id,pc+1,pc+3));
+        assert(ordinary_proper_scalar_edge(fs,v,first+1,id,pc+1,pc+4));
+    }
+}
+
+/// Materialize the original guard/endpoint certificate on this slot visit.
+spec fn ordinary_short_ones_finish_path_steps(fs: Seq<Function>, id: usize, round: TrialDispatch,
+    code: SumPart) -> bool {
+    &&& code.steps(fs,id,365,372) && ordinary_short_early_flag_steps(fs,id,code,372)
+    &&& code.steps(fs,id,378,383) && ordinary_short_early_flag_steps(fs,id,code,383)
+    &&& string_local(fs,id,code.at[389],round.exit)
+}
+
+/// Project one of the endpoint branch's two final conditional writes.
+#[verifier::spinoff_prover]
+proof fn ordinary_short_ones_finish_flag(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, lo: int, cond: int, hi: int)
+    -> (out: (int, SumPart))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        0 <= first <= limit < path.v.len(),
+        id < fs.len(), 0 <= lo < cond && hi == cond+6 && hi < fs[id as int].code@.len(),
+        fs[id as int].code@[cond].kind == If(hi as usize) && fs[id as int].code@[hi-1].kind == End(None),
+        forall |pc: int| lo <= pc < cond || cond < pc < hi-1 ==> {
+            let op = (#[trigger] fs[id as int].code@[pc]).kind;
+            matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+        },
+        path.v[first].active.id == id && path.v[first].active.vm.frame.pc == lo,
+        matches!(path.v.index(limit).active.kind(fs), Return | Finish),
+    ensures ({
+        let (next, code) = out;
+        let v = path.v;
+        &&& first < next <= limit && code.at.len() == hi+1
+        &&& code.ready == Seq::new((hi+1) as nat, |pc: int| code.at[pc].active.vm)
+        &&& code.at[lo] == v[first] && code.at[hi] == v[next]
+        &&& code.steps(fs,id,lo,cond) && ordinary_short_early_flag_steps(fs,id,code,cond)
+        &&& v[next].active.id == id && v[next].active.vm.frame.pc == hi
+        &&& v[next].callers == v[first].callers && v[next].heaps == v[first].heaps
+    }),
+{
+    let v = path.v;
+    let a = v[first];
+    ordinary_proper_scalar_run(fs,bytes,path,first,limit,id,lo,cond);
+    let check = first+cond-lo;
+    let take = v[check].active.vm.stack.last().value != 0;
+    let next = ordinary_short_flag(fs,bytes,path,check,limit,id,cond);
+    ordinary_short_ones_flag_heap(fs,v,check,next,id,cond);
+    let at = Seq::new((hi+1) as nat, |pc: int| {
+        if lo <= pc <= cond {v[first+pc-lo]}
+        else if take && cond < pc < hi {v[check+pc-cond]}
+        else if pc == hi {v[next]}
+        else {a}
+    });
+    let code = SumPart {at, ready: Seq::new((hi+1) as nat, |pc: int| at[pc].active.vm)};
+    reveal(SumPart::steps);
+    reveal(SumPart::edge);
+    assert forall |pc: int| lo <= pc < cond || take && cond < pc < hi-1
+        implies #[trigger] code.edge(fs,id,pc) by {
+        if pc < cond { assert(ordinary_proper_scalar_edge(fs,v,first,id,lo,pc)); }
+        else { assert(ordinary_proper_scalar_edge(fs,v,check+1,id,cond+1,pc)); }
+    }
+    assert(ordinary_short_early_flag_steps(fs,id,code,cond));
+    (next,code)
+}
+
+/// The endpoint branch's final two conditional writes and actual return.
+#[verifier::spinoff_prover]
+proof fn ordinary_short_ones_finish_path(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    round: TrialDispatch, visit: ShortTrialVisit, root: int, first: int, finish: int,
+    id: usize, neg: usize, used: usize) -> (code: SumPart)
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        slots_ones_code(fs,id,neg,used), visit.on_path(fs,path.v,root,finish,round),
+        visit.call+1 <= first < visit.back,
+        path.v[first].active.id == id && path.v[first].active.vm.frame.pc == 365,
+        path.v[first].callers == round.entered.callers,
+    ensures
+        code.at.len() == 502 && code.ready == Seq::new(502, |pc: int| code.at[pc].active.vm),
+        code.at[365] == path.v[first] && code.at[390] == round.exit,
+        round.exit.active.id == id && round.exit.active.vm.frame.pc == 390,
+        round.exit.callers == path.v[first].callers && round.exit.heaps == path.v[first].heaps,
+        ordinary_short_ones_finish_path_steps(fs,id,round,code),
+{
+    ordinary_short_ones_code(fs,id,neg,used);
+    let v = path.v;
+    let a = v[first];
+    let limit = visit.back-1;
+    RowTrace::ordinary_first_shallow(fs,bytes,v,visit.call+1);
+    let (q378, head) = ordinary_short_ones_finish_flag(fs,bytes,path,first,limit,id,365,372,378);
+    let (q389, tail) = ordinary_short_ones_finish_flag(fs,bytes,path,q378,limit,id,378,383,389);
+    ordinary_proper_scalar_run(fs,bytes,path,q389,limit,id,389,390);
+    assert(ordinary_proper_scalar_edge(fs,v,q389,id,389,389));
+    let exit = q389+1;
+    assert(v[exit].active.kind(fs) == Return && v[exit].callers == a.callers);
+    if exit < limit {
+        assert(v[exit].callers.len() == round.entered.callers.len());
+        assert(false);
+    }
+    let at = Seq::new(502, |pc: int| {
+        if 365 <= pc <= 378 {head.at[pc]}
+        else if 379 <= pc <= 389 {tail.at[pc]}
+        else if pc == 390 {v[exit]}
+        else {a}
+    });
+    let code = SumPart {at, ready: Seq::new(502, |pc: int| at[pc].active.vm)};
+    assert forall |pc: int| 365 <= pc <= 378 implies (#[trigger] at[pc]) == head.at[pc] by {}
+    assert forall |pc: int| 378 <= pc <= 389 implies (#[trigger] at[pc]) == tail.at[pc] by {}
+    assert forall |pc: int| 365 <= pc < 378 implies (#[trigger] code.ready[pc]) == head.ready[pc] by {}
+    assert forall |pc: int| 378 <= pc < 389 implies (#[trigger] code.ready[pc]) == tail.ready[pc] by {}
+    ordinary_short_ones_copy_steps(fs,id,head,code,365,372);
+    if head.trial_start_taken(372) { ordinary_short_ones_copy_steps(fs,id,head,code,373,377); }
+    ordinary_short_ones_copy_steps(fs,id,tail,code,378,383);
+    if tail.trial_start_taken(383) { ordinary_short_ones_copy_steps(fs,id,tail,code,384,388); }
+    assert(ordinary_short_ones_finish_path_steps(fs,id,round,code));
+    code
+}
+
+/// Assemble the visited endpoint blocks and final path into the existing certificate.
+#[verifier::spinoff_prover]
+proof fn ordinary_short_ones_complete(fs: Seq<Function>, round: TrialDispatch, id: usize, neg: usize, used: usize,
+    guard: SlotsOnesTrace, wide_code: SumPart, wide: UsedCall, one_code: SumPart, one: UsedCall, tail: SumPart)
+    -> (trace: SlotsOnesTrace)
+    requires guard.guard_steps(fs,id,neg) && guard.code.trial_start_taken(346),
+        guard.code.at.len() == 502 && guard.code.ready == Seq::new(502, |pc: int| guard.code.at[pc].active.vm),
+        wide_code.at.len() == 357 && wide_code.ready == Seq::new(357, |pc: int| wide_code.at[pc].active.vm),
+        one_code.at.len() == 366 && one_code.ready == Seq::new(366, |pc: int| one_code.at[pc].active.vm),
+        tail.at.len() == 502 && tail.ready == Seq::new(502, |pc: int| tail.at[pc].active.vm),
+        guard.code.at[347] == wide_code.at[347] && wide_code.at[356] == one_code.at[356]
+            && one_code.at[365] == tail.at[365],
+        wide_code.steps(fs,id,347,354), wide.caller == wide_code.at[354] && wide.steps(fs,used)
+            && wide.next == wide_code.at[355] && string_local(fs,id,wide_code.at[355],wide_code.at[356]),
+        one_code.steps(fs,id,356,363), one.caller == one_code.at[363] && one.steps(fs,used)
+            && one.next == one_code.at[364] && string_local(fs,id,one_code.at[364],one_code.at[365]),
+        ordinary_short_ones_finish_path_steps(fs,id,round,tail),
+    ensures
+        trace.steps(round,fs,id,neg,used) && trace.remaining(round,fs,id,neg),
+        trace.guard_steps(fs,id,neg) && trace.code.trial_start_taken(346),
+        trace.code.at[331] == guard.code.at[331] && trace.code.at[390] == tail.at[390],
+        trace.wide == wide && trace.one == one,
+{
+    let at = Seq::new(502, |pc: int| {
+        if pc < 347 {guard.code.at[pc]}
+        else if pc < 356 {wide_code.at[pc]}
+        else if pc < 365 {one_code.at[pc]}
+        else {tail.at[pc]}
+    });
+    let code = SumPart {at, ready: Seq::new(502, |pc: int| at[pc].active.vm)};
+    assert forall |pc: int| 347 <= pc <= 356 implies (#[trigger] at[pc]) == wide_code.at[pc] by {}
+    assert forall |pc: int| 356 <= pc <= 365 implies (#[trigger] at[pc]) == one_code.at[pc] by {}
+    assert forall |pc: int| 331 <= pc <= 347 implies (#[trigger] at[pc]) == guard.code.at[pc] by {}
+    assert forall |pc: int| 365 <= pc < 502 implies (#[trigger] at[pc]) == tail.at[pc] by {}
+    assert forall |pc: int| 347 <= pc < 354 implies (#[trigger] code.ready[pc]) == wide_code.ready[pc] by {}
+    assert forall |pc: int| 356 <= pc < 363 implies (#[trigger] code.ready[pc]) == one_code.ready[pc] by {}
+    assert forall |pc: int| 331 <= pc < 346 implies (#[trigger] code.ready[pc]) == guard.code.ready[pc] by {}
+    assert forall |pc: int| 365 <= pc < 502 implies (#[trigger] code.ready[pc]) == tail.ready[pc] by {}
+    ordinary_short_ones_copy_steps(fs,id,wide_code,code,347,354);
+    ordinary_short_ones_copy_steps(fs,id,one_code,code,356,363);
+    ordinary_short_ones_copy_steps(fs,id,guard.code,code,331,339);
+    ordinary_short_ones_copy_steps(fs,id,guard.code,code,340,344);
+    ordinary_short_ones_copy_steps(fs,id,guard.code,code,345,346);
+    ordinary_short_ones_copy_steps(fs,id,tail,code,365,372);
+    if tail.trial_start_taken(372) { ordinary_short_ones_copy_steps(fs,id,tail,code,373,377); }
+    ordinary_short_ones_copy_steps(fs,id,tail,code,378,383);
+    if tail.trial_start_taken(383) { ordinary_short_ones_copy_steps(fs,id,tail,code,384,388); }
+    let trace = SlotsOnesTrace {code,wide,one,..guard};
+    assert(trace.guard_steps(fs,id,neg) && trace.code.trial_start_taken(346));
+    assert(trace.endpoint_steps(fs,id,used,347,wide) && trace.endpoint_steps(fs,id,used,356,one));
+    assert(trace.finish_steps(round,fs,id));
+    reveal(SlotsOnesTrace::past_band);
+    reveal(SlotsOnesTrace::steps);
+    reveal(SlotsOnesTrace::remaining);
+    assert(trace.steps(round,fs,id,neg,used) && trace.remaining(round,fs,id,neg));
+    trace
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_short_ones_limit(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    round: TrialDispatch, visit: ShortTrialVisit, root: int, finish: int)
+    requires vm_prefix(fs,bytes,v), visit.on_path(fs,v,root,finish,round),
+    ensures ({
+        let limit = visit.back-1;
+        &&& v[limit].callers == round.entered.callers
+        &&& matches!(v.index(limit).active.kind(fs), Return | Finish)
+    }),
+{
+    let limit = visit.back-1;
+    let entry = visit.call+1;
+    RowTrace::ordinary_first_shallow(fs,bytes,v,entry);
+    let depth = round.entered.callers.len();
+    assert(v[limit].callers.len() == depth);
+    assert forall |j: int| entry <= j <= limit implies depth <= (#[trigger] v[j]).callers.len() by {}
+    RowTrace::ordinary_walk_saved_callers(fs,bytes,v,entry,limit,depth);
+    assert(v[limit].callers.take(depth as int) =~= v[limit].callers);
+    assert(round.entered.callers.take(depth as int) =~= round.entered.callers);
+}
+
+/// A false guard exposes the shifted entry at PC392. A true guard finishes
+/// the certificate at the selected slot's first Return, at PC390, and gives
+/// the two div_used resume indices in order.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_short_child_ones_trace(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    round: TrialDispatch, visit: ShortTrialVisit, root: int, first: int, finish: int,
+    id: usize, neg: usize, used: usize) -> (out: (int, SlotsOnesTrace, Option<(int, int)>))
+    requires vm_prefix(fs,bytes,path.v), RowTrace::ordinary_edges(fs,bytes,path.v,path.seg),
+        slots_ones_code(fs,id,neg,used), visit.on_path(fs,path.v,root,finish,round),
+        visit.call+1 <= first < visit.back,
+        path.v[first].active.id == id && path.v[first].active.vm.frame.pc == 331,
+        path.v[first].active.slots.len() == 19,
+        path.v[first].callers == round.entered.callers,
+    ensures ({
+        let (next, trace, returns) = out;
+        let v = path.v;
+        let a = v[first];
+        &&& first < next < visit.back && trace.guard_steps(fs,id,neg) && trace.code.at[331] == a
+        &&& trace.code.trial_start_taken(346) == ones_guard(a.active.slots[13].value,a.active.slots[5].value)
+        &&& v[next].active.id == id && v[next].callers == a.callers && v[next].heaps == a.heaps
+        &&& if trace.code.trial_start_taken(346) {
+            &&& next == visit.back-1 && trace.code.at[390] == round.exit
+            &&& v[next].active.vm.frame.pc == 390 && v[next].active.kind(fs) == Return
+            &&& v[next].resume(fs,v[visit.back])
+            &&& trace.steps(round,fs,id,neg,used) && trace.remaining(round,fs,id,neg)
+            &&& returns is Some
+            &&& ({
+                let (wide_back, one_back) = returns.unwrap();
+                &&& first < wide_back < one_back < next
+                &&& trace.wide.next == v[wide_back] && trace.one.next == v[one_back]
+            })
+        } else {
+            &&& returns is None
+            &&& next == first+24 && trace.code.at[392] == v[next] && v[next].active.vm.frame.pc == 392
+        }
+    }),
+{
+    let v = path.v;
+    let a = v[first];
+    let limit = visit.back-1;
+    ordinary_short_ones_limit(fs,bytes,v,round,visit,root,finish);
+    let (target, guard) = ordinary_short_ones_guard(fs,bytes,path,first,limit,id,neg,used);
+    if !guard.code.trial_start_taken(346) { return (target,guard,None); }
+
+    let (q356, wide_back, wide_code, wide) =
+        ordinary_short_ones_endpoint(fs,bytes,path,target,limit,id,neg,used,347);
+    let (q365, one_back, one_code, one) =
+        ordinary_short_ones_endpoint(fs,bytes,path,q356,limit,id,neg,used,356);
+    let tail = ordinary_short_ones_finish_path(fs,bytes,path,round,visit,root,q365,finish,id,neg,used);
+    let trace = ordinary_short_ones_complete(fs,round,id,neg,used,guard,wide_code,wide,one_code,one,tail);
+    (limit,trace,Some((wide_back,one_back)))
+}
+
+/// Discharge the early/late SumPart continuation with the existing consumer.
+/// The caller binds prefix.at[331] to the same snapshot passed to the proof.
+pub(super) proof fn ordinary_short_ones_join(fs: Seq<Function>, round: TrialDispatch,
+    id: usize, neg: usize, used: usize, prefix: SumPart, trace: SlotsOnesTrace)
+    requires trace.code.at[331] == prefix.at[331],
+        trace.steps(round,fs,id,neg,used), trace.remaining(round,fs,id,neg),
+    ensures prefix.short_remaining(round,fs,id,neg,used),
+{
+    reveal(SumPart::short_remaining);
+    if !prefix.trial_start_taken(327) {
+        assert(exists |t: SlotsOnesTrace| #[trigger] t.steps(round,fs,id,neg,used)
+            && t.code.at[331] == prefix.at[331] && t.remaining(round,fs,id,neg)) by {
+            assert(trace.steps(round,fs,id,neg,used));
+        }
+    }
+}
+
 /// Read every short scan round and the final output from the same path.
 /// Each continuing round starts the recursion at its actual PC132 edge.
 #[verifier::spinoff_prover]
