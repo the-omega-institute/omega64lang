@@ -5039,6 +5039,7 @@ pub(crate) proof fn ordinary_field_append_path(
         &&& b == (ModeMachine { vm: b.vm, heap: next_heap, ..a })
         &&& b.vm.frame == (crate::control::ReplayFrame { pc: 74, ..a.vm.frame })
         &&& b.vm.stack.len() == 0 && b.vm.fuel == fuel
+        &&& extended.v.last().heaps.last().used() <= path.v.last().heaps.last().used() + 1
         &&& extended.seg.last() == a.segment
     }),
 {
