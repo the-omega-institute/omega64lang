@@ -80770,6 +80770,7 @@ pub(crate) use mode_launch::{
     ordinary_parse_index_call, ordinary_parse_guard_code, ordinary_parse_guard_head,
     ordinary_parse_guard_test, ordinary_parse_guard_path,
     ordinary_parse_count_code, ordinary_parse_count_turns, ordinary_parse_count_path, ordinary_parse_path_heap,
+    ordinary_parse_line_enter,
 };
 #[cfg(verus_keep_ghost)]
 pub(crate) use replay_link::{ModeAnswer, ModeMachine};

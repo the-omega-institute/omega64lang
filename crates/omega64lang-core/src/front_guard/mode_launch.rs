@@ -4406,6 +4406,71 @@ pub(crate) proof fn ordinary_parse_count_path(
     out
 }
 
+// The original callee receives the two paid argument pops.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_parse_line_enter(
+    fs: Seq<Function>, bytes: Seq<u8>, parse: usize, line: usize, fields: usize, row: usize,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath,
+    entered: (Seq<u64>, u64), slots: Seq<u64>,
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires field_sites(fs, parse, line, fields, row), valid_program(fs, PRIMITIVES@),
+        fs[parse as int].code@.len() <= usize::MAX,
+        w.len() == 143 && o.len() == 142 && ordinary_after_second_mode(fs, bytes, w, o, 5, 142),
+        path.v.len() == 143 && mode_zero_parse_prefix(fs, bytes, w, path),
+        RowTrace::ordinary_shallower(path.v, 122).index_of_first(true) == Some(2),
+        RowTrace::ordinary_shallower(path.v, 131).index_of_first(true) == Some(4),
+        ({
+            let a = w[142];
+            &&& a.id == parse && a.vm.frame == (crate::control::ReplayFrame { pc: 19, base: 0, depth: 3 })
+            &&& values(a.vm.stack) == seq![1u64, 0] && a.vm.stack.len() == 2
+            &&& a.vm.fuel == 499999768 && entered.0.len() == 0 && entered.1 == 499999766
+            &&& slots == values(a.vm.stack)
+        }),
+    ensures ({
+        let (turns, answers, extended) = out;
+        let a = w[142];
+        let b = turns[143];
+        let v = extended.v;
+        &&& turns.len() == 144 && answers.len() == 143 && turns.take(143) == w && answers.take(142) == o
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, 143)
+        &&& mode_zero_parse_prefix(fs, bytes, turns, extended) && RowTrace::ordinary_prefix(fs, bytes, v)
+        &&& extended.start == path.start && extended.budget == path.budget
+        &&& v.len() == 144 && extended.seg.len() == 144
+        &&& v.take(143) == path.v && extended.seg.take(143) == path.seg
+        &&& b.id == line && b.vm.frame == (crate::control::ReplayFrame { pc: 0, base: 0, depth: 4 })
+        &&& values(b.vm.stack) == entered.0 && b.vm.fuel == entered.1
+        &&& b.slots == a.vm.stack && b.callers == a.callers.push(Waiting { id: parse, vm: a.vm, slots: a.slots })
+        &&& b.heap == a.heap && b.segment == a.segment && b.files == a.files
+        &&& v[142].call(fs, v[143]) && v[143].heaps == v[142].heaps
+        &&& v[143] == b.launch_point(v[143].heaps) && extended.seg[143] == b.segment
+        &&& RowTrace::ordinary_shallower(v, 122).index_of_first(true) == Some(2)
+        &&& RowTrace::ordinary_shallower(v, 131).index_of_first(true) == Some(4)
+    }),
+{
+    ordinary_parse_count_code(fs, parse, line, fields, row);
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    let a = w[142];
+    let heaps = path.v.last().heaps;
+    let f = fs[line as int];
+    assert(slots =~= crate::procedure_render::entry_slots(f, values(a.vm.stack), 2));
+    let (b, rowpoint) = ordinary_launch_tail_call(fs, bytes, a, heaps, line, entered.1 as usize, slots);
+    let (turns, answers) = ordinary_launch_tail_extend(fs, bytes, w, o, b);
+    assert(turns.take(143) =~= w && answers.take(142) =~= o);
+    assert(values(b.vm.stack) =~= entered.0 && b.slots =~= a.vm.stack);
+    ordinary_parse_keep_prefix(fs, bytes, turns, path);
+    ordinary_parse_turn_at(fs, bytes, turns, answers, 142, 143);
+    reveal(projected_launch);
+    let (v, seg) = mode_zero_parse_project_edge(fs, bytes, turns, answers, path.v, path.seg);
+    let extended = DrivePath { v, seg, ..path };
+    ordinary_parse_guard_edge(fs, bytes, v, 142);
+    ordinary_parse_guard_heap_step(fs, bytes, v[142], v[143]);
+    assert(v[142] == a.launch_point(heaps) && v[143] == rowpoint);
+    assert(mode_zero_parse_prefix(fs, bytes, turns, extended));
+    keep_first_return(path.v, v, 122, 124);
+    keep_first_return(path.v, v, 131, 135);
+    (turns, answers, extended)
+}
+
 // A witnessed shallower point makes the index used by ParseLineCalls::at
 // defined. The recorded index then identifies the first such point.
 proof fn observed_first_return(v: Seq<RowPoint>, entry: int, back: int)
