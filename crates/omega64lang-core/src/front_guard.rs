@@ -45829,9 +45829,7 @@ impl RowTrace {
         }
     }
 
-    // Entering parse consumed the two argument transfers. Even if a
-    // different call reaches the same PC it cannot push the old frame:
-    // the saved frame carries its original (strictly larger) fuel.
+    // Every VM edge spends a nonnegative amount of fuel.
     #[verifier::spinoff_prover]
     proof fn ordinary_parse_fuel(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,start:int,k:int)
         requires vm_prefix(fs,bytes,v), 0 <= start <= k < v.len(),
@@ -45843,6 +45841,75 @@ impl RowTrace {
             vm_project(fs,bytes,v,(k-1) as nat);
             vm_project(fs,bytes,v,k as nat);
             assert(vm_spent(fs,v,k as nat) == vm_spent(fs,v,(k-1) as nat)+v[k-1].active.vm_ticks(fs));
+        }
+    }
+
+    // After the first charged edge, a new call cannot push the old
+    // frame because that frame still carries its original fuel.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_call_wait_at(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
+        call:int,first:int,k:int,end:int)
+        requires vm_prefix(fs,bytes,v), 0 <= call < first <= k <= end < v.len(),
+            v[first].active.vm.fuel < v[call].active.vm.fuel,
+            v[end].callers == v[call].callers.push(v[call].active),
+        ensures ({
+            let d = v[call].callers.len() as int;
+            let a = v[k];
+            &&& d < v[k].callers.len() && v[k].callers[d] == v[call].active
+            &&& k < end && v[k].callers.len() == d+1 ==>
+                !matches!(a.active.kind(fs),Kind::Return | Kind::Finish)
+        }),
+        decreases end-k,
+    {
+        let d = v[call].callers.len() as int;
+        if k < end {
+            Self::ordinary_call_wait_at(fs,bytes,v,call,first,k+1,end);
+            Self::launch_vm_step(fs,bytes,v,k);
+            let a = v[k];
+            let b = v[k+1];
+            if a.call(fs,b) && a.callers.len() == d {
+                Self::ordinary_parse_fuel(fs,bytes,v,first,k);
+                assert(b.callers[d] == a.active);
+                assert(false);
+            }
+            assert(d < a.callers.len());
+            assert(a.callers[d] == b.callers[d]);
+        }
+    }
+
+    // An argument transfer charges the call edge itself. For an empty
+    // argument list, prove the waiting prefix separately up to the first
+    // charged edge and use the same backwards argument from that point.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_call_wait(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
+        call:int,first:int,end:int)
+        requires vm_prefix(fs,bytes,v), 0 <= call < first <= end < v.len(),
+            v[call].call(fs,v[call+1]), v[first-1].active.vm_ticks(fs) > 0,
+            v[end].callers == v[call].callers.push(v[call].active),
+            forall |j:int| call+1 <= j < first ==> ({
+                let d = v[call].callers.len() as int;
+                let pending = (#[trigger] v[j]).callers;
+                d < pending.len() && pending[d] == v[call].active
+            }),
+        ensures forall |j:int| call+1 <= j <= end ==> ({
+            let d = v[call].callers.len() as int;
+            let pending = (#[trigger] v[j]).callers;
+            d < pending.len() && pending[d] == v[call].active
+        }),
+    {
+        Self::ordinary_parse_fuel(fs,bytes,v,call,first-1);
+        vm_project(fs,bytes,v,(first-1) as nat);
+        vm_project(fs,bytes,v,first as nat);
+        assert(vm_spent(fs,v,first as nat) == vm_spent(fs,v,(first-1) as nat)+v[first-1].active.vm_ticks(fs));
+        assert(v[first].active.vm.fuel < v[call].active.vm.fuel);
+        assert forall |j:int| call+1 <= j <= end implies ({
+            let d = v[call].callers.len() as int;
+            let pending = (#[trigger] v[j]).callers;
+            d < pending.len() && pending[d] == v[call].active
+        }) by {
+            if first <= j {
+                Self::ordinary_call_wait_at(fs,bytes,v,call,first,j,end);
+            }
         }
     }
 
@@ -45858,22 +45925,8 @@ impl RowTrace {
             &&& k < end && v[k].callers.len() == d+1 ==>
                 !matches!(a.active.kind(fs),Kind::Return | Kind::Finish)
         }),
-        decreases end-k,
     {
-        let d = v[118].callers.len() as int;
-        if k < end {
-            Self::ordinary_parse_wait(fs,bytes,v,k+1,end);
-            Self::launch_vm_step(fs,bytes,v,k);
-            let a = v[k];
-            let b = v[k+1];
-            if a.call(fs,b) && a.callers.len() == d {
-                Self::ordinary_parse_fuel(fs,bytes,v,120,k);
-                assert(b.callers[d] == a.active);
-                assert(false);
-            }
-            assert(d < a.callers.len());
-            assert(a.callers[d] == b.callers[d]);
-        }
+        Self::ordinary_call_wait_at(fs,bytes,v,118,120,k,end);
     }
 }
 
@@ -85642,6 +85695,15 @@ pub struct FieldRound {
 }
 
 impl FieldTrace {
+    spec fn word_debit(c: int, q: int, r: int, lf: int, n: nat) -> int {
+        83*(q-c) + 75 + 3 + 86*(r-q) + (if r == lf { 7int } else { 78 })
+            + 17 + (if n == 4 { 10int } else { 11 })
+    }
+
+    spec fn tail_debit(c: int, q: int, lf: int) -> int {
+        83*(q-c) + (if q == lf { 7int } else { 26 })
+    }
+
     spec fn word_ticks(self, p: int, n: nat) -> int
         decreases n,
     {
@@ -85649,8 +85711,7 @@ impl FieldTrace {
             let cursor = cursor_at(p, self.log, (n-1) as nat);
             let lo = self.log[n-1][6] as int;
             let hi = self.log[n-1][1] as int;
-            self.word_ticks(p, (n-1) as nat) + 83*(lo-cursor) + 75 + 3 + 86*(hi-lo)
-                + (if hi == self.stop { 7int } else { 78 }) + 17 + (if n == 5 { 10int } else { 11 })
+            self.word_ticks(p, (n-1) as nat) + Self::word_debit(cursor,lo,hi,self.stop as int,(n-1) as nat)
         }
     }
 
@@ -85658,8 +85719,88 @@ impl FieldTrace {
     pub closed spec fn field_ticks(self, p: int) -> int {
         let n = self.log.len();
         self.word_ticks(p,n) + if self.tail is Some {
-            83*(self.finish()-cursor_at(p,self.log,n)) + (if self.finish() == self.stop { 7int } else { 26 })
+            Self::tail_debit(cursor_at(p,self.log,n),self.finish(),self.stop as int)
         } else { 0int }
+    }
+
+    /// Ticks, cells and handles still needed after n committed ordinary fields.
+    pub(crate) closed spec fn ordinary_remaining(s: Seq<u8>, c: int, lf: int, n: nat) -> (int, int, int)
+        decreases 5-n,
+    {
+        if n >= 5 {
+            (0,0,0)
+        } else {
+            let (q,r) = field_at(s,c,stop(s,c,lf,Scan::Content),0);
+            if q == r {
+                (Self::tail_debit(c,q,lf),0,0)
+            } else {
+                let (ticks,cells,handles) = Self::ordinary_remaining(s,r,lf,n+1);
+                (Self::word_debit(c,q,r,lf,n)+ticks, r-q+1+cells, 1+handles)
+            }
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    pub(crate) proof fn ordinary_remaining_nonnegative(s: Seq<u8>, c: int, lf: int, n: nat)
+        requires 0 <= c <= lf <= s.len(), lf == line_limit(s,c), n <= 5,
+        ensures ({
+            let (ticks,cells,handles) = Self::ordinary_remaining(s,c,lf,n);
+            &&& 0 <= ticks && 0 <= handles <= 5-n && 0 <= cells <= lf-c+handles
+            &&& n == 5 ==> (ticks,cells,handles) == (0int,0int,0int)
+        }),
+        decreases 5-n,
+    {
+        reveal(FieldTrace::ordinary_remaining);
+        reveal(line_limit);
+        if n < 5 {
+            extent(s,c,lf,Scan::Content);
+            let end = stop(s,c,lf,Scan::Content);
+            let (q,r) = field_at(s,c,end,0);
+            scan_field(s,c,c,lf,end);
+            assert(c <= q <= r <= lf);
+            if q < r {
+                suffix_stop(s,c,r,s.len() as int,Scan::Line);
+                Self::ordinary_remaining_nonnegative(s,r,lf,n+1);
+            }
+        }
+    }
+
+    /// Debit the current round and pass the same balance to the next PC 3.
+    #[verifier::spinoff_prover]
+    pub(crate) proof fn ordinary_remaining_step(s: Seq<u8>, c: int, lf: int, n: nat, q: int, r: int)
+        requires
+            0 <= c <= lf <= s.len(), lf == line_limit(s,c), n < 5,
+            (q,r) == field_at(s,c,stop(s,c,lf,Scan::Content),0),
+        ensures ({
+            let balance = Self::ordinary_remaining(s,c,lf,n);
+            &&& c <= q <= r <= lf
+            &&& balance.0 >= 0 && balance.1 >= 0 && balance.2 >= 0
+            &&& if q == r {
+                &&& q == lf || (q < lf && s[q] == 35)
+                &&& balance == (83*(q-c) + (if q == lf { 7int } else { 26 }),0int,0int)
+            } else {
+                let suffix = Self::ordinary_remaining(s,r,lf,n+1);
+                &&& lf == line_limit(s,r) && stop(s,r,lf,Scan::Content) == stop(s,c,lf,Scan::Content)
+                &&& suffix.0 >= 0 && suffix.1 >= 0 && suffix.2 >= 0
+                &&& n == 4 ==> suffix == (0int,0int,0int)
+                &&& balance.0 == 83*(q-c)+75+3+86*(r-q)+(if r == lf { 7int } else { 78 })
+                    +17+(if n == 4 { 10int } else { 11 }) + suffix.0
+                &&& balance.1 == r-q+1+suffix.1 && balance.2 == 1+suffix.2
+            }
+        }),
+    {
+        reveal(FieldTrace::ordinary_remaining);
+        reveal(line_limit);
+        extent(s,c,lf,Scan::Content);
+        let end = stop(s,c,lf,Scan::Content);
+        scan_field(s,c,c,lf,end);
+        if q == r {
+            if q < lf { assert(s[q] == 35); }
+        } else {
+            suffix_stop(s,c,r,s.len() as int,Scan::Line);
+            suffix_stop(s,c,r,lf,Scan::Content);
+            Self::ordinary_remaining_nonnegative(s,r,lf,n+1);
+        }
     }
 }
 
@@ -86017,6 +86158,7 @@ impl FieldScan {
             &&& run.stop == line_limit(s,p) && lf == line_limit(s,c)
             &&& p <= c <= q <= r <= lf <= s.len()
             &&& q == leading_end(s,c) && (q,r) == field_at(s,p,stop(s,p,lf,Scan::Content),n)
+            &&& (q,r) == field_at(s,c,stop(s,c,lf,Scan::Content),0)
             &&& s.subrange(q,r) == source_field(s,p,n) && s.subrange(q,r) == source_field(s,c,0)
             &&& forall |i:int| c <= i < q ==> crate::business_input::continues(#[trigger] s[i],Scan::Blank)
             &&& q < lf ==> !crate::business_input::continues(s[q],Scan::Blank) && s[q] != 10
@@ -88196,7 +88338,7 @@ pub(crate) use mode_launch::{
     ordinary_fields_return_site, ordinary_observed_fields_path,
     ordinary_zero_fields_machine, ordinary_zero_fields_observation, ordinary_zero_fields_path,
     ordinary_nonempty_fields_machine, ordinary_nonempty_fields_steps, ordinary_fields_head_record, ordinary_nonempty_fields_path,
-    ordinary_fields_resume_start, ordinary_fields_resume_path,
+    ordinary_fields_resume_start, ordinary_fields_resume_wait, ordinary_fields_resume_path,
     ordinary_zero_fields_scan, ordinary_zero_fields_scan_at, ordinary_empty_skip_code, ordinary_parse_fields_gate_path,
     ordinary_parse_advance_code, ordinary_parse_advance_path,
     ordinary_repeat_guard_path,
