@@ -10485,9 +10485,12 @@ fn ordinary_first_row_capacity_model(
             let next = out.unwrap()@;
             let a = next.0.last();
             &&& ordinary_line_extends(start, next)
+            &&& next.0.len() == next.1.len()+1 && next.2.v.len() == next.0.len()
             &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, next.0, next.2)
             &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, next.0, next.1, 5, next.1.len() as int)
             &&& a.id == sites.row && a.vm.frame.pc == 12 && row_at.at[12].live
+            &&& a.vm.frame.base == 0 && a.vm.stack.len() == 0 && a.vm.fuel == final(h).fuel
+            &&& a.heap == start.0.last().heap
             &&& a.slots == start.0.last().slots && a.callers == start.0.last().callers
             &&& next.2.v.last().heaps == start.2.v.last().heaps && a.segment == *final(segment)
         }),
@@ -10501,6 +10504,86 @@ fn ordinary_first_row_capacity_model(
     let (_, Ghost(next)) = ordinary_row_limit_model(h, segment, length, compiler,
         Ghost(fs), Ghost(files), Ghost(row_at), Ghost(sites.row), Ghost(0nat), Ghost(start))?;
     Ok(Ghost(next))
+}
+
+// Read the operation field from the same table returned by fields_of.
+#[verifier::spinoff_prover]
+fn ordinary_first_row_operation_field(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, scan: OrdinaryRowScan,
+    compiler: &[u8], Ghost(input): Ghost<Seq<u8>>, Ghost(fs): Ghost<Seq<procedure::Function>>,
+    Ghost(files): Ghost<render::Output>, Ghost(parse_at): Ghost<render::Positions>, Ghost(row_at): Ghost<render::Positions>,
+    Ghost(sites): Ghost<OrdinaryParseSites>, Ghost(trace): Ghost<OrdinaryLineTrace>, Ghost(before): Ghost<H>,
+    Ghost(rows): Ghost<u64>, Ghost(locals): Ghost<Seq<u64>>,
+) -> (out: Result<(u64, Ghost<OrdinaryLineTrace>), crate::scalar_closure::SealFault>)
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        crate::front_guard::parse_write_code(fs, sites.row), procedure::valid_program(fs, procedure::PRIMITIVES@),
+        sites.row < fs.len(),
+        crate::front_guard::operation_site(fs[sites.row as int].code@),
+        fs[sites.row as int].code@.len() <= usize::MAX && row_at.located(fs, compiler@, sites.row, files),
+        0 < crate::front_guard::line_limit(input, 0) <= input.len() <= 524288,
+        before.fuel == 499999768 && before.heap@.len() == 44 && old(segment).shaped(),
+        121 <= trace.0.len() && trace.0.last().slots.len() == 8,
+        0 < rows < before.heap@.len() && before.heap@[rows as int]@.len() == 0,
+        locals == values(seq![trace.0.last().slots[2], trace.0.last().slots[1],
+            trace.0.last().slots[7], trace.0.last().slots[4]]), rows == trace.0.last().slots[2].value,
+        trace.0.last().slots[0] == expansion::lit(1) && trace.0.last().slots[3] == expansion::lit(0),
+        scan.1 > 0,
+        ordinary_nonempty_line_scan_result(fs, compiler@, parse_at, row_at, sites, input, trace,
+            expansion::lit(1), expansion::lit(0), locals, &before, old(h), old(segment), scan),
+    ensures out.is_ok() ==> ({
+        let (field, view) = out.unwrap();
+        let (w, o, path) = view@;
+        let a = w.last();
+        &&& ordinary_line_extends(scan.3@.0.0, view@)
+        &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+        &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+        &&& a.id == sites.row && a.vm.frame.pc == 17 && row_at.at[17].live
+        &&& a.vm.stack == seq![a.slots[2], a.slots[3], expansion::lit(field)]
+        &&& final(h).stack@ == values(a.vm.stack) && a.vm.fuel == final(h).fuel
+        &&& a.heap.words() == final(h).heap@ && a.heap.free() == final(h).memory
+        &&& a.segment == *final(segment) && final(h).heap@ == old(h).heap@
+        &&& final(h).fault == 0 && final(h).fuel + 15 == old(h).fuel
+        &&& crate::front_guard::token_bytes(&path.v.last().heaps.last(), field,
+            crate::front_guard::source_field(input, 0, 0nat))
+    }),
+{
+    reveal(ordinary_nonempty_line_scan_result);
+    let ghost table = scan.0;
+    let ghost ((start, _, run, _), _) = scan.3@;
+    let ghost field_bytes = crate::front_guard::source_field(input, 0, 0nat);
+    let ghost field_heap = run.heap.last();
+    let ghost initial = *h;
+    let ghost read_words = start.0.last().slots;
+    let (actual, _) = scan.2.unwrap();
+    let operands = [actual[2], actual[3], actual[0]];
+    proof {
+        let lf = crate::front_guard::line_limit(input, 0);
+        crate::front_guard::FieldTrace::ordinary_remaining_nonnegative(input, 0, lf, 0);
+        assert(initial.fuel >= 15);
+        let frame = values(trace.0.last().slots);
+        crate::front_guard::source_fields(fs, sites.parse, sites.line, sites.fields, sites.row,
+            frame, input, 0, 1, table.value, &trace.2.v.last().heaps.last(), run);
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, start.0, start.2);
+        assert(read_words[0] == table && 0 < field_heap.words()[table.value as int]@.len());
+        assert(operands@ =~= values(seq![read_words[2], read_words[3], read_words[0]]));
+        assert(crate::front_guard::token_bytes(&field_heap, field_heap.words()[table.value as int]@[0], field_bytes));
+    }
+    let Ghost(ready) = ordinary_first_row_capacity_model(h, segment, scan, compiler,
+        Ghost(input), Ghost(fs), Ghost(files), Ghost(parse_at), Ghost(row_at), Ghost(sites),
+        Ghost(trace), Ghost(before), Ghost(rows), Ghost(locals))?;
+    proof {
+        let a = ready.0.last();
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, ready.0, ready.2);
+        assert(a.slots == read_words && a.heap.words() == h.heap@);
+        assert(a.heap.free() == initial.memory && a.heap.free() == h.memory);
+        assert(ready.2.v.last().heaps.last() == field_heap);
+        assert(!crate::buffer_rules::is_stream_spec(0, table.value));
+        assert(crate::front_guard::ordinary_row_first_field_start(a, sites.row));
+    }
+    let (field, Ghost(selected)) = ordinary_row_first_field_model(h, operands, compiler, Ghost(fs),
+        Ghost(files), Ghost(row_at), Ghost(sites.row), Ghost(ready), Ghost(field_bytes));
+    proof { ordinary_line_chain(start, ready, selected); }
+    Ok((field, Ghost(selected)))
 }
 
 type NativeOrdinaryFirstLine = (crate::scalar_closure::ReplaySegment, ReplayWord, OrdinaryRowScan,
@@ -11290,6 +11373,7 @@ fn ordinary_row_limit_model(
             &&& full == (length == 45056) && full == (completed == 4096)
             &&& ordinary_line_extends(trace,view@)
             &&& turns.len() == trace.0.len()+4 && path.v.len() == turns.len() && path.seg.len() == turns.len()
+            &&& answers.len()+1 == turns.len()
             &&& crate::front_guard::ordinary_after_second_mode(fs,compiler@,turns,answers,5,answers.len() as int)
             &&& crate::front_guard::mode_zero_parse_prefix(fs,compiler@,turns,path)
             &&& b == (ModeMachine { vm: b.vm, segment: *final(segment), ..a })
