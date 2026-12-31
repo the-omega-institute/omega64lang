@@ -47900,6 +47900,31 @@ impl RowTrace {
     }
 
     // Control, including the taken branch, is read from the same edge.
+    proof fn ordinary_recover_control_edge(fs:Seq<Function>, bytes:Seq<u8>, v:Seq<RowPoint>,
+        i:int, last:int)
+        requires vm_prefix(fs,bytes,v), 0 <= i <= last < v.len(),
+            i < last || matches!(v.index(last).active.kind(fs),Kind::Finish | Kind::Return),
+            matches!(v.index(i).active.kind(fs),Kind::Loop | Kind::If(_) | Kind::Break(_) | Kind::End(_)),
+        ensures i < last, ({
+            let a = v[i];
+            let b = v[i+1];
+            &&& b.active.id == a.active.id && b.callers == a.callers
+            &&& b.heaps == a.heaps && b.active.slots == a.active.slots
+            &&& step_result::<()>(fs,a.active.id as int,a.active.vm,b.active.vm,
+                Ok(ReplayProgress::Moved))
+        }),
+    { Self::launch_vm_step(fs,bytes,v,i); }
+
+    proof fn ordinary_recover_local_edge(fs:Seq<Function>, bytes:Seq<u8>, v:Seq<RowPoint>, i:int, last:int)
+        requires vm_prefix(fs,bytes,v), 0 <= i <= last < v.len(),
+            i < last || matches!(v.index(last).active.kind(fs),Kind::Finish | Kind::Return),
+            v[i].active.kind(fs) is Local,
+        ensures i < last, string_local(fs,v[i].active.id,v[i],v[i+1]),
+    {
+        Self::launch_vm_step(fs,bytes,v,i);
+        v[i].launch_vm_data(fs,bytes,v[i+1]);
+    }
+
     proof fn parse_recover_line_control(fs:Seq<Function>, bytes:Seq<u8>, v:Seq<RowPoint>,
         i:int, last:int)
         requires vm_prefix(fs,bytes,v), 0 <= i <= last < v.len(),
@@ -47913,16 +47938,13 @@ impl RowTrace {
             &&& step_result::<()>(fs,a.active.id as int,a.active.vm,b.active.vm,
                 Ok(ReplayProgress::Moved))
         }),
-    { Self::launch_vm_step(fs,bytes,v,i); }
+    { Self::ordinary_recover_control_edge(fs,bytes,v,i,last); }
 
     proof fn parse_recover_line_local(fs:Seq<Function>, bytes:Seq<u8>, v:Seq<RowPoint>, i:int, last:int)
         requires vm_prefix(fs,bytes,v), 0 <= i <= last < v.len(),
             matches!(v.index(last).active.kind(fs),Kind::Finish | Kind::Return), v[i].active.kind(fs) is Local,
         ensures i < last, string_local(fs,v[i].active.id,v[i],v[i+1]),
-    {
-        Self::launch_vm_step(fs,bytes,v,i);
-        v[i].launch_vm_data(fs,bytes,v[i+1]);
-    }
+    { Self::ordinary_recover_local_edge(fs,bytes,v,i,last); }
 
     #[verifier::spinoff_prover]
     proof fn parse_recover_line_test(fs:Seq<Function>, bytes:Seq<u8>, v:Seq<RowPoint>,
@@ -83460,7 +83482,7 @@ impl FieldRead {
     proof fn recover_byte(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
         i: int, last: int, start: RowPoint, s: Seq<u8>) -> (at: Seq<ReplayState>)
         requires vm_prefix(fs, bytes, v), 0 <= i <= last < v.len(),
-            matches!(v.index(last).active.kind(fs), Kind::Return | Kind::Finish),
+            i+4 <= last || matches!(v.index(last).active.kind(fs), Kind::Return | Kind::Finish),
             scan_steps(fs, start.active.id), start.active.vm.frame.pc == 9,
             start == (RowPoint { heaps: start.heaps, ..v[i] }),
             start.heaps.len() > 0 && v[i].heaps.len() > 0,
@@ -83482,9 +83504,9 @@ impl FieldRead {
         let id = start.active.id;
         let l = start.active.slots;
         let h = start.heaps.last();
-        RowTrace::parse_recover_line_local(fs, bytes, v, i, last);
+        RowTrace::ordinary_recover_local_edge(fs, bytes, v, i, last);
         assert(v[i+1].active.vm.frame.pc == 10);
-        RowTrace::parse_recover_line_local(fs, bytes, v, i+1, last);
+        RowTrace::ordinary_recover_local_edge(fs, bytes, v, i+1, last);
         let a = v[i+2];
         let b = v[i+3];
         assert(a.active.vm.frame.pc == 11 && a.active.kind(fs) == Kind::Op(14));
@@ -83498,7 +83520,7 @@ impl FieldRead {
         a.launch_vm_buffer(fs, bytes, b, ready);
         assert(b.heaps == v[i].heaps.push(h));
         assert(b.active.vm.frame.pc == 12);
-        RowTrace::parse_recover_line_local(fs, bytes, v, i+3, last);
+        RowTrace::ordinary_recover_local_edge(fs, bytes, v, i+3, last);
         assert(v[i].vm_step(fs, bytes, v[i+1]));
         assert(v[i+1].vm_step(fs, bytes, a));
         assert(b.vm_step(fs, bytes, v[i+4]));
@@ -83517,7 +83539,7 @@ impl FieldRead {
         i: int, last: int, start: RowPoint, s: Seq<u8>) -> (read: FieldRead)
         requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
             0 <= i <= last < path.v.len(),
-            matches!(path.v.index(last).active.kind(fs), Kind::Return | Kind::Finish),
+            i+11 <= last || matches!(path.v.index(last).active.kind(fs), Kind::Return | Kind::Finish),
             scan_steps(fs, start.active.id), start.active.vm.frame.pc == 9,
             start == (RowPoint { heaps: start.heaps, ..path.v[i] }),
             path.v[i].heaps.len() > 0 && start.heaps.len() > 0,
@@ -83554,16 +83576,16 @@ impl FieldRead {
         let seg = path.seg;
         let id = start.active.id;
         let first = Self::recover_byte(fs, bytes, v, i, last, start, s);
-        RowTrace::parse_recover_line_local(fs, bytes, v, i+4, last);
+        RowTrace::ordinary_recover_local_edge(fs, bytes, v, i+4, last);
         assert(v[i+5].active.vm.frame.pc == 14);
-        RowTrace::parse_recover_line_local(fs, bytes, v, i+5, last);
+        RowTrace::ordinary_recover_local_edge(fs, bytes, v, i+5, last);
         assert(v[i+6].active.vm.frame.pc == 15 && v[i+6].active.kind(fs) == Kind::Op(10));
         assert(i+6 < last);
         RowTrace::launch_vm_step(fs, bytes, v, i+6);
         RowTrace::ordinary_operation_on(fs, bytes, v, seg, i+6);
         RowTrace::launch_vm_numeric(fs, bytes, v[i+6], v[i+7], 10);
         assert(v[i+7].active.vm.frame.pc == 16);
-        RowTrace::parse_recover_line_local(fs, bytes, v, i+7, last);
+        RowTrace::ordinary_recover_local_edge(fs, bytes, v, i+7, last);
         assert(v[i+8].active.vm.frame.pc == 17 && v[i+8].active.kind(fs) == Kind::Op(7));
         assert(i+8 < last);
         RowTrace::launch_vm_step(fs, bytes, v, i+8);
@@ -83571,7 +83593,7 @@ impl FieldRead {
         RowTrace::launch_vm_numeric(fs, bytes, v[i+8], v[i+9], 7);
         let test = v[i+9];
         assert(test.active.vm.frame.pc == 18);
-        RowTrace::parse_recover_line_control(fs, bytes, v, i+9, last);
+        RowTrace::ordinary_recover_control_edge(fs, bytes, v, i+9, last);
         assert(RowTrace::ordinary_operation(fs, bytes, test, v[i+10], seg[i+9], seg[i+10]));
         assert(test.record_step(fs, bytes, v[i+10], &seg[i+9], &seg[i+10]));
         test.record_move(fs, bytes, v[i+10], &seg[i+9], &seg[i+10]);
@@ -83580,7 +83602,7 @@ impl FieldRead {
         assert(v[i+10].active.vm.frame.pc == if taken { 19usize } else { 21usize });
         if taken {
             assert(v[i+10].active.vm.frame.pc == 19);
-            RowTrace::parse_recover_line_control(fs, bytes, v, i+10, last);
+            RowTrace::ordinary_recover_control_edge(fs, bytes, v, i+10, last);
             assert(v[i+10].vm_step(fs, bytes, v[i+11]));
         }
         let end = if taken { i+11 } else { i+10 };
@@ -83756,7 +83778,7 @@ impl FieldGuard {
         i: int, last: int, start: RowPoint) -> (guard: FieldGuard)
         requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
             0 <= i <= last < path.v.len(),
-            matches!(path.v.index(last).active.kind(fs), Kind::Return | Kind::Finish),
+            i+5 <= last || matches!(path.v.index(last).active.kind(fs), Kind::Return | Kind::Finish),
             scan_steps(fs, start.active.id), start.active.vm.frame.pc == 3,
             start.active.vm.frame.base == start.active.vm.stack.len(), start.active.slots.len() == 7,
             start == (RowPoint { heaps: start.heaps, ..path.v[i] }),
@@ -83787,9 +83809,9 @@ impl FieldGuard {
         let v = path.v;
         let seg = path.seg;
         let id = start.active.id;
-        RowTrace::parse_recover_line_local(fs, bytes, v, i, last);
+        RowTrace::ordinary_recover_local_edge(fs, bytes, v, i, last);
         assert(v[i+1].active.vm.frame.pc == 4);
-        RowTrace::parse_recover_line_local(fs, bytes, v, i+1, last);
+        RowTrace::ordinary_recover_local_edge(fs, bytes, v, i+1, last);
         assert(v[i+2].active.vm.frame.pc == 5);
         let a = v[i+2];
         let b = v[i+3];
@@ -83799,14 +83821,14 @@ impl FieldGuard {
         assert(record_result(Kind::Op(10), a.active.vm, b.active.vm, &seg[i+2], &seg[i+3]));
         RowTrace::launch_vm_numeric(fs, bytes, a, b, 10);
         assert(b.active.vm.frame.pc == 6);
-        RowTrace::parse_recover_line_control(fs, bytes, v, i+3, last);
+        RowTrace::ordinary_recover_control_edge(fs, bytes, v, i+3, last);
         assert(RowTrace::ordinary_operation(fs, bytes, b, v[i+4], seg[i+3], seg[i+4]));
         assert(b.record_step(fs, bytes, v[i+4], &seg[i+3], &seg[i+4]));
         b.record_move(fs, bytes, v[i+4], &seg[i+3], &seg[i+4]);
         let taken = b.active.vm.stack.last().value != 0;
         if taken {
             assert(v[i+4].active.vm.frame.pc == 7);
-            RowTrace::parse_recover_line_control(fs, bytes, v, i+4, last);
+            RowTrace::ordinary_recover_control_edge(fs, bytes, v, i+4, last);
         }
         let end = if taken { i+5 } else { i+4 };
         // The local/control projections retain the frame and heap. File
@@ -83979,6 +84001,61 @@ pub struct FieldLead {
 }
 
 impl FieldLead {
+    /// Connect the observed nonblank byte to a single outer visit.
+    #[verifier::spinoff_prover]
+    pub(super) proof fn ordinary_nonblank_visit(
+        fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath, i: int,
+        start: RowPoint, s: Seq<u8>, raw: FieldBlank,
+    ) -> (lead: FieldLead)
+        requires
+            vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+            0 <= i && i+37 < path.v.len(),
+            start == (RowPoint { heaps: start.heaps, ..path.v[i] }),
+            path.v[i].heaps.len() > 0 && start.heaps.last() == path.v[i].heaps.last(),
+            scan_steps(fs, start.active.id), table_sites(fs[start.active.id as int].code@),
+            start.active.vm.frame.pc == 3,
+            ({
+                let p = start.active.slots[1].value as int;
+                let lf = start.active.slots[2].value as int;
+                &&& Self::ready_mode(start, start.active.id, s, p, lf) && p < lf
+                &&& !(start.active.slots[3].value == 1 && s[p] == 35)
+            }),
+            raw.start == path.v[i+14] && raw.next == path.v[i+37],
+            raw.steps(fs, start.active.id), raw.next.active.vm.frame.pc == 33,
+        ensures
+            lead.steps(fs, start.active.id, start), lead.visits.len() == 1,
+            lead.heads == seq![start, RowPoint { heaps: start.heaps, ..path.v[i+37] }],
+            path.v[i+37].heaps == path.v[i].heaps.push(start.heaps.last()),
+            lead.heads.last().active.vm.fuel + 75 == start.active.vm.fuel,
+    {
+        let id = start.active.id;
+        let heaps = start.heaps;
+        let guard = FieldGuard::recover_outer(fs, bytes, path, i, i+37, start);
+        let read = FieldRead::recover_read(fs, bytes, path, i+4, i+37, guard.next, s);
+        let f = raw.prefix;
+        let prefix = FieldSpace {
+            call: RowPoint { heaps, ..f.call }, entered: RowPoint { heaps, ..f.entered },
+            exit: RowPoint { heaps, ..f.exit }, resumed: RowPoint { heaps, ..f.resumed }, ..f
+        };
+        let b = RowPoint { heaps, ..raw.next };
+        let blank = FieldBlank { start: read.next, prefix, next: b };
+        reveal(FieldBlank::steps);
+        reveal(FieldSpace::steps);
+        reveal(FieldSpace::piece);
+        assert(prefix.call.call(fs, prefix.entered) && prefix.exit.resume(fs, prefix.resumed));
+        assert(prefix.piece(fs, 0) && prefix.piece(fs, 3) && prefix.piece(fs, 7) && prefix.piece(fs, 11));
+        assert(prefix.steps(fs, id, read.next));
+        assert(blank.steps(fs, id));
+        let visit = FieldVisit { guard, read: Some(read), blank: Some(blank), skip: None };
+        reveal(FieldVisit::steps);
+        assert(visit.steps(fs, id, start, b));
+        let lead = FieldLead { heads: seq![start, b], visits: seq![visit] };
+        reveal(FieldLead::steps);
+        assert(lead.visit(fs, id, 0));
+        visit.advance(fs, id, start, b, s);
+        lead
+    }
+
     // A comment at the current head is a complete one-visit lead.
     // The caller supplies the projected head, not a prebuilt visit.
     #[verifier::spinoff_prover]
@@ -84048,7 +84125,7 @@ impl FieldLead {
         Self::ready_mode(a,id,s,p,lf) && a.active.slots[3].value == 1
     }
 
-    pub(super) open spec fn ready_mode(a: RowPoint, id: usize, s: Seq<u8>, p: int, lf: int) -> bool {
+    pub(crate) open spec fn ready_mode(a: RowPoint, id: usize, s: Seq<u8>, p: int, lf: int) -> bool {
         &&& a.active.id == id && a.active.vm.frame.base == a.active.vm.stack.len()
         &&& a.heaps.len() > 0 && a.active.slots.len() == 7
         &&& token_bytes(&a.heaps.last(), a.active.slots[0].value, s)
@@ -87591,7 +87668,7 @@ pub(crate) use mode_launch::{
     ordinary_space_piece, ordinary_space_enter_path,
     ordinary_space_measured, ordinary_space_round_path, ordinary_space_visit_start,
     ordinary_space_prefix_state,
-    ordinary_field_space_path,
+    ordinary_field_space_path, ordinary_field_space_witness_sites, ordinary_outer_field_lead,
     ordinary_field_blank_code, ordinary_field_blank_record, ordinary_field_blank_path, ordinary_field_blank_edges, ordinary_field_blank_mask,
     ordinary_field_blank_prefix_at, ordinary_field_blank_prefix_record, ordinary_field_blank_prefix_edges,
     ordinary_field_inner_mask_code, ordinary_field_inner_mask_path,
