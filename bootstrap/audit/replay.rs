@@ -286,18 +286,21 @@ pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> 
     Ok(report(root, seal, fuel, observe))
 }
 
-// verus-boundary eec175c8cbb81f3ac8d70c33efb72a7b81696ea7d5a104daf1094462da15e427 传入原宿主投影准备并消费同次联合审计，按原优先次序报告核心、宿主和 run 末段拒绝。
+// verus-boundary 090bc2af83fbd563ab39e265228a63b9f9c78c8a4e9b2141dd088ba410b46a1f 传入原宿主投影并消费同次联合审计，按原优先次序报告核心、宿主和 run 末段拒绝。
 pub(super) fn audit(functions: &[Function], bytes: &[u8], rust: &[u8], split: usize, nodes: &[u8])
     -> Result<Run>
 {
     use omega64lang_core::procedure_render::{self, AuditError, RuntimeAuditError};
     let mut observe = RunObserver::default();
-    let error = match procedure_render::audit_with_runtime(
+    let error = match procedure_render::audit_with_runtime_projections(
         functions, bytes, super::ARTIFACT_LIMIT, rust, split, nodes, TICK_LIMIT, &mut observe,
-        super::prepare_runtime,
+        super::read_runtime_reference, super::approve_runtime_methods,
+        super::project_startup, super::project_runtime_run,
     ) {
         Ok((root, seal)) => return Ok(report(root, seal, TICK_LIMIT, observe)),
-        Err(RuntimeAuditError::Runtime(e)) => return Err(e),
+        Err(RuntimeAuditError::Runtime(e)) => {
+            return Err(super::runtime_preparation_error(&rust[..split], e));
+        },
         Err(RuntimeAuditError::Run(run, first)) => {
             return Err(super::runtime_run_error(&rust[..split], &run, first));
         },

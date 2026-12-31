@@ -10,7 +10,7 @@ use crate::audit_rules::word_result;
 use crate::control::{Fault,ReplayWord,values};
 use crate::buffer_rules::{ReplayHeap,HeapFault};
 use crate::procedure::{self,Kind,buffer_step,BufferFault,DataFault};
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 use vstd::prelude::*;
 
 #[path = "save.rs"]
@@ -662,23 +662,186 @@ pub(super) proof fn indexed_first_mode(fs: Seq<Function>, bytes: Seq<u8>, files:
     (v, w, o, states)
 }
 
+// Four sections compared by the original preparation on one prefix.
+pub(super) open spec fn ordinary_runtime_ranges(
+    prefix: Seq<u8>, run: render::RuntimeRun, marks: Seq<crate::audit_rules::RuntimeMark>,
+    publication: Seq<u8>,
+) -> Seq<(int, int)> {
+    let end = crate::audit_rules::runtime_method_boundary(prefix, marks, 14);
+    let binary = crate::audit_rules::runtime_method_boundary(prefix, marks, 12);
+    let op = crate::audit_rules::runtime_method_boundary(prefix, marks, 13);
+    seq![
+        (crate::audit_rules::runtime_method_boundary(prefix, marks, 0),
+            crate::audit_rules::runtime_method_boundary(prefix, marks, 1)),
+        (binary, op),
+        (op, end),
+        (end + publication.len(), run.start as int),
+    ]
+}
+
+pub(super) open spec fn ordinary_runtime_expected(methods: Seq<String>, launch: Seq<u8>)
+    -> Seq<Seq<u8>> {
+    seq![vstd::utf8::encode_utf8(methods[0]@), vstd::utf8::encode_utf8(methods[12]@),
+        vstd::utf8::encode_utf8(methods[13]@), launch]
+}
+
+pub(super) open spec fn ordinary_runtime_spans(
+    rust: Seq<u8>, split: usize, expected: Seq<Seq<u8>>, spans: Seq<(int, int)>,
+) -> bool {
+    &&& spans.len() == 4 && expected.len() == 4
+    &&& spans[0].1 <= spans[1].0
+    &&& spans[1].1 == spans[2].0
+    &&& spans[2].1 <= spans[3].0
+    &&& forall |i: int| 0 <= i < 4 ==> {
+        let (start, end) = #[trigger] spans[i];
+        0 <= start <= end <= split && rust.subrange(start, end) == expected[i]
+    }
+}
+
+#[verifier::prophetic]
+pub(super) open spec fn ordinary_projected_runtime<'a, E, A, P>(
+    rust: Seq<u8>, split: usize, approve: A, project: P,
+) -> bool
+where
+    A: FnOnce(&'a [u8], (usize, usize), &[crate::audit_rules::RuntimeMark])
+        -> Result<[String; 14], E>,
+    P: FnOnce() -> Result<(String, String), E>,
+{
+    let prefix = rust.take(split as int);
+    &&& split <= rust.len()
+    &&& exists |run: render::RuntimeRun, input: &'a [u8], reference: (usize, usize),
+        marks: &[crate::audit_rules::RuntimeMark], methods: [String; 14],
+        startup: (String, String)| {
+        let publication = vstd::utf8::encode_utf8(startup.0@);
+        let launch = vstd::utf8::encode_utf8(startup.1@);
+        &&& #[trigger] approve.ensures((input, reference, marks), Ok(methods))
+        &&& #[trigger] project.ensures((), Ok(startup))
+        &&& input@ == prefix && run.start <= split
+        &&& rust.subrange(run.start as int, split as int) == run.bytes@
+        &&& #[trigger] render::prepared_runtime_sections(prefix, run, marks@, methods@,
+            vstd::utf8::encode_utf8(startup.0@), vstd::utf8::encode_utf8(startup.1@))
+        &&& ordinary_runtime_spans(rust, split, ordinary_runtime_expected(methods@, launch),
+            ordinary_runtime_ranges(prefix, run, marks@, publication))
+    }
+}
+
+pub(super) proof fn ordinary_guard_method_order(
+    prefix: Seq<u8>, marks: Seq<crate::audit_rules::RuntimeMark>, methods: Seq<String>,
+    first: int, last: int,
+)
+    requires 0 <= first <= last <= 14,
+        forall |i: int| 0 <= i < 14 ==>
+            #[trigger] crate::audit_rules::runtime_method_matched(prefix, marks, methods, i),
+    ensures crate::audit_rules::runtime_method_boundary(prefix, marks, first)
+        <= crate::audit_rules::runtime_method_boundary(prefix, marks, last),
+    decreases last - first,
+{
+    if first < last {
+        ordinary_guard_method_order(prefix, marks, methods, first, last - 1);
+        assert(crate::audit_rules::runtime_method_matched(prefix, marks, methods, last - 1));
+    }
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_guard_runtime_spans<'a, E, A, P>(
+    rust: Seq<u8>, split: usize, approve: A, project: P,
+)
+where
+    A: FnOnce(&'a [u8], (usize, usize), &[crate::audit_rules::RuntimeMark])
+        -> Result<[String; 14], E>,
+    P: FnOnce() -> Result<(String, String), E>,
+    requires split <= rust.len(),
+        exists |run: render::RuntimeRun| #[trigger]
+            render::runtime_prepared(rust.take(split as int), run, approve, project)
+            && run.start <= split && rust.subrange(run.start as int, split as int) == run.bytes@,
+    ensures ordinary_projected_runtime(rust, split, approve, project),
+{
+    use crate::audit_rules::{runtime_method_matched, RuntimeMark};
+    use vstd::utf8::encode_utf8;
+
+    let prefix = rust.take(split as int);
+    let run = choose |run: render::RuntimeRun| #[trigger]
+        render::runtime_prepared(prefix, run, approve, project)
+        && run.start <= split && rust.subrange(run.start as int, split as int) == run.bytes@;
+    let (input, reference, marks, methods, startup) = choose |
+        input: &'a [u8], reference: (usize, usize), marks: &[RuntimeMark],
+        methods: [String; 14], startup: (String, String)|
+        #[trigger] approve.ensures((input, reference, marks), Ok(methods))
+        && #[trigger] project.ensures((), Ok(startup))
+        && input@ == prefix
+        && render::prepared_runtime_sections(prefix, run, marks@, methods@,
+            encode_utf8(startup.0@), encode_utf8(startup.1@));
+    let publication = encode_utf8(startup.0@);
+    let launch = encode_utf8(startup.1@);
+    let expected = ordinary_runtime_expected(methods@, launch);
+    let spans = ordinary_runtime_ranges(prefix, run, marks@, publication);
+    assert(runtime_method_matched(prefix, marks@, methods@, 0));
+    assert(runtime_method_matched(prefix, marks@, methods@, 12));
+    assert(runtime_method_matched(prefix, marks@, methods@, 13));
+    ordinary_guard_method_order(prefix, marks@, methods@, 1, 12);
+    assert forall |i: int| 0 <= i < 4 implies {
+        let (start, end) = #[trigger] spans[i];
+        0 <= start <= end <= split && rust.subrange(start, end) == expected[i]
+    } by {
+        let (start, end) = spans[i];
+        if i == 0 {
+            assert(spans[i] == spans[0]);
+        } else if i == 1 {
+            assert(spans[i] == spans[1]);
+        } else if i == 2 {
+            assert(spans[i] == spans[2]);
+        } else {
+            assert(spans[i] == spans[3]);
+        }
+        assert(prefix.subrange(start, end) =~= rust.subrange(start, end));
+    }
+    assert(ordinary_runtime_spans(rust, split, expected, spans));
+}
+
+pub(super) open spec fn ordinary_guard_eq_take(
+    before: relay::HStateProjection, compared: relay::HStateProjection,
+    taken: relay::HStateProjection, condition: u64,
+) -> bool {
+    &&& render::physical_binary(10, before.stack, before.fuel, compared.stack,
+        compared.fuel, compared.fault)
+    &&& before.fault == 0 && compared.fault == 0
+    &&& compared.stack.len() > 0 && compared.fuel > 0
+    &&& compared == (relay::HStateProjection { stack: compared.stack, fuel: compared.fuel, ..before })
+    &&& condition == compared.stack.last()
+    &&& taken == (relay::HStateProjection {
+        stack: compared.stack.drop_last(), fuel: (compared.fuel - 1) as u64, ..compared
+    })
+}
+
 // Execute the indexed ordinary guard on its loaded H. The same receiver
 // supplies both mode reads; the branch observes the result of the real take.
 #[verifier::spinoff_prover]
-pub(super) fn ordinary_guard_read(h: &mut H, Ghost(p): Ghost<Seq<relay::HStateProjection>>)
-    -> (out: Ghost<relay::HStateProjection>)
-    requires p.len() == 5, p[0] == relay::h_projection(old(h)),
+pub(super) fn ordinary_guard_read(
+    h: &mut H, Ghost(p): Ghost<Seq<relay::HStateProjection>>,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+) -> (out: Ghost<(relay::HStateProjection, u64)>)
+    requires ordinary_guard_at(site.0, site.1, site.2, site.3, site.4),
+        p.len() == 5, p[0] == relay::h_projection(old(h)),
         p[0].mode == 0, old(h).mode == 0, old(h).fault == 0,
         old(h).stack@.len() == 0, old(h).fuel == 499999997,
         p[1] == relay::read_mode_projection(p[0]),
         p[2] == (relay::HStateProjection { stack: seq![0u64, 3u64], fuel: 499999994, ..p[1] }),
         p[3] == (relay::HStateProjection { stack: seq![0u64], fuel: 499999990, ..p[1] }),
         p[4] == (relay::HStateProjection { stack: Seq::empty(), fuel: 499999989, ..p[1] }),
-    ensures out@ == relay::h_projection(final(h)),
-        out@ == relay::read_mode_projection(p[4]),
-        out@ == (relay::HStateProjection { stack: seq![0u64], fuel: 499999987, ..p[4] }),
+    ensures out@.0 == relay::h_projection(final(h)),
+        out@.0 == relay::read_mode_projection(p[4]),
+        out@.0 == (relay::HStateProjection { stack: seq![0u64], fuel: 499999987, ..p[4] }),
+        old(h).env(final(h)) && final(h).heap@ == old(h).heap@,
+        final(h).fault == 0 && final(h).stack@ == out@.0.stack && final(h).fuel == out@.0.fuel,
+        out@.1 == 0, ordinary_guard_eq_take(p[2], p[3], p[4], out@.1),
+        exists |before: H| #[trigger] relay::h_projection(&before) == p[4]
+            && before.fault == 0 && before.read_mode(final(h)),
 {
     let ghost entry = *h;
+    proof {
+        let (projected, _) = relay::read_mode_projection_result(&entry);
+        assert(projected == p[0] && p[0].fault == 0 && p[0].fuel == entry.fuel);
+    }
     h.op(27);
     proof {
         relay::read_mode_projection_agrees(&entry, h);
@@ -689,7 +852,7 @@ pub(super) fn ordinary_guard_read(h: &mut H, Ghost(p): Ghost<Seq<relay::HStatePr
     h.p(3);
     proof {
         relay::stack_fuel_only(&first, h);
-        assert(h.stack@ =~= seq![0u64, 3u64]);
+        assert(h.stack@ =~= p[2].stack && h.fuel == p[2].fuel);
         assert(relay::h_projection(h) == p[2]);
     }
     let ghost pushed = *h;
@@ -697,9 +860,14 @@ pub(super) fn ordinary_guard_read(h: &mut H, Ghost(p): Ghost<Seq<relay::HStatePr
     proof {
         crate::audit_rules::numeric_row(10);
         assert(h.fault == 0 && h.fuel == 499999990);
-        assert(h.stack@ =~= seq![0u64]);
+        assert(h.stack@ =~= p[3].stack);
+        assert(render::physical_binary(10, pushed.stack@, pushed.fuel, h.stack@, h.fuel, h.fault));
         relay::stack_fuel_only(&pushed, h);
         assert(relay::h_projection(h) == p[3]);
+        assert(pushed.stack@ == p[2].stack && pushed.fuel == p[2].fuel);
+        assert(h.stack@ == p[3].stack && h.fuel == p[3].fuel);
+        assert(p[3].fault == h.fault);
+        assert(render::physical_binary(10, p[2].stack, p[2].fuel, p[3].stack, p[3].fuel, p[3].fault));
     }
     let ghost compared = *h;
     let condition = h.take();
@@ -708,15 +876,17 @@ pub(super) fn ordinary_guard_read(h: &mut H, Ghost(p): Ghost<Seq<relay::HStatePr
         relay::stack_fuel_only(&compared, h);
         assert(h.stack@ =~= Seq::<u64>::empty());
         assert(relay::h_projection(h) == p[4]);
+        assert(ordinary_guard_eq_take(p[2], p[3], p[4], condition));
     }
     let ghost second = *h;
     h.op(27);
     proof {
+        assert(second.read_mode(h));
         relay::read_mode_projection_agrees(&second, h);
         assert(relay::h_projection(h) == relay::read_mode_projection(p[4]));
         assert(p[4].stack.push(p[4].mode) =~= seq![0u64]);
     }
-    Ghost(relay::h_projection(h))
+    Ghost((relay::h_projection(h), condition))
 }
 
 pub(super) open spec fn ordinary_guard_shape(fs: Seq<Function>, id: usize) -> bool {
@@ -729,11 +899,13 @@ pub(super) open spec fn ordinary_guard_shape(fs: Seq<Function>, id: usize) -> bo
     &&& code[8].kind == Kind::Op(27)
 }
 
-pub(super) open spec fn ordinary_guard_sites(fs: Seq<Function>, bytes: Seq<u8>,
-    files: Output, id: usize) -> bool {
-    exists |p: Positions| #[trigger] p.located(fs, bytes, id, files)
-        && p.at[1].live && p.at[2].live && p.at[3].live && p.at[8].live
-        && p.emit[1] && p.emit[2] && p.emit[3] && p.emit[8]
+pub(super) open spec fn ordinary_guard_at(fs: Seq<Function>, bytes: Seq<u8>,
+    files: Output, id: usize, p: Positions) -> bool {
+    p.located(fs, bytes, id, files)
+        && p.at[0].live && p.at[1].live && p.at[2].live && p.at[3].live && p.at[8].live
+        && p.emit[0] && p.emit[1] && p.emit[2] && p.emit[3] && p.emit[8]
+        && files.rust.subrange(p.at[0].out.rust.len() as int, p.at[1].out.rust.len() as int)
+            == b"h.op("@ + decimal(27) + b");\n"@
         && files.rust.subrange(p.at[1].out.rust.len() as int, p.at[2].out.rust.len() as int)
             == crate::control::local_statement(crate::control::Local::Push(3))
         && files.rust.subrange(p.at[2].out.rust.len() as int, p.at[3].out.rust.len() as int)
@@ -742,6 +914,567 @@ pub(super) open spec fn ordinary_guard_sites(fs: Seq<Function>, bytes: Seq<u8>,
             == b"if h.take()!=0{\n"@
         && files.rust.subrange(p.at[8].out.rust.len() as int, p.at[9].out.rust.len() as int)
             == b"h.op("@ + decimal(27) + b");\n"@
+}
+
+pub(super) open spec fn ordinary_guard_sites(fs: Seq<Function>, bytes: Seq<u8>,
+    files: Output, id: usize) -> bool {
+    exists |p: Positions| #[trigger] ordinary_guard_at(fs, bytes, files, id, p)
+}
+
+pub(super) open spec fn ordinary_second_guard_at(
+    fs: Seq<Function>, bytes: Seq<u8>, files: Output, id: usize, p: Positions,
+) -> bool {
+    &&& ordinary_guard_at(fs, bytes, files, id, p)
+    &&& p.at[9].live && p.at[10].live && p.at[11].live && p.at[18].live
+    &&& p.emit[9] && p.emit[10] && p.emit[11]
+    &&& files.rust.subrange(p.at[9].out.rust.len() as int, p.at[10].out.rust.len() as int)
+        == crate::control::local_statement(crate::control::Local::Push(2))
+    &&& files.rust.subrange(p.at[10].out.rust.len() as int, p.at[11].out.rust.len() as int)
+        == b"h.op("@ + decimal(10) + b");\n"@
+    &&& files.rust.subrange(p.at[11].out.rust.len() as int, p.at[12].out.rust.len() as int)
+        == b"if h.take()!=0{\n"@
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_second_guard_sites(
+    fs: Seq<Function>, bytes: Seq<u8>, files: Output, id: usize, p: Positions,
+)
+    requires ordinary_guard_at(fs, bytes, files, id, p), id < fs.len(),
+        procedure::valid_function(fs, PRIMITIVES@, id as int),
+        18 < fs[id as int].code@.len(),
+        fs[id as int].code@[8].kind == Kind::Op(27),
+        fs[id as int].code@[9].kind == Kind::Local(crate::control::Local::Push(2)),
+        fs[id as int].code@[10].kind == Kind::Op(10),
+        fs[id as int].code@[11].kind == Kind::If(18),
+    ensures ordinary_second_guard_at(fs, bytes, files, id, p),
+{
+    render::flow::follow(p, fs, bytes, files, id, 8, 9);
+    render::flow::follow(p, fs, bytes, files, id, 9, 10);
+    render::flow::follow(p, fs, bytes, files, id, 10, 11);
+    render::flow::follow(p, fs, bytes, files, id, 11, 18);
+    render::flow::emitted(p, fs, bytes, files, id, 9);
+    render::flow::emitted(p, fs, bytes, files, id, 10);
+    render::flow::emitted(p, fs, bytes, files, id, 11);
+    ordinary_guard_statement(p, fs, bytes, files, id, 9);
+    ordinary_guard_statement(p, fs, bytes, files, id, 10);
+    ordinary_guard_statement(p, fs, bytes, files, id, 11);
+    assert(ordinary_second_guard_at(fs, bytes, files, id, p));
+}
+
+// These are the three existing statements on the mode-0 receiver at PC9.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_second_guard_read(
+    h: &mut H,
+    Ghost(before): Ghost<relay::HStateProjection>,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+) -> (out: Ghost<(relay::HStateProjection, relay::HStateProjection, relay::HStateProjection)>)
+    requires ordinary_second_guard_at(site.0, site.1, site.2, site.3, site.4),
+        before == relay::h_projection(old(h)), before.fault == 0,
+        old(h).fault == 0, old(h).stack@ == seq![0u64], old(h).fuel == 499999987,
+    ensures
+        out@.0 == (relay::HStateProjection { stack: seq![0u64, 2u64], fuel: 499999986, ..before }),
+        out@.1 == (relay::HStateProjection { stack: seq![0u64], fuel: 499999982, ..before }),
+        out@.2 == (relay::HStateProjection { stack: Seq::empty(), fuel: 499999981, ..before }),
+        out@.2 == relay::h_projection(final(h)), final(h).fault == 0,
+        old(h).env(final(h)) && final(h).heap@ == old(h).heap@,
+        final(h).stack@ == out@.2.stack && final(h).fuel == out@.2.fuel,
+        ordinary_guard_eq_take(out@.0, out@.1, out@.2, 0),
+{
+    let ghost input = *h;
+    h.p(2);
+    let ghost pushed = *h;
+    let ghost a = relay::h_projection(&pushed);
+    proof {
+        relay::stack_fuel_only(&input, &pushed);
+        assert(pushed.stack@ =~= seq![0u64, 2u64]);
+        assert(a == (relay::HStateProjection { stack: pushed.stack@, fuel: pushed.fuel, ..before }));
+    }
+    h.op(10);
+    let ghost compared = *h;
+    let ghost b = relay::h_projection(&compared);
+    proof {
+        crate::audit_rules::numeric_row(10);
+        assert(compared.stack@ =~= seq![0u64]);
+        assert(render::physical_binary(10, pushed.stack@, pushed.fuel, compared.stack@,
+            compared.fuel, compared.fault));
+        relay::stack_fuel_only(&pushed, &compared);
+        assert(b == (relay::HStateProjection { stack: compared.stack@, fuel: compared.fuel, ..before }));
+        assert(render::physical_binary(10, a.stack, a.fuel, b.stack, b.fuel, b.fault));
+    }
+    let condition = h.take();
+    let ghost c = relay::h_projection(h);
+    proof {
+        assert(condition == 0);
+        relay::stack_fuel_only(&compared, h);
+        assert(h.stack@ =~= Seq::<u64>::empty());
+        assert(c == (relay::HStateProjection { stack: h.stack@, fuel: h.fuel, ..before }));
+        assert(ordinary_guard_eq_take(a, b, c, condition));
+    }
+    Ghost((a, b, c))
+}
+
+// Continue the very same indexed root after the second false branch.
+pub(super) open spec fn ordinary_names_at(
+    fs: Seq<Function>, bytes: Seq<u8>, files: Output, id: usize, p: Positions,
+    start: usize, end: usize, names: usize,
+) -> bool {
+    &&& ordinary_second_guard_at(fs, bytes, files, id, p)
+    &&& p.at[18].live && p.at[19].live && p.at[20].live
+    &&& p.emit[18] && p.emit[19] && p.emit[20]
+    &&& files.rust.subrange(p.at[18].out.rust.len() as int, p.at[19].out.rust.len() as int)
+        == crate::control::local_statement(crate::control::Local::Push(1))
+    &&& files.rust.subrange(p.at[19].out.rust.len() as int, p.at[20].out.rust.len() as int)
+        == b"h.text(&["@ + statement::payload(bytes, start, end) + b"]);\n"@
+    &&& files.rust.subrange(p.at[20].out.rust.len() as int, p.at[21].out.rust.len() as int)
+        == b"f"@ + decimal(names as u64) + b"(h);\n"@
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_names_sites(
+    fs: Seq<Function>, bytes: Seq<u8>, files: Output, id: usize, p: Positions,
+    start: usize, end: usize, names: usize,
+)
+    requires ordinary_second_guard_at(fs, bytes, files, id, p), id < fs.len(),
+        procedure::valid_function(fs, PRIMITIVES@, id as int),
+        20 < fs[id as int].code@.len(),
+        fs[id as int].code@[18].kind == Kind::Local(crate::control::Local::Push(1)),
+        fs[id as int].code@[19].kind == (Kind::Text { start, end }),
+        fs[id as int].code@[20].kind == Kind::Call(names),
+    ensures ordinary_names_at(fs, bytes, files, id, p, start, end, names),
+{
+    render::flow::follow(p, fs, bytes, files, id, 18, 19);
+    render::flow::follow(p, fs, bytes, files, id, 19, 20);
+    render::flow::emitted(p, fs, bytes, files, id, 18);
+    render::flow::emitted(p, fs, bytes, files, id, 19);
+    render::flow::emitted(p, fs, bytes, files, id, 20);
+    ordinary_guard_statement(p, fs, bytes, files, id, 18);
+    ordinary_guard_statement(p, fs, bytes, files, id, 19);
+    ordinary_guard_statement(p, fs, bytes, files, id, 20);
+}
+
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_names_read(
+    h: &mut H, compiler: &[u8], start: usize, end: usize,
+    Ghost(site): Ghost<(Seq<Function>, Output, usize, Positions, usize)>,
+    Ghost(heap): Ghost<crate::mode_heap::ModeHeap>,
+) -> (out: Ghost<(relay::HStateProjection, relay::HStateProjection, crate::mode_heap::ModeHeap)>)
+    requires ordinary_names_at(site.0, compiler@, site.1, site.2, site.3, start, end, site.4),
+        start + 7 == end && end <= compiler@.len(),
+        compiler@.subrange(start as int, end as int) == crate::front_guard::main_prefix(),
+        old(h).mode == 0 && old(h).fault == 0, old(h).stack@.len() == 0,
+        old(h).fuel == 499999981, old(h).heap@.len() == 6, old(h).memory >= 56,
+        heap.valid(), heap.balanced(), heap.kind() == 0, heap.active() + 7 <= 32_000_000,
+        heap.words() == old(h).heap@, heap.free() == old(h).memory,
+    ensures ({
+        let (pushed, text, next) = out@;
+        let before = relay::h_projection(old(h));
+        &&& pushed == (relay::HStateProjection { stack: seq![1u64], fuel: 499999980, ..before })
+        &&& text == relay::h_projection(final(h))
+        &&& text == (relay::HStateProjection {
+            stack: seq![1u64, 6u64], fuel: 499999979, memory: final(h).memory,
+            heap: before.heap.push(Seq::new(7, |i: int| crate::front_guard::main_prefix()[i] as u64)), ..before
+        })
+        &&& final(h).fault == 0 && final(h).memory + 56 == old(h).memory
+        &&& final(h).stack@ == text.stack && final(h).fuel == text.fuel
+        &&& final(h).mode == old(h).mode && final(h).table == old(h).table
+        &&& final(h).heap@.len() == 7
+        &&& next.valid() && next.balanced() && next.kind() == 0
+        &&& next.active() <= heap.active() + 7
+        &&& next.words() == final(h).heap@ && next.free() == final(h).memory
+        &&& heap.text_effect(&next, compiler@.subrange(start as int, end as int), Ok(6))
+    }),
+{
+    let ghost before = *h;
+    h.p(1);
+    let ghost pushed = *h;
+    proof {
+        relay::stack_fuel_only(&before, &pushed);
+        assert(h.stack@ =~= seq![1u64]);
+        assert(h.admissible());
+    }
+    h.text(&compiler[start..end]);
+    let ghost literal = compiler@.subrange(start as int, end as int);
+    let ghost next = {
+        assert(h.fault == 0 && h.stack@ =~= seq![1u64, 6u64]);
+        crate::buffer_rules::byte_units();
+        relay::ordinary_names_projection(&pushed, h, literal);
+        heap.ordinary_text_heap(h.heap, h.memory as usize, literal)
+    };
+    Ghost((relay::h_projection(&pushed), relay::h_projection(h), next))
+}
+
+// The callee has its own indexed positions in the same audited Rust.
+pub(super) open spec fn ordinary_table_at(
+    fs: Seq<Function>, bytes: Seq<u8>, files: Output, names: usize, p: Positions,
+) -> bool {
+    &&& p.located(fs, bytes, names, files)
+    &&& p.at[0].live && p.at[1].live && p.emit[0] && p.emit[1]
+    &&& files.rust.subrange(p.at[0].out.rust.len() as int, p.at[1].out.rust.len() as int)
+        == b"h.op("@ + decimal(12) + b");\n"@
+    &&& files.rust.subrange(p.at[1].out.rust.len() as int, p.at[2].out.rust.len() as int)
+        == crate::control::local_statement(crate::control::Local::Set(0))
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_table_sites(
+    fs: Seq<Function>, bytes: Seq<u8>, files: Output, names: usize, p: Positions,
+)
+    requires names < fs.len(), 2 < fs[names as int].code@.len(),
+        procedure::valid_function(fs, PRIMITIVES@, names as int),
+        p.located(fs, bytes, names, files),
+        fs[names as int].code@[0].kind == Kind::Op(12),
+        fs[names as int].code@[1].kind == Kind::Local(crate::control::Local::Set(0)),
+    ensures ordinary_table_at(fs, bytes, files, names, p),
+{
+    assert(p.at[0].live);
+    render::flow::follow(p, fs, bytes, files, names, 0, 1);
+    render::flow::emitted(p, fs, bytes, files, names, 0);
+    render::flow::emitted(p, fs, bytes, files, names, 1);
+    ordinary_guard_statement(p, fs, bytes, files, names, 0);
+    ordinary_guard_statement(p, fs, bytes, files, names, 1);
+}
+
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_table_read(
+    h: &mut H, slot: &mut u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+    Ghost(heap): Ghost<crate::mode_heap::ModeHeap>,
+) -> (out: Ghost<(relay::HStateProjection, relay::HStateProjection, crate::mode_heap::ModeHeap)>)
+    requires ordinary_table_at(site.0, site.1, site.2, site.3, site.4),
+        old(h).mode == 0 && old(h).fault == 0 && old(h).stack@ == seq![1u64, 6u64],
+        old(h).fuel == 499999979 && old(h).heap@.len() == 7 && *old(slot) == 0,
+        heap.valid() && heap.balanced() && heap.kind() == 0 && heap.active() <= 32_000_000,
+        heap.words() == old(h).heap@ && heap.free() == old(h).memory,
+    ensures ({
+        let (opened, saved, next) = out@;
+        let before = relay::h_projection(old(h));
+        &&& opened == (relay::HStateProjection { stack: seq![1u64, 6u64, 7u64],
+            heap: before.heap.push(Seq::empty()), fuel: 499999977, ..before })
+        &&& saved == (relay::HStateProjection { stack: seq![1u64, 6u64], fuel: 499999976, ..opened })
+        &&& saved == relay::h_projection(final(h)) && *final(slot) == 7
+        &&& final(h).mode == 0 && final(h).fault == 0 && final(h).memory == old(h).memory
+        &&& final(h).table == old(h).table
+        &&& final(h).stack@ == seq![1u64, 6u64] && final(h).fuel == 499999976
+        &&& next.valid() && next.balanced() && next.kind() == 0
+        &&& next.words() == final(h).heap@ && next.free() == final(h).memory
+        &&& next.active() == heap.active()
+        &&& heap.text_effect(&next, Seq::empty(), Ok(7))
+    }),
+{
+    let ghost before = *h;
+    h.op(12);
+    let ghost opened = *h;
+    let ghost next = {
+        crate::buffer_rules::byte_units();
+        assert(opened.stack@ =~= seq![1u64, 6u64, 7u64]);
+        assert(before.empty_added(&opened));
+        relay::ordinary_table_projection(&before, &opened);
+        let bytes = Seq::<u8>::empty();
+        assert(opened.heap@[7]@ =~= Seq::new(bytes.len(), |i: int| bytes[i] as u64));
+        heap.ordinary_text_heap(opened.heap, opened.memory as usize, bytes)
+    };
+    *slot = h.take();
+    proof {
+        relay::stack_fuel_only(&opened, h);
+        assert(h.stack@ =~= seq![1u64, 6u64]);
+        assert(*slot == 7);
+        assert(h.mode == 0 && h.fault == 0 && h.memory == before.memory);
+        assert(h.fuel == 499999976 && opened.fuel == 499999977);
+        assert(next.words() == h.heap@ && next.free() == h.memory);
+        let p = relay::h_projection(&before);
+        let q = relay::h_projection(&opened);
+        assert(p.stack =~= seq![1u64, 6u64]);
+        assert(q == (relay::HStateProjection { stack: seq![1u64, 6u64, 7u64],
+            heap: p.heap.push(Seq::empty()), fuel: 499999977, ..p }));
+        assert(relay::h_projection(h) == (relay::HStateProjection {
+            stack: p.stack, fuel: 499999976, ..q }));
+    }
+    Ghost((relay::h_projection(&opened), relay::h_projection(h), next))
+}
+
+proof fn ordinary_guard_statement(p: Positions, fs: Seq<Function>, bytes: Seq<u8>,
+    files: Output, id: usize, pc: int)
+    requires p.located(fs, bytes, id, files), 0 <= pc < fs[id as int].code@.len(), p.emit[pc],
+    ensures files.rust.subrange(p.at[pc].out.rust.len() as int, p.at[pc + 1].out.rust.len() as int)
+        == statement::rust_line(fs[id as int].code@[pc], bytes, true),
+{
+    let code = fs[id as int].code@;
+    assert(interval(p.at[pc], code[pc], bytes, p.emit[pc], p.at[pc + 1], files));
+}
+
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_names_last_read(
+    h: &mut H, slot: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+)
+    requires ({
+        let (fs, bytes, files, id, p) = site;
+        &&& id < fs.len() && p.located(fs, bytes, id, files)
+        &&& procedure::valid_function(fs, PRIMITIVES@, id as int)
+        &&& fs[id as int].code@.len() == 103
+        &&& fs[id as int].code@[101].kind == Kind::Local(crate::control::Local::Get(0))
+        &&& fs[id as int].code@[102].kind == Kind::Finish
+        &&& p.at[101].live
+    }),
+    old(h).fault == 0 && old(h).fuel > 0 && old(h).stack@.len() == 2,
+    ensures old(h).env(final(h)) && final(h).heap@ == old(h).heap@,
+        final(h).fault == 0 && final(h).fuel + 1 == old(h).fuel,
+        final(h).stack@ == old(h).stack@.push(slot),
+{
+    proof {
+        let (fs, bytes, files, id, p) = site;
+        render::flow::follow(p, fs, bytes, files, id, 101, 102);
+        render::flow::emitted(p, fs, bytes, files, id, 101);
+        render::flow::emitted(p, fs, bytes, files, id, 102);
+        ordinary_guard_statement(p, fs, bytes, files, id, 101);
+        ordinary_guard_statement(p, fs, bytes, files, id, 102);
+    }
+    let _ = h.p(slot);
+}
+
+// Construct the proof heap of an allocation already performed by H.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_tail_open_heap(
+    before: &H, after: &H, heap: crate::mode_heap::ModeHeap,
+) -> (next: crate::mode_heap::ModeHeap)
+    requires heap.valid(), heap.balanced(), heap.kind() == 0,
+        heap.words() == before.heap@ && heap.free() == before.memory,
+        6 <= heap.size() <= 42 && heap.active() <= 32_000_000,
+        before.env(after) && before.empty_added(after),
+    ensures next.valid() && next.balanced() && next.kind() == 0,
+        next.words() == after.heap@ && next.free() == after.memory,
+        next.active() == heap.active(),
+        heap.text_effect(&next, Seq::empty(), Ok(heap.size() as usize)),
+{
+    crate::buffer_rules::byte_units();
+    let bytes = Seq::<u8>::empty();
+    assert(after.heap@[heap.size() as int]@ =~= Seq::new(bytes.len(), |i: int| bytes[i] as u64));
+    heap.ordinary_text_heap(after.heap, after.memory as usize, bytes)
+}
+
+// Read the parent allocation and the callee's existing argument prologue.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_render_arguments(
+    h: &mut H,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions)>,
+) -> (out: ([u64; 4], Ghost<H>))
+    requires ({
+        let (fs, bytes, files, main, callee, caller, target) = site;
+        &&& main < fs.len() && callee < fs.len()
+        &&& procedure::valid_program(fs, PRIMITIVES@)
+        &&& fs[main as int].code@.len() == 24 && fs[callee as int].args == 4
+        &&& fs[callee as int].slots == 12
+        &&& caller.located(fs, bytes, main, files) && caller.at[21].live
+        &&& target.located(fs, bytes, callee, files)
+        &&& fs[main as int].code@[21].kind == Kind::Op(12)
+        &&& fs[main as int].code@[22].kind == Kind::Call(callee)
+    }),
+    old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+    old(h).stack@ == seq![1u64, 6u64, 7u64] && old(h).fuel == 499999810,
+    old(h).heap@.len() == 41,
+    ensures ({
+        let (slots, opened) = out;
+        &&& opened@.stack@ == seq![1u64, 6u64, 7u64, 41u64]
+        &&& opened@.fuel == 499999808 && opened@.fault == 0
+        &&& old(h).empty_added(&opened@) && old(h).env(&opened@)
+        &&& slots@ == opened@.stack@ && final(h).stack@.len() == 0
+        &&& final(h).heap@ == opened@.heap@ && opened@.env(final(h))
+        &&& final(h).fault == 0 && final(h).fuel == 499999804
+    }),
+{
+    proof {
+        let (fs, bytes, files, main, callee, caller, target) = site;
+        render::flow::follow(caller, fs, bytes, files, main, 21, 22);
+        render::flow::emitted(caller, fs, bytes, files, main, 21);
+        render::flow::emitted(caller, fs, bytes, files, main, 22);
+        ordinary_guard_statement(caller, fs, bytes, files, main, 21);
+        ordinary_guard_statement(caller, fs, bytes, files, main, 22);
+        let f = fs[callee as int];
+        // The four generated local assignments consume the top of the
+        // same caller stack in reverse order.
+        render::entry_step(target, fs, bytes, files, callee,
+            seq![1u64, 6u64, 7u64, 41u64], 499999808, 0);
+        render::entry_step(target, fs, bytes, files, callee,
+            seq![1u64, 6u64, 7u64, 41u64], 499999808, 1);
+        render::entry_step(target, fs, bytes, files, callee,
+            seq![1u64, 6u64, 7u64, 41u64], 499999808, 2);
+        render::entry_step(target, fs, bytes, files, callee,
+            seq![1u64, 6u64, 7u64, 41u64], 499999808, 3);
+    }
+    let _ = h.op(12);
+    let ghost opened = *h;
+    let d = h.take();
+    let c = h.take();
+    let b = h.take();
+    let a = h.take();
+    proof {
+        assert(h.stack@ =~= Seq::<u64>::empty());
+        assert(seq![a, b, c, d] =~= opened.stack@);
+    }
+    ([a, b, c, d], Ghost(opened))
+}
+
+// Read the two live render slots and the parse callee's original
+// arguments, then execute its initial allocation.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_parse_arguments(
+    h: &mut H, render_slots: &[u64; 4],
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions)>,
+) -> (out: ([u64; 2], Ghost<(H, H, H)>))
+    requires ({
+        let (fs, bytes, files, render_id, parse, renderer, target) = site;
+        &&& render_id < fs.len() && parse < fs.len() && procedure::valid_program(fs, PRIMITIVES@)
+        &&& 3 < fs[render_id as int].code@.len() && 1 < fs[parse as int].code@.len()
+        &&& fs[parse as int].args == 2 && fs[parse as int].slots == 8
+        &&& renderer.located(fs, bytes, render_id, files) && renderer.at[0].live
+        &&& target.located(fs, bytes, parse, files) && target.at[0].live
+        &&& fs[render_id as int].code@[0].kind == Kind::Local(crate::control::Local::Get(0))
+        &&& fs[render_id as int].code@[1].kind == Kind::Local(crate::control::Local::Get(2))
+        &&& fs[render_id as int].code@[2].kind == Kind::Call(parse)
+        &&& fs[parse as int].code@[0].kind == Kind::Op(12)
+    }),
+    render_slots@ == seq![1u64, 6u64, 7u64, 41u64],
+    old(h).fault == 0 && old(h).mode == 0 && old(h).table == 0,
+    old(h).stack@.len() == 0 && old(h).fuel == 499999804 && old(h).heap@.len() == 42,
+    ensures ({
+        let (args, view) = out;
+        let (one, two, entered) = view@;
+        &&& one.stack@ == seq![1u64] && one.fuel == 499999803
+        &&& two.stack@ == seq![1u64, 7u64] && two.fuel == 499999802
+        &&& entered.stack@.len() == 0 && entered.fuel == 499999800
+        &&& entered.fault == 0 && entered.heap@ == old(h).heap@ && old(h).env(&entered)
+        &&& args@ == two.stack@
+        &&& final(h).stack@ == seq![42u64] && final(h).fuel == 499999798 && final(h).fault == 0
+        &&& entered.env(final(h)) && entered.empty_added(final(h))
+    }),
+{
+    proof {
+        let (fs, bytes, files, render_id, parse, renderer, target) = site;
+        render::flow::follow(renderer, fs, bytes, files, render_id, 0, 1);
+        render::flow::follow(renderer, fs, bytes, files, render_id, 1, 2);
+        render::flow::emitted(renderer, fs, bytes, files, render_id, 0);
+        render::flow::emitted(renderer, fs, bytes, files, render_id, 1);
+        render::flow::emitted(renderer, fs, bytes, files, render_id, 2);
+        render::flow::emitted(target, fs, bytes, files, parse, 0);
+        ordinary_guard_statement(renderer, fs, bytes, files, render_id, 0);
+        ordinary_guard_statement(renderer, fs, bytes, files, render_id, 1);
+        ordinary_guard_statement(renderer, fs, bytes, files, render_id, 2);
+        ordinary_guard_statement(target, fs, bytes, files, parse, 0);
+        render::entry_step(target, fs, bytes, files, parse, seq![1u64, 7u64], 499999802, 0);
+        render::entry_step(target, fs, bytes, files, parse, seq![1u64, 7u64], 499999802, 1);
+    }
+    let _ = h.p(render_slots[0]);
+    let ghost one = *h;
+    let _ = h.p(render_slots[2]);
+    let ghost two = *h;
+    let names = h.take();
+    let source = h.take();
+    let ghost entered = *h;
+    let _ = h.op(12);
+    proof {
+        assert(entered.stack@ =~= Seq::<u64>::empty());
+        assert(seq![source, names] =~= two.stack@);
+        assert(h.stack@ =~= seq![42u64]);
+    }
+    ([source, names], Ghost((one, two, entered)))
+}
+
+// The local has already been selected by the decoded Get(0). The
+// native operations use that same handle and the exact literal bytes.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_name_cell_read(
+    h: &mut H, compiler: &[u8], start: usize, end: usize, table: u64,
+    Ghost(site): Ghost<(Seq<Function>, Output, usize, Positions, int)>,
+    Ghost(heap): Ghost<crate::mode_heap::ModeHeap>,
+) -> (out: Ghost<(H, H, crate::mode_heap::ModeHeap, crate::mode_heap::ModeHeap)>)
+    requires ({
+        let (fs, files, id, p, pc) = site;
+        &&& p.located(fs, compiler@, id, files) && id < fs.len()
+        &&& procedure::valid_function(fs, PRIMITIVES@, id as int)
+        &&& 0 <= pc && pc + 3 < fs[id as int].code@.len()
+        &&& fs[id as int].code@[pc].kind == Kind::Local(crate::control::Local::Get(0))
+        &&& fs[id as int].code@[pc+1].kind == (Kind::Text { start, end })
+        &&& fs[id as int].code@[pc+2].kind == Kind::Op(16)
+        &&& p.at[pc].live
+    }),
+        start <= end <= compiler@.len(), end - start <= 9,
+        old(h).fault == 0 && old(h).mode == 0 && old(h).table == 0,
+        table == 7 && 8 <= old(h).heap@.len() < 2_000_000,
+        old(h).heap@[7]@.len() < usize::MAX,
+        old(h).fuel >= 5 && old(h).stack@.len() <= 16382,
+        8 * (end - start + 1) <= old(h).memory,
+        heap.kind() == 0 && heap.valid() && heap.balanced(),
+        heap.words() == old(h).heap@ && heap.free() == old(h).memory,
+        heap.active() + (end - start) + 1 <= 32_000_000,
+    ensures ({
+        let (get, text, added, next) = out@;
+        let base = old(h).stack@;
+        let handle = old(h).heap@.len();
+        let literal = compiler@.subrange(start as int, end as int);
+        &&& old(h).env(&get) && get.heap@ == old(h).heap@ && get.fault == 0
+        &&& get.stack@ == base.push(table) && get.fuel + 1 == old(h).fuel
+        &&& text.fault == 0 && text.mode == get.mode && text.table == get.table
+        &&& text.memory as int + 8 * literal.len() == get.memory
+        &&& text.stack@ == base.push(table).push(handle as u64)
+        &&& text.fuel + 1 == get.fuel && text.heap@.len() == handle + 1
+        &&& text.heap@[handle as int]@ == Seq::new(literal.len(), |i: int| literal[i] as u64)
+        &&& forall |i: int| 0 <= i < handle ==> #[trigger] text.heap@[i] == get.heap@[i]
+        &&& final(h).fault == 0 && final(h).stack@ == base && final(h).fuel + 5 == old(h).fuel
+        &&& final(h).mode == old(h).mode && final(h).table == old(h).table
+        &&& final(h).memory as int + 8 * (literal.len() + 1) == old(h).memory
+        &&& final(h).heap@.len() == handle + 1 && final(h).heap@[7]@ == old(h).heap@[7]@.push(handle as u64)
+        &&& final(h).heap@[handle as int]@ == text.heap@[handle as int]@
+        &&& forall |i: int| 0 <= i < handle && i != 7 ==>
+            #[trigger] final(h).heap@[i] == old(h).heap@[i]
+        &&& added.valid() && added.balanced() && added.kind() == 0
+        &&& next.valid() && next.balanced() && next.kind() == 0
+        &&& heap.text_effect(&added, literal, Ok(handle as usize))
+        &&& added.appended(&next, 7, seq![handle as u64], Ok(()))
+        &&& next.words() == final(h).heap@ && next.free() == final(h).memory
+    }),
+{
+    proof {
+        let (fs, files, id, p, pc) = site;
+        render::flow::follow(p, fs, compiler@, files, id, pc, pc+1);
+        render::flow::follow(p, fs, compiler@, files, id, pc+1, pc+2);
+        render::flow::emitted(p, fs, compiler@, files, id, pc);
+        render::flow::emitted(p, fs, compiler@, files, id, pc+1);
+        render::flow::emitted(p, fs, compiler@, files, id, pc+2);
+        ordinary_guard_statement(p, fs, compiler@, files, id, pc);
+        ordinary_guard_statement(p, fs, compiler@, files, id, pc+1);
+        ordinary_guard_statement(p, fs, compiler@, files, id, pc+2);
+    }
+    let ghost handle = h.heap@.len();
+    let _ = h.p(table);
+    let ghost get = *h;
+    proof { assert(h.admissible()); }
+    let _ = h.text(&compiler[start..end]);
+    let ghost text = *h;
+    proof {
+        assert(h.heap@[7] == old(h).heap@[7]);
+        assert(h.ordinary_word_append_input());
+        assert(h.stack@ =~= old(h).stack@.push(table).push(handle as u64));
+    }
+    let _ = h.op(16);
+    let ghost literal = compiler@.subrange(start as int, end as int);
+    let ghost added = {
+        crate::buffer_rules::byte_units();
+        heap.ordinary_text_heap(text.heap, text.memory as usize, literal)
+    };
+    proof {
+        assert(text.after_args(h).frame(h, table));
+        assert(h.stack@ =~= old(h).stack@);
+        assert forall |i: int| 0 <= i < handle && i != 7 implies
+            #[trigger] h.heap@[i] == old(h).heap@[i] by {
+            assert(h.heap@[i] == text.heap@[i] && text.heap@[i] == get.heap@[i]);
+        }
+        assert forall |i: int| 0 <= i < added.size() && i != 7 implies
+            #[trigger] h.heap@[i] == added.words()[i] by {
+            assert(h.heap@[i] == text.heap@[i]);
+        }
+    }
+    let ghost next = added.ordinary_name_append_heap(h.heap, h.memory as usize, handle as u64);
+    Ghost((get, text, added, next))
 }
 
 #[verifier::spinoff_prover]
@@ -759,14 +1492,17 @@ proof fn index_ordinary_guard(fs: Seq<Function>, bytes: Seq<u8>, files: Output, 
     render::flow::follow(p, fs, bytes, files, id, 1, 2);
     render::flow::follow(p, fs, bytes, files, id, 2, 3);
     render::flow::follow(p, fs, bytes, files, id, 3, 8);
+    render::flow::emitted(p, fs, bytes, files, id, 0);
     render::flow::emitted(p, fs, bytes, files, id, 1);
     render::flow::emitted(p, fs, bytes, files, id, 2);
     render::flow::emitted(p, fs, bytes, files, id, 3);
     render::flow::emitted(p, fs, bytes, files, id, 8);
-    assert(interval(p.at[1], code[1], bytes, true, p.at[2], files));
-    assert(interval(p.at[2], code[2], bytes, true, p.at[3], files));
-    assert(interval(p.at[3], code[3], bytes, true, p.at[4], files));
-    assert(interval(p.at[8], code[8], bytes, true, p.at[9], files));
+    ordinary_guard_statement(p, fs, bytes, files, id, 0);
+    ordinary_guard_statement(p, fs, bytes, files, id, 1);
+    ordinary_guard_statement(p, fs, bytes, files, id, 2);
+    ordinary_guard_statement(p, fs, bytes, files, id, 3);
+    ordinary_guard_statement(p, fs, bytes, files, id, 8);
+    assert(ordinary_guard_at(fs, bytes, files, id, p));
     assert(ordinary_guard_sites(fs, bytes, files, id));
 }
 
@@ -946,11 +1682,16 @@ proof fn ordinary_names_first_append(fs: Seq<Function>, bytes: Seq<u8>, files: O
     let q = v[15];
     let a = q.active;
     let code = fs[names as int].code@;
+    crate::front_guard::RowTrace::launch_vm_step(fs, bytes, v, 10);
     assert(v[10].call(fs, v[11]));
     assert(v[11].active.id == names && v[11].active.vm.frame.pc == 0);
+    crate::front_guard::RowTrace::launch_vm_step(fs, bytes, v, 11);
     v[11].launch_vm_data(fs, bytes, v[12]);
+    crate::front_guard::RowTrace::launch_vm_step(fs, bytes, v, 12);
     v[12].launch_vm_data(fs, bytes, v[13]);
+    crate::front_guard::RowTrace::launch_vm_step(fs, bytes, v, 13);
     v[13].launch_vm_data(fs, bytes, v[14]);
+    crate::front_guard::RowTrace::launch_vm_step(fs, bytes, v, 14);
     v[14].launch_vm_data(fs, bytes, q);
     assert(a.id == names && a.vm.frame.pc == 4 && q.callers == v[11].callers);
     assert(a.vm.frame.base == v[11].active.vm.frame.base && a.vm.frame.depth == v[11].active.vm.frame.depth);
@@ -2550,7 +3291,7 @@ pub(super) mod relay;
 
 // The host wrapper supplies empty standard-library values. The one
 // sentinel word vector is present before the first call to fresh.
-mod startup {
+pub(super) mod startup {
 use super::*;
 use crate::procedure::{Function, ReplayStart, ReplayOutputs, FinishFault};
 use crate::scalar_closure::{ReplaySegment, Seal};
@@ -2576,6 +3317,15 @@ fault: 0,
 }
 }
 // End run constructor
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub(in super::super) fn ordinary_start_machine() -> (h: H)
+    ensures h.launch_initial(), h.fuel == 0, h.memory == 0, h.budget == 0,
+{
+    start_machine()
+}
+}
 
 verus! {
 // No entry state is supplied for the generated machine. Compare the result

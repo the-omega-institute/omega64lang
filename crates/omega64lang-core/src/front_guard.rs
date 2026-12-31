@@ -36162,17 +36162,24 @@ impl RowTrace {
         }
     }
 
+    // A prefix ends at the current PC, before the callee's final Get.
+    // The complete trace still requires all 102 moves and the Finish point.
+    pub(crate) closed spec fn op_names_through(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,end:int) -> bool {
+        &&& 0 <= end <= 102 && end < self.points.len() && end <= self.ready.len()
+        &&& self.points[0].active.id == id
+        &&& forall |p:int| 0 <= p < end ==> #[trigger] self.op_names_edge(fs,bytes,p)
+    }
+
     pub closed spec fn op_names_steps(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize) -> bool {
         &&& self.points.len() == 103 && self.ready.len() == 102
-        &&& self.points[0].active.id == id
-        &&& forall |p:int| 0 <= p < 102 ==> #[trigger] self.op_names_edge(fs,bytes,p)
+        &&& self.op_names_through(fs,bytes,id,102)
     }
 
     // Get(0) and Text leave the table handle and the new word's index
     // on the stack. Only the following Op(16) edits the table.
     #[verifier::spinoff_prover]
     proof fn op_names_load(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,i:int)
-        requires self.op_names_steps(fs,bytes,id), 0 <= i < 33, id < fs.len(),
+        requires 0 <= i < 33, self.op_names_through(fs,bytes,id,4+3*i), id < fs.len(),
             fs[id as int].code@.len() == 103, main_name(fs[id as int].code@,bytes,i),
             ({
                 let p = 2+3*i;
@@ -36207,8 +36214,8 @@ impl RowTrace {
 
     #[verifier::spinoff_prover]
     proof fn op_names_item(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,id:usize,render:usize,i:int)
-        requires main_render_code(fs,bytes,main,id,render), self.op_names_steps(fs,bytes,id),
-            0 <= i < 33, ({
+        requires main_render_code(fs,bytes,main,id,render),
+            0 <= i < 33, self.op_names_through(fs,bytes,id,5+3*i), ({
                 let p = 2+3*i;
                 let a = self.points[p];
                 &&& a.active.id == id && a.active.vm.frame.pc == p && a.active.slots.len() == 1
@@ -36254,30 +36261,31 @@ impl RowTrace {
         assert(b.heaps.last().words()[n as int] == x.words()[n as int]);
     }
 
-    spec fn op_names_keep(self,z:ReplayHeap,j:int) -> bool {
+    pub(crate) open spec fn op_names_keep(self,z:ReplayHeap,j:int) -> bool {
         z.words()[j] == self.points[0].heaps.last().words()[j]
     }
 
-    spec fn op_names_at(z:ReplayHeap,n:int,i:int) -> bool {
+    pub(crate) open spec fn op_names_at(z:ReplayHeap,n:int,i:int) -> bool {
         &&& z.words()[n+1+i]@ == ascii_column(crate::business_verdict::names()[i])
         &&& z.words()[n]@[i] == n+1+i
     }
 
-    spec fn op_names_built(self,i:nat) -> bool {
+    pub(crate) open spec fn op_names_built(self,i:nat) -> bool {
         let a = self.points[0];
         let b = self.points[2+3*(i as int)];
         let z = b.heaps.last();
         let n = a.heaps.last().words().len() as int;
         &&& init_frame(a,b,2+3*(i as int),3+5*(i as int))
-        &&& b.active.slots == a.active.slots.update(0,arg(n as u64))
+        &&& b.active.slots == a.active.slots.update(0,ReplayWord { value:n as u64, origin:None })
         &&& z.words().len() == n+1+i && z.words()[n]@.len() == i
         &&& forall |j:int| 0 <= j < n ==> #[trigger] self.op_names_keep(z,j)
         &&& forall |j:int| 0 <= j < i ==> #[trigger] Self::op_names_at(z,n,j)
     }
 
     proof fn op_names_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,id:usize,render:usize,i:nat)
-        requires main_render_code(fs,bytes,main,id,render), self.op_names_steps(fs,bytes,id),
-            i <= 33, self.points[0].active.vm.frame.pc == 0,
+        requires main_render_code(fs,bytes,main,id,render),
+            i <= 33, self.op_names_through(fs,bytes,id,2+3*(i as int)),
+            self.points[0].active.vm.frame.pc == 0,
             self.points[0].active.vm.stack.len() == self.points[0].active.vm.frame.base,
             self.points[0].active.slots.len() == 1,
             self.points[0].heaps.len() > 0, self.points[0].heaps.last().valid(),
@@ -45008,7 +45016,7 @@ impl RowTrace {
 }
 
 impl RowTrace {
-    proof fn launch_vm_step(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,i:int)
+    pub(crate) proof fn launch_vm_step(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,i:int)
         requires vm_prefix(fs,bytes,v), 0 <= i < v.len()-1,
         ensures v[i].vm_step(fs,bytes,v[i+1]),
     {}
@@ -45058,9 +45066,9 @@ impl RowTrace {
     // First recover the straight-line PCs from the function's actual
     // instructions. This also covers the final Get at p = 101.
     #[verifier::spinoff_prover]
-    proof fn launch_vm_name_pc(fs:Seq<Function>,bytes:Seq<u8>,main:usize,id:usize,render:usize,
+    proof fn op_names_vm_pc(fs:Seq<Function>,bytes:Seq<u8>,main:usize,id:usize,render:usize,
         v:Seq<RowPoint>,p:int)
-        requires vm_prefix(fs,bytes,v), v.len() > 115, main_render_code(fs,bytes,main,id,render),
+        requires vm_prefix(fs,bytes,v), 11+p < v.len(), main_render_code(fs,bytes,main,id,render),
             v[11].active.id == id, v[11].active.vm.frame.pc == 0, 0 <= p <= 102,
         ensures v[11+p].active.id == id, v[11+p].active.vm.frame.pc == p,
             v[11+p].callers == v[11].callers,
@@ -45068,7 +45076,7 @@ impl RowTrace {
     {
         if p > 0 {
             let j = p-1;
-            Self::launch_vm_name_pc(fs,bytes,main,id,render,v,j);
+            Self::op_names_vm_pc(fs,bytes,main,id,render,v,j);
             let a = v[11+j];
             if 2 <= j < 101 {
                 let c = fs[id as int].code@;
@@ -45085,17 +45093,18 @@ impl RowTrace {
 
 impl RowTrace {
     #[verifier::spinoff_prover]
-    proof fn launch_vm_name_edge(fs:Seq<Function>,bytes:Seq<u8>,main:usize,id:usize,render:usize,
-        v:Seq<RowPoint>,p:int)
-        requires vm_prefix(fs,bytes,v), v.len() > 115, main_render_code(fs,bytes,main,id,render),
+    proof fn op_names_vm_edge(fs:Seq<Function>,bytes:Seq<u8>,main:usize,id:usize,render:usize,
+        v:Seq<RowPoint>,r:RowTrace,p:int)
+        requires vm_prefix(fs,bytes,v), 12+p < v.len(), main_render_code(fs,bytes,main,id,render),
             v[11].active.id == id, v[11].active.vm.frame.pc == 0, 0 <= p < 102,
-        ensures Self::launch_vm_names(fs,v).op_names_edge(fs,bytes,p),
+            r.points[p] == v[11+p], r.points[p+1] == v[12+p],
+            r.ready[p] == v[11+p].dispatch_input(fs,v[12+p]),
+        ensures r.op_names_edge(fs,bytes,p),
     {
-        let r = Self::launch_vm_names(fs,v);
         let a = v[11+p];
         let b = v[12+p];
         let k = a.active.kind(fs);
-        Self::launch_vm_name_pc(fs,bytes,main,id,render,v,p);
+        Self::op_names_vm_pc(fs,bytes,main,id,render,v,p);
         if 2 <= p < 101 {
             let c = fs[id as int].code@;
             assert(main_name(c,bytes,(p-2)/3));
@@ -45116,10 +45125,42 @@ impl RowTrace {
 }
 
 impl RowTrace {
+    // Use the child slice of the actual launch projection, including the
+    // initial allocation and Set. A partial table stops at PC 2+3*i.
+    #[verifier::spinoff_prover]
+    pub(crate) proof fn ordinary_op_names_prefix(
+        fs: Seq<Function>, bytes: Seq<u8>, main: usize, id: usize, render: usize,
+        v: Seq<RowPoint>, i: nat,
+    ) -> (r: RowTrace)
+        requires main_render_code(fs,bytes,main,id,render), vm_prefix(fs,bytes,v),
+            i <= 33, 13+3*i < v.len(),
+            v[11].active.id == id, v[11].active.vm.frame.pc == 0,
+            v[11].active.vm.stack.len() == v[11].active.vm.frame.base,
+            v[11].active.slots.len() == 1,
+            v[11].heaps.len() > 0, v[11].heaps.last().valid(),
+        ensures r.points == v.subrange(11,14+3*(i as int)),
+            r.ready.len() == 2+3*i,
+            r.op_names_through(fs,bytes,id,2+3*(i as int)),
+            r.op_names_built(i),
+    {
+        let end = 2+3*(i as int);
+        let trace = vm_trace(fs,v,(11+end) as nat);
+        let r = RowTrace {
+            points: v.subrange(11,12+end),
+            ready: trace.ready.subrange(11,11+end),
+        };
+        assert forall |p:int| 0 <= p < end implies #[trigger] r.op_names_edge(fs,bytes,p) by {
+            Self::op_names_vm_edge(fs,bytes,main,id,render,v,r,p);
+        }
+        assert(r.op_names_through(fs,bytes,id,end));
+        r.op_names_prefix(fs,bytes,main,id,render,i);
+        r
+    }
+
     // The callee's last Get and Finish are separate VM snapshots. Use
     // the caller saved by the Call, not a second copy of the main trace.
     #[verifier::spinoff_prover]
-    proof fn launch_vm_table(fs:Seq<Function>,bytes:Seq<u8>,main:usize,id:usize,render:usize,
+    proof fn op_names_vm_table(fs:Seq<Function>,bytes:Seq<u8>,main:usize,id:usize,render:usize,
         v:Seq<RowPoint>)
         requires vm_prefix(fs,bytes,v), v.len() > 115, main_render_code(fs,bytes,main,id,render),
             v[10].active.id == main, v[10].active.vm.frame.pc == 20,
@@ -45132,9 +45173,10 @@ impl RowTrace {
         Self::launch_vm_step(fs,bytes,v,10);
         assert(v[10].call(fs,v[11]));
         assert forall |p:int| 0 <= p < 102 implies #[trigger] r.op_names_edge(fs,bytes,p) by {
-            Self::launch_vm_name_edge(fs,bytes,main,id,render,v,p);
+            Self::op_names_vm_edge(fs,bytes,main,id,render,v,r,p);
         }
-        Self::launch_vm_name_pc(fs,bytes,main,id,render,v,102);
+        assert(r.op_names_through(fs,bytes,id,102));
+        Self::op_names_vm_pc(fs,bytes,main,id,render,v,102);
         Self::launch_vm_step(fs,bytes,v,113);
         assert(v[113].resume(fs,v[114]));
         assert(v[113].callers.last() == v[10].active);
@@ -45172,7 +45214,7 @@ impl RowTrace {
         assert(v[9].active.kind(fs) is Text);
         v[9].launch_vm_data(fs,bytes,v[10]);
         assert(v[9].moved(fs,bytes,v[10],r.ready[9]));
-        Self::launch_vm_table(fs,bytes,main,id,render,v);
+        Self::op_names_vm_table(fs,bytes,main,id,render,v);
     }
 }
 impl ParseLines {
@@ -80680,6 +80722,16 @@ mod mode_launch;
 #[cfg(verus_keep_ghost)]
 pub(crate) use mode_launch::{
     ordinary_first_mode_round, ordinary_first_turn, ordinary_second_mode_round, ordinary_second_turn,
+    ordinary_after_second_mode, ordinary_second_push_round, ordinary_second_eq_round,
+    ordinary_second_if_round, ordinary_second_guard_append,
+    ordinary_names_code, ordinary_names_push, ordinary_names_text, ordinary_names_call,
+    ordinary_names_append,
+    ordinary_table_code, ordinary_table_open, ordinary_table_set, ordinary_table_append,
+    ordinary_name_cell_at, ordinary_name_cell_code, ordinary_name_cell_iteration, ordinary_name_cell_round,
+    ordinary_names_exit_code, ordinary_names_resume, ordinary_names_resume_prefix,
+    ordinary_launch_tail_code, ordinary_launch_tail_render, ordinary_launch_tail_parse_code,
+    ordinary_launch_tail_parse,
+    ordinary_loaded_launch_path,
 };
 #[cfg(verus_keep_ghost)]
 pub(crate) use replay_link::{ModeAnswer, ModeMachine};

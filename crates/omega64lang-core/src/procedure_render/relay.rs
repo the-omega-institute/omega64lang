@@ -586,6 +586,39 @@ pub(super) proof fn stack_fuel_only(before: &H, after: &H)
     });
 }
 
+// The ordinary literal allocates one new word buffer. Unlike a mode-3
+// replay, this step starts from the already loaded six-slot receiver.
+pub(super) proof fn ordinary_names_projection(before: &H, after: &H, literal: Seq<u8>)
+    requires before.fault == 0, before.text_result(literal, after), after.fault == 0,
+    ensures h_projection(after) == (HStateProjection {
+        heap: h_projection(before).heap.push(Seq::new(literal.len(), |i: int| literal[i] as u64)),
+        memory: after.memory, stack: after.stack@, fuel: after.fuel, ..h_projection(before)
+    }),
+{
+    let p = h_projection(before);
+    let q = h_projection(after);
+    let cells = Seq::new(literal.len(), |i: int| literal[i] as u64);
+    vstd::assert_seqs_equal!(q.heap, p.heap.push(cells), i => {
+        if i < p.heap.len() { assert(after.heap@[i] == before.heap@[i]); }
+    });
+}
+
+pub(super) proof fn ordinary_table_projection(before: &H, after: &H)
+    requires before.env(after), before.empty_added(after), before.fault == after.fault,
+    ensures h_projection(before).stack == before.stack@,
+        h_projection(after) == (HStateProjection {
+        heap: h_projection(before).heap.push(Seq::empty()),
+        stack: after.stack@, fuel: after.fuel, ..h_projection(before)
+    }),
+{
+    let p = h_projection(before);
+    let q = h_projection(after);
+    vstd::assert_seqs_equal!(q.heap, p.heap.push(Seq::<u64>::empty()), i => {
+        if i < p.heap.len() { assert(after.heap@[i] == before.heap@[i]); }
+        else { assert(q.heap[i] =~= Seq::<u64>::empty()); }
+    });
+}
+
 pub(super) proof fn read_mode_projection_agrees(before: &H, after: &H)
     requires before.fault == 0, before.fuel >= 2, before.stack@.len() < 16384,
         before.read_mode(after),

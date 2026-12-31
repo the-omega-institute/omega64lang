@@ -814,9 +814,62 @@ pub(crate) proof fn ordinary_entry_heap(buffers: Vec<Vec<u64>>, free: usize) -> 
 impl ModeHeap {
     pub closed spec fn store(&self) -> Vec<Vec<u64>> { self.buffers }
 
+    // Only the proof counters are reconstructed. The new words are the
+    // receiver's own allocation, after the successful literal write.
+    pub(crate) proof fn ordinary_text_heap(&self, buffers: Vec<Vec<u64>>, free: usize,
+        bytes: Seq<u8>) -> (next: ModeHeap)
+        requires self.valid(), self.balanced(), self.kind() == 0, 6 <= self.size() <= HANDLE_LIMIT,
+            self.active() + bytes.len() <= 32_000_000,
+            free + 8 * bytes.len() == self.free(), buffers@.len() == self.size() + 1,
+            buffers@[self.size() as int]@ == Seq::new(bytes.len(), |i: int| bytes[i] as u64),
+            forall |i: int| 0 <= i < self.size() ==> #[trigger] buffers@[i] == self.words()[i],
+        ensures next.valid(), next.balanced(), next.kind() == 0,
+            next.words() == buffers@ && next.free() == free,
+            next.active() == self.active() + bytes.len(),
+            self.text_effect(&next, bytes, Ok(self.size() as usize)),
+    {
+        byte_units();
+        let live = (self.active() + bytes.len()) as usize;
+        let peak = if live > self.high() { live } else { self.high() };
+        let next = ModeHeap { mode: 0, buffers, left: free, live, peak };
+        let cells = Seq::new(bytes.len(), |i: int| bytes[i] as u64);
+        assert(self.opened(&next, cells));
+        assert(self.paid(&next, self.size() as int, bytes.len() as int));
+        self.preserve_open(&next, cells);
+        next
+    }
+
     pub proof fn stored(&self)
         ensures self.store()@ == self.words(),
     {}
+
+    // Reconstruct the proof counters for the append already made by the
+    // native receiver. The table is an ordinary word buffer, never a stream.
+    pub(crate) proof fn ordinary_name_append_heap(&self, buffers: Vec<Vec<u64>>,
+        free: usize, handle: u64) -> (next: ModeHeap)
+        requires self.valid(), self.balanced(), self.kind() == 0, self.handle(7),
+            self.active() + 1 <= 32_000_000,
+            buffers@.len() == self.size(), free + 8 == self.free(),
+            buffers@[7]@ == self.words()[7]@.push(handle),
+            forall |i: int| 0 <= i < self.size() && i != 7 ==> #[trigger] buffers@[i] == self.words()[i],
+        ensures next.valid(), next.balanced(), next.kind() == 0,
+            next.words() == buffers@ && next.free() == free,
+            next.active() == self.active() + 1,
+            self.appended(&next, 7, seq![handle], Ok(())),
+    {
+        byte_units();
+        let live = (self.active() + 1) as usize;
+        let peak = if live > self.high() { live } else { self.high() };
+        let next = ModeHeap { mode: 0, buffers, left: free, live, peak };
+        let cells = seq![handle];
+        assert(self.stopped(7, cells, 1, Ok(())));
+        assert(self.paid(&next, 7, 1));
+        assert(self.words()[7]@ + cells.take(1) =~= self.words()[7]@.push(handle));
+        assert(self.edited(&next, 7, self.words()[7]@ + cells.take(1)));
+        assert(self.appended(&next, 7, cells, Ok(())));
+        self.preserve_append(&next, 7, cells, Ok(()));
+        next
+    }
 
     // A new buffer lies above both streams.
     proof fn preserve_open(&self, next: &Self, cells: Seq<u64>)

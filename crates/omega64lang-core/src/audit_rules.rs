@@ -1,4 +1,4 @@
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -858,4 +858,266 @@ pub fn scan_runtime_markers(prefix: &[u8]) -> Result<Vec<RuntimeMark>, usize> {
     }
     if positions.len() < 18 { return Err(offset); }
     Ok(positions)
+}
+
+pub enum LaunchSectionFault {
+    Publish { end: usize, first: usize },
+    Launch { start: usize, end: usize, first: usize },
+}
+
+pub const LAUNCH_HEAD: &str = "fn launch(&mut self,entry:fn(&mut H),)->u64{\n";
+pub const ENTRY_CALL: &str = "entry(self);\n";
+pub const LAUNCH_CALL: &str = "h.launch(entry);\n";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn runtime_line_at(text: Seq<u8>, line: Seq<u8>, at: int) -> bool {
+    &&& 0 <= at <= at + line.len() <= text.len()
+    &&& (at == 0 || text[at - 1] == b'\n')
+    &&& text.subrange(at, at + line.len()) == line
+}
+
+pub open spec fn sole_runtime_line(text: Seq<u8>, line: Seq<u8>, at: int) -> bool {
+    &&& runtime_line_at(text, line, at)
+    &&& forall |i: int| #[trigger] runtime_line_at(text, line, i) ==> i == at
+}
+
+/// The two spellings each occupy a unique line in the approved text.
+/// The relation describes bytes and offsets, with Rust binding checked separately.
+pub open spec fn native_entry_shape(
+    launch: Seq<u8>, run: Seq<u8>, entry_call: int, launch_call: int,
+) -> bool {
+    let head = crate::business_runtime::RUN_HEAD.spec_bytes();
+    let tail = crate::business_runtime::RUN_TAIL.spec_bytes();
+    let launch_head = LAUNCH_HEAD.spec_bytes();
+    &&& launch_head.len() <= launch.len()
+    &&& launch.take(launch_head.len() as int) == launch_head
+    &&& head.len() + tail.len() <= run.len()
+    &&& run.take(head.len() as int) == head
+    &&& run.skip(run.len() - tail.len()) == tail
+    &&& launch_call == run.len() - tail.len() + 3
+    &&& sole_runtime_line(launch, ENTRY_CALL.spec_bytes(), entry_call)
+    &&& sole_runtime_line(run, LAUNCH_CALL.spec_bytes(), launch_call)
+}
+
+pub open spec fn native_entry_projected(launch: Seq<u8>, run: Seq<u8>) -> bool {
+    exists |entry: (usize, usize)| #[trigger]
+        native_entry_shape(launch, run, entry.0 as int, entry.1 as int)
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures result.is_some() ==> sole_runtime_line(text@, line@, result.unwrap() as int),
+))]
+fn unique_runtime_line(text: &[u8], line: &[u8]) -> Option<usize> {
+    if line.is_empty() || line.len() > text.len() {
+        return None;
+    }
+    let mut at = 0;
+    let mut found: Option<usize> = None;
+    let last = text.len() - line.len();
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant line.len() > 0, at <= last + 1, last + line.len() == text.len(),
+            found.is_some() ==> found.unwrap() < at
+                && runtime_line_at(text@, line@, found.unwrap() as int),
+            forall |i: int| i < at && #[trigger] runtime_line_at(text@, line@, i) ==>
+                found.is_some() && i == found.unwrap(),
+        decreases last + 1 - at,
+    ))]
+    while at <= last {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost previous = found; }
+        if (at == 0 || text[at - 1] == b'\n')
+            && first_difference(line, &text[at..at + line.len()]).is_none()
+        {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(at);
+        }
+        #[cfg(verus_keep_ghost)]
+        vstd::prelude::proof! {
+            assert(runtime_line_at(text@, line@, at as int) <==> found == Some(at));
+            assert forall |i: int| i <= at && #[trigger] runtime_line_at(text@, line@, i)
+                implies found.is_some() && i == found.unwrap() by {
+                if i < at {
+                    assert(previous.is_some());
+                    assert(found == previous);
+                }
+            }
+        }
+        at += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    vstd::prelude::proof! {
+        if let Some(candidate) = found {
+            assert forall |i: int| #[trigger] runtime_line_at(text@, line@, i)
+                implies i == candidate by {
+                assert(i <= last);
+            }
+        }
+    }
+    found
+}
+
+/// Recognize the original entry and constructor calls in the approved text.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_some() ==> native_entry_shape(launch@, run@,
+        out.unwrap().0 as int, out.unwrap().1 as int),
+))]
+pub(crate) fn native_entry_offsets(launch: &[u8], run: &[u8]) -> Option<(usize, usize)> {
+    let launch_head = LAUNCH_HEAD.as_bytes();
+    let run_head = crate::business_runtime::RUN_HEAD.as_bytes();
+    let run_tail = crate::business_runtime::RUN_TAIL.as_bytes();
+    if launch.len() < launch_head.len() || run.len() < run_head.len()
+        || run.len() - run_head.len() < run_tail.len()
+    {
+        return None;
+    }
+    let tail = run.len() - run_tail.len();
+    if first_difference(launch_head, &launch[..launch_head.len()]).is_some()
+        || first_difference(run_head, &run[..run_head.len()]).is_some()
+        || first_difference(run_tail, &run[tail..]).is_some()
+    {
+        return None;
+    }
+    let entry_call = unique_runtime_line(launch, ENTRY_CALL.as_bytes())?;
+    let launch_call = unique_runtime_line(run, LAUNCH_CALL.as_bytes())?;
+    if launch_call.checked_sub(tail) != Some(3) {
+        return None;
+    }
+    Some((entry_call, launch_call))
+}
+
+/// Compare publication and launch in their original order on the same prefix.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires start <= prefix.len(),
+    ensures match result {
+        Ok(run) => {
+            &&& start <= start + publish.len() <= run <= prefix.len()
+            &&& prefix@.subrange(start as int, start + publish.len() as int) == publish@
+            &&& prefix@.subrange(start + publish.len() as int, run as int) == launch@
+        },
+        Err(LaunchSectionFault::Publish { end, first }) => {
+            &&& start <= end <= prefix.len()
+            &&& first <= publish.len() && first <= end - start
+        },
+        Err(LaunchSectionFault::Launch { start: launch_start, end, first }) => {
+            &&& start <= launch_start <= end <= prefix.len()
+            &&& prefix@.subrange(start as int, launch_start as int) == publish@
+            &&& first <= launch.len() && first <= end - launch_start
+        },
+    },
+))]
+pub fn compare_launch_sections(
+    prefix: &[u8], start: usize, publish: &[u8], launch: &[u8],
+) -> Result<usize, LaunchSectionFault> {
+    let publish_end = start + publish.len().min(prefix.len() - start);
+    let launch_start = match compare_next(prefix, start, publish_end, publish) {
+        Ok(next) => next,
+        Err(first) => return Err(LaunchSectionFault::Publish { end: publish_end, first }),
+    };
+
+    let launch_end = launch_start + launch.len().min(prefix.len() - launch_start);
+    let run = match compare_next(prefix, launch_start, launch_end, launch) {
+        Ok(next) => next,
+        Err(first) => return Err(LaunchSectionFault::Launch {
+            start: launch_start, end: launch_end, first,
+        }),
+    };
+    Ok(run)
+}
+
+/// Marker indices at the beginning of each modeled method and of publication.
+pub const RUNTIME_METHOD_MARKERS: [usize; 15] = [1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18];
+
+pub enum RuntimeMethodFault {
+    Boundary(usize),
+    Bytes { method: usize, line: usize, start: usize, end: usize, first: usize },
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn runtime_method_boundary(prefix: Seq<u8>, marks: Seq<RuntimeMark>, method: int) -> int {
+    let index = RUNTIME_METHOD_MARKERS@[method] as int;
+    if index < marks.len() { marks[index].start as int } else { prefix.len() as int }
+}
+
+/// Each successful comparison binds the checked bytes to the expected
+/// projection supplied for that method.
+pub open spec fn runtime_method_matched(
+    prefix: Seq<u8>, marks: Seq<RuntimeMark>, expected: Seq<String>, method: int,
+) -> bool {
+    let start = runtime_method_boundary(prefix, marks, method);
+    let end = runtime_method_boundary(prefix, marks, method + 1);
+    &&& 0 <= start <= end <= prefix.len()
+    &&& prefix.subrange(start, end) == vstd::utf8::encode_utf8(expected[method]@)
+}
+}
+
+/// Check the fourteen modeled methods in their original order. If publication
+/// has no marker, use EOF as the end of the preceding method.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires checked_marks(prefix@, marks@),
+    ensures match out {
+        Ok(end) => end <= prefix.len()
+            && end as int == runtime_method_boundary(prefix@, marks@, 14)
+            && (forall |i: int| 0 <= i < 14 ==>
+                #[trigger] runtime_method_matched(prefix@, marks@, expected@, i)),
+        Err(RuntimeMethodFault::Boundary(at)) => at <= prefix.len(),
+        Err(RuntimeMethodFault::Bytes { method, line, start, end, first }) => {
+            &&& method < 14 && start <= end <= prefix.len()
+            &&& line == marks[RUNTIME_METHOD_MARKERS@[method as int] as int].line
+            &&& start as int == runtime_method_boundary(prefix@, marks@, method as int)
+            &&& end as int == runtime_method_boundary(prefix@, marks@, method as int + 1)
+            &&& first <= vstd::utf8::encode_utf8(expected@[method as int]@).len()
+                && first <= end - start
+            &&& forall |i: int| 0 <= i < method ==>
+                #[trigger] runtime_method_matched(prefix@, marks@, expected@, i)
+        },
+    }
+))]
+pub fn compare_runtime_methods(
+    prefix: &[u8], marks: &[RuntimeMark], expected: &[String; 14],
+) -> Result<usize, RuntimeMethodFault> {
+    let mut start = marks[RUNTIME_METHOD_MARKERS[0]].start;
+    let mut method = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant method <= 14,
+            checked_marks(prefix@, marks@),
+            start <= prefix.len(),
+            start as int == runtime_method_boundary(prefix@, marks@, method as int),
+            forall |i: int| 0 <= i < method ==>
+                #[trigger] runtime_method_matched(prefix@, marks@, expected@, i),
+        decreases 14 - method,
+    ))]
+    while method < 14 {
+        let index = RUNTIME_METHOD_MARKERS[method + 1];
+        let end = if index < marks.len() { marks[index].start } else { prefix.len() };
+        if end < start {
+            return Err(RuntimeMethodFault::Boundary(end));
+        }
+        let body = expected[method].as_str().as_bytes();
+        let next = match compare_next(prefix, start, end, body) {
+            Ok(next) => next,
+            Err(first) => return Err(RuntimeMethodFault::Bytes {
+                method, line: marks[RUNTIME_METHOD_MARKERS[method]].line, start, end, first,
+            }),
+        };
+        #[cfg(verus_keep_ghost)]
+        vstd::prelude::proof! {
+            assert(next == end);
+            assert(runtime_method_boundary(prefix@, marks@, method as int + 1) == end);
+            assert(runtime_method_matched(prefix@, marks@, expected@, method as int));
+            assert forall |i: int| 0 <= i <= method implies
+                #[trigger] runtime_method_matched(prefix@, marks@, expected@, i) by {
+                if i < method {
+                    assert(runtime_method_matched(prefix@, marks@, expected@, i));
+                }
+            }
+        }
+        start = next;
+        method += 1;
+    }
+    Ok(start)
 }
