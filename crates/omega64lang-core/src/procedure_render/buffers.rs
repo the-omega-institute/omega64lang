@@ -3533,6 +3533,52 @@ fn ordinary_parse_test_model(
     let condition = receipt.unwrap().1.unwrap();
     Ghost((observed, (compared, negated), (less, equal, condition)))
 }
+
+#[verifier::spinoff_prover]
+fn ordinary_parse_record_line_count(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment,
+    count: &mut u64, source: u64, cursor: u64,
+    Ghost(site): Ghost<(Seq<procedure::Function>, Seq<u8>, render::Output, usize, render::Positions)>,
+) -> (out: Ghost<((H, H, H, H, H), expansion::Written)>)
+    requires ({
+        let (fs, bytes, files, id, p) = site;
+        &&& id < fs.len() && procedure::valid_function(fs, procedure::PRIMITIVES@, id as int)
+        &&& 19 < fs[id as int].code@.len() && p.located(fs, bytes, id, files) && p.at[13].live
+        &&& fs[id as int].code@[13].kind == Kind::Local(crate::control::Local::Get(4))
+        &&& fs[id as int].code@[14].kind == Kind::Local(crate::control::Local::Push(1))
+        &&& fs[id as int].code@[15].kind == Kind::Op(0)
+        &&& fs[id as int].code@[16].kind == Kind::Local(crate::control::Local::Set(4))
+        &&& fs[id as int].code@[17].kind == Kind::Local(crate::control::Local::Get(0))
+        &&& fs[id as int].code@[18].kind == Kind::Local(crate::control::Local::Get(3))
+    }),
+    *old(count) == 0 && source == 1 && cursor == 0,
+    old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+    old(h).stack@.len() == 0 && old(h).fuel == 499999777,
+    old(segment).shaped() && old(segment).nodes().len() + 1 <= crate::audit_rules::K5_ROWS,
+    ensures ({
+        let ((read, one, added, stored, input), written) = out@;
+        &&& read.stack@ == seq![0u64] && read.fuel == 499999776
+        &&& one.stack@ == seq![0u64, 1u64] && one.fuel == 499999775
+        &&& added.stack@ == seq![1u64] && added.fuel == 499999771
+        &&& stored.stack@.len() == 0 && stored.fuel == 499999770 && *final(count) == 1
+        &&& input.stack@ == seq![source] && input.fuel == 499999769
+        &&& final(h).stack@ == seq![source, cursor] && final(h).fuel == 499999768
+        &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0
+        &&& final(segment).shaped() && final(segment).nodes().len() == old(segment).nodes().len() + 1
+        &&& expansion::emitted(old(segment), final(segment),
+            expansion::Expansion::Numeric(0, expansion::lit(*old(count)), expansion::lit(1)), written)
+        &&& written.0.value == *final(count)
+    }),
+{
+    let before = *count;
+    let Ghost(observed) = binary::ordinary_parse_line_count(h, count, source, cursor, Ghost(site));
+    let ghost start = *segment;
+    let add = expansion::Expansion::Numeric(0, ReplayWord { value: before, origin: None },
+        ReplayWord { value: 1, origin: None });
+    let receipt = segment.expand(add);
+    proof { ordinary_guard_unsealed_rows(&start, segment, add, receipt); }
+    Ghost((observed, receipt.unwrap().1.unwrap()))
+}
 }
 
 // The host supplies the decoded second argument after a successful read.
