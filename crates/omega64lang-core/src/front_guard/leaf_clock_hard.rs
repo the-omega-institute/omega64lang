@@ -3861,6 +3861,7 @@ proof fn ordinary_proper_scalar_run(fs: Seq<Function>, bytes: Seq<u8>, path: Dri
     ensures first + hi - lo <= limit,
         path.v[first + hi - lo].active.vm.frame.pc == hi,
         path.v[first + hi - lo].active.id == id,
+        path.v[first + hi - lo].callers == path.v[first].callers,
         forall |pc: int| lo <= pc < hi ==> #[trigger] ordinary_proper_scalar_edge(fs, path.v, first, id, lo, pc),
     decreases hi - lo,
 {
@@ -3872,6 +3873,7 @@ proof fn ordinary_proper_scalar_run(fs: Seq<Function>, bytes: Seq<u8>, path: Dri
         assert(at < limit);
         ordinary_trial_operand(fs, bytes, path, at);
         assert(ordinary_proper_scalar_edge(fs, v, first, id, lo, hi - 1));
+        assert(v[at + 1].callers == v[at].callers);
     }
 }
 
@@ -4431,6 +4433,336 @@ pub(super) proof fn ordinary_short_child_three_sparse(fs: Seq<Function>, bytes: 
     let ret = ordinary_short_child_three_return(fs, bytes, path, round, visit, first, tail, finish, slots, neg);
     // The certificate consumes run only on the other arm.
     let run = SlotsRun { code: entry.code, test: ret.test };
+    SlotsThreeTrace { entry, body, run, ret }
+}
+
+/// Recover a conditional four-instruction update and the join of its two arms.
+#[verifier::spinoff_prover]
+proof fn ordinary_short_flag(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, pc: int) -> (next: int)
+    requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        0 <= first <= limit < path.v.len(),
+        id < fs.len(), 0 <= pc && pc + 6 < fs[id as int].code@.len(),
+        ({
+            let c = fs[id as int].code@;
+            &&& c[pc].kind == Kind::If((pc + 6) as usize)
+            &&& c[pc + 5].kind == Kind::End(None)
+            &&& forall |p: int| pc + 1 <= p < pc + 5 ==> {
+                let op = (#[trigger] c[p]).kind;
+                matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+            }
+        }),
+        path.v[first].active.id == id, path.v[first].active.vm.frame.pc == pc,
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+    ensures ({
+        let v = path.v;
+        let a = v[first];
+        let take = a.active.vm.stack.last().value != 0;
+        &&& next == first + if take {6int} else {1int}
+        &&& next <= limit && v[next].active.id == id && v[next].active.vm.frame.pc == pc + 6
+        &&& v[next].callers == a.callers
+        &&& string_dispatch(fs, id, a, v[first + 1])
+        &&& take ==> {
+            &&& forall |p: int| pc + 1 <= p < pc + 5 ==>
+                #[trigger] ordinary_proper_scalar_edge(fs, v, first + 1, id, pc + 1, p)
+            &&& string_dispatch(fs, id, v[first + 5], v[next])
+        }
+    }),
+{
+    let v = path.v;
+    let take = v[first].active.vm.stack.last().value != 0;
+    RowTrace::parse_recover_line_control(fs, bytes, v, first, limit);
+    if take {
+        ordinary_proper_scalar_run(fs, bytes, path, first + 1, limit, id, pc + 1, pc + 5);
+        RowTrace::parse_recover_line_control(fs, bytes, v, first + 5, limit);
+        first + 6
+    } else {
+        first + 1
+    }
+}
+
+/// Extract the scalar portions of the existing decoded-code contract.
+#[verifier::spinoff_prover]
+proof fn ordinary_short_three_run_code(fs: Seq<Function>, slots: usize, neg: usize)
+    requires slots_run_code(fs, slots, neg),
+    ensures forall |p: int| p == 44 || 46 <= p < 50 || 51 <= p < 54 || 56 <= p < 60
+        || 61 <= p < 64 || 65 <= p < 68 || 69 <= p < 76 || 77 <= p < 81 || 83 <= p < 87
+        ==> {
+            let op = (#[trigger] fs[slots as int].code@[p]).kind;
+            matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+        },
+{
+    reveal(slots_run_code);
+    let c = fs[slots as int].code@;
+    let instructions = seq![
+        L(Get(13)),If(51),L(Get(0)),L(Push(17920)),Op(8),L(Set(0)),End(None),
+        L(Get(13)),L(Get(7)),Op(10),Call(0),If(61),
+        L(Get(0)),L(Push(16640)),Op(8),L(Set(0)),End(None),
+        L(Push(1)),L(Get(7)),Op(11),If(89),
+        L(Get(13)),L(Push(6)),Op(4),If(83),
+        L(Get(0)),L(Push(34304)),Op(8),L(Set(0)),
+        L(Push(2)),L(Get(7)),Op(11),If(82),
+        L(Get(0)),L(Push(11520)),Op(8),L(Set(0)),End(None),Kind::Else(88),
+        L(Get(0)),L(Push(3584)),Op(8),L(Set(0)),End(None),End(None),End(None)
+    ];
+    assert(SLOTS_RUN@ == instructions) by (compute);
+    assert forall |p: int| p == 44 || 46 <= p < 50 || 51 <= p < 54 || 56 <= p < 60
+        || 61 <= p < 64 || 65 <= p < 68 || 69 <= p < 76 || 77 <= p < 81 || 83 <= p < 87
+        implies {
+            let op = (#[trigger] c[p]).kind;
+            matches!(op, Kind::Local(_) | Kind::Op(0..=11))
+        } by { assert(c[p].kind == instructions[p-44]); }
+}
+
+spec fn ordinary_short_run_head(fs: Seq<Function>, slots: usize, neg: usize, code: SumPart, test: NegCall)
+    -> bool
+{
+    let run = SlotsRun { code, test };
+    let z = code.at;
+    &&& code.at.len() >= 65 && code.steps(fs, slots, 44, 45) && code.trial_start_if(fs, slots, 45, 51)
+    &&& code.trial_start_taken(45) ==> run.store_steps(fs, slots, 46)
+    &&& code.steps(fs, slots, 51, 54) && test.caller == z[54] && test.next == z[55]
+    &&& test.steps(fs, neg) && code.trial_start_if(fs, slots, 55, 61)
+    &&& code.trial_start_taken(55) ==> run.store_steps(fs, slots, 56)
+    &&& code.steps(fs, slots, 61, 64)
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_short_three_run_head(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, slots: usize, neg: usize) -> (out: (int, SumPart, NegCall))
+    requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        slots_run_code(fs, slots, neg), 0 <= first <= limit < path.v.len(),
+        ({
+            let a = path.v[first];
+            &&& a.active.id == slots && a.active.vm.frame.pc == 44
+            &&& path.v[limit].callers.len() <= a.callers.len()
+            &&& matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish)
+        }),
+    ensures ({
+        let (next, code, test) = out;
+        &&& first < next <= limit
+        &&& code.at.len() == 65 && code.ready.len() == 65
+        &&& code.at[44] == path.v[first] && code.at[64] == path.v[next]
+        &&& path.v[next].active.id == slots && path.v[next].active.vm.frame.pc == 64
+        &&& path.v[next].callers == path.v[first].callers
+        &&& ordinary_short_run_head(fs, slots, neg, code, test)
+    }),
+{
+    reveal(slots_run_code);
+    ordinary_short_three_run_code(fs, slots, neg);
+    let v = path.v;
+    let a = v[first];
+    ordinary_proper_scalar_run(fs, bytes, path, first, limit, slots, 44, 45);
+    let q45 = first + 1;
+    let take45 = v[q45].active.vm.stack.last().value != 0;
+    let q51 = ordinary_short_flag(fs, bytes, path, q45, limit, slots, 45);
+    ordinary_proper_scalar_run(fs, bytes, path, q51, limit, slots, 51, 54);
+    let q54 = q51 + 3;
+    let test = ordinary_short_child_not(fs, bytes, path, q54, limit, neg);
+    test.advance(fs, neg);
+    let q55 = q54 + 5;
+    let take55 = v[q55].active.vm.stack.last().value != 0;
+    let q61 = ordinary_short_flag(fs, bytes, path, q55, limit, slots, 55);
+    ordinary_proper_scalar_run(fs, bytes, path, q61, limit, slots, 61, 64);
+    let q64 = q61 + 3;
+    let at = Seq::new(65, |pc: int| {
+        if 44 <= pc <= 45 { v[first + pc - 44] }
+        else if 46 <= pc <= 50 && take45 { v[q45 + pc - 45] }
+        else if 51 <= pc <= 54 { v[q51 + pc - 51] }
+        else if pc == 55 { v[q55] }
+        else if 56 <= pc <= 60 && take55 { v[q55 + pc - 55] }
+        else if 61 <= pc <= 64 { v[q61 + pc - 61] }
+        else { a }
+    });
+    let code = SumPart { at, ready: Seq::new(65, |pc: int| at[pc].active.vm) };
+    reveal(SumPart::steps);
+    reveal(SumPart::edge);
+    assert forall |p: int| p == 44 || take45 && 46 <= p < 50 || 51 <= p < 54
+        || take55 && 56 <= p < 60 || 61 <= p < 64 implies #[trigger] code.edge(fs, slots, p) by {
+        let (base,lo) = if p == 44 { (first,44int) }
+            else if p < 50 { (q45 + 1,46int) }
+            else if p < 54 { (q51,51int) }
+            else if p < 60 { (q55 + 1,56int) }
+            else { (q61,61int) };
+        assert(ordinary_proper_scalar_edge(fs, v, base, slots, lo, p));
+        let i = base + p - lo;
+        assert(at[p] == v[i] && at[p + 1] == v[i + 1]);
+    }
+    assert(ordinary_short_run_head(fs, slots, neg, code, test));
+    (q64, code, test)
+}
+
+spec fn ordinary_short_run_tail(fs: Seq<Function>, slots: usize, code: SumPart, test: NegCall) -> bool {
+    let run = SlotsRun { code, test };
+    &&& code.at.len() > 90
+    &&& code.trial_start_if(fs, slots, 64, 89)
+    &&& code.trial_start_taken(64) ==> run.offset_steps(fs, slots)
+    &&& string_dispatch(fs, slots, code.at[89], code.at[90])
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_short_three_run_tail(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    q64: int, limit: int, slots: usize, neg: usize, test: NegCall) -> (out: (int, SumPart))
+    requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        slots_run_code(fs, slots, neg), 0 <= q64 <= limit < path.v.len(),
+        path.v[q64].active.id == slots, path.v[q64].active.vm.frame.pc == 64,
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+    ensures ({
+        let (next, code) = out;
+        &&& q64 < next <= limit
+        &&& code.at.len() == 91 && code.ready.len() == 91
+        &&& code.at[64] == path.v[q64] && code.at[90] == path.v[next]
+        &&& path.v[next].active.id == slots && path.v[next].active.vm.frame.pc == 90
+        &&& path.v[next].callers == path.v[q64].callers
+        &&& ordinary_short_run_tail(fs, slots, code, test)
+    }),
+{
+    reveal(slots_run_code);
+    ordinary_short_three_run_code(fs, slots, neg);
+    let v = path.v;
+    let a = v[q64];
+    let take64 = v[q64].active.vm.stack.last().value != 0;
+    RowTrace::parse_recover_line_control(fs, bytes, v, q64, limit);
+    let q65 = q64 + 1;
+
+    let mut q68 = q65;
+    let mut q69 = q65;
+    let mut q76 = q65;
+    let mut q82 = q65;
+    let mut q83 = q65;
+    let mut q88 = q65;
+    let mut q89 = q65;
+    let mut take68 = false;
+    let mut take76 = false;
+    if take64 {
+        ordinary_proper_scalar_run(fs, bytes, path, q65, limit, slots, 65, 68);
+        q68 = q65 + 3;
+        take68 = v[q68].active.vm.stack.last().value != 0;
+        RowTrace::parse_recover_line_control(fs, bytes, v, q68, limit);
+        if take68 {
+            q69 = q68 + 1;
+            ordinary_proper_scalar_run(fs, bytes, path, q69, limit, slots, 69, 76);
+            q76 = q69 + 7;
+            take76 = v[q76].active.vm.stack.last().value != 0;
+            q82 = ordinary_short_flag(fs, bytes, path, q76, limit, slots, 76);
+            assert(v[q82].active.kind(fs) == Kind::Else(88) && q82 < limit);
+            RowTrace::launch_vm_step(fs, bytes, v, q82);
+            q88 = q82 + 1;
+        } else {
+            q83 = q68 + 1;
+            ordinary_proper_scalar_run(fs, bytes, path, q83, limit, slots, 83, 87);
+            RowTrace::parse_recover_line_control(fs, bytes, v, q83 + 4, limit);
+            q88 = q83 + 5;
+        }
+        RowTrace::parse_recover_line_control(fs, bytes, v, q88, limit);
+        q89 = q88 + 1;
+    }
+    RowTrace::parse_recover_line_control(fs, bytes, v, q89, limit);
+    let next = q89 + 1;
+    let at = Seq::new(91, |pc: int| {
+        if pc == 64 { a }
+        else if 65 <= pc <= 68 && take64 { v[q65 + pc - 65] }
+        else if 69 <= pc <= 76 && take64 && take68 { v[q69 + pc - 69] }
+        else if 77 <= pc <= 81 && take64 && take68 && take76 { v[q76 + pc - 76] }
+        else if pc == 82 && take64 && take68 { v[q82] }
+        else if 83 <= pc <= 87 && take64 && !take68 { v[q83 + pc - 83] }
+        else if pc == 88 && take64 { v[q88] }
+        else if pc == 89 { v[q89] }
+        else if pc == 90 { v[next] }
+        else { a }
+    });
+    let code = SumPart { at, ready: Seq::new(91, |pc: int| at[pc].active.vm) };
+    reveal(SumPart::steps);
+    reveal(SumPart::edge);
+    assert forall |p: int| take64 && 65 <= p < 68
+        || take64 && take68 && 69 <= p < 76 || take64 && take68 && take76 && 77 <= p < 81
+        || take64 && !take68 && 83 <= p < 87 implies #[trigger] code.edge(fs, slots, p) by {
+        let (base,lo) = if p < 68 { (q65,65int) }
+            else if p < 76 { (q69,69int) }
+            else if p < 81 { (q76 + 1,77int) }
+            else { (q83,83int) };
+        assert(ordinary_proper_scalar_edge(fs, v, base, slots, lo, p));
+        let i = base + p - lo;
+        assert(at[p] == v[i] && at[p + 1] == v[i + 1]);
+    }
+    assert(ordinary_short_run_tail(fs, slots, code, test));
+    (next, code)
+}
+
+/// Project the alternative divisor-three body, containing no loop backedge.
+#[verifier::spinoff_prover]
+proof fn ordinary_short_child_three_run(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, slots: usize, neg: usize) -> (out: (int, SlotsRun))
+    requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        slots_run_code(fs, slots, neg), 0 <= first <= limit < path.v.len(),
+        ({
+            let a = path.v[first];
+            &&& a.active.id == slots && a.active.vm.frame.pc == 44 && a.active.slots.len() == 19
+            &&& !slots_three_sparse(a.active.slots[13].value)
+            &&& a.active.slots[7].value == a.active.slots[13].value
+                & 0u64.wrapping_sub(a.active.slots[13].value)
+            &&& path.v[limit].callers.len() <= a.callers.len()
+            &&& matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish)
+        }),
+    ensures ({
+        let (next, body) = out;
+        &&& first < next <= limit && body.steps(fs, slots, neg)
+        &&& body.start() == path.v[first] && body.end() == path.v[next]
+        &&& body.end().active.id == slots && body.end().active.vm.frame.pc == 90
+        &&& body.end().active.slots.len() == 19 && body.end().callers == path.v[first].callers
+    }),
+{
+    let (q64, head, test) = ordinary_short_three_run_head(fs, bytes, path, first, limit, slots, neg);
+    let (next, tail) = ordinary_short_three_run_tail(fs, bytes, path, q64, limit, slots, neg, test);
+    let code = SumPart { at: head.at + tail.at.skip(65), ready: head.ready.take(64) + tail.ready.skip(64) };
+    reveal(SumPart::steps);
+    reveal(SumPart::edge);
+    assert forall |p: int| 44 <= p < 64 && head.edge(fs, slots, p)
+        || 64 <= p < 90 && tail.edge(fs, slots, p) implies #[trigger] code.edge(fs, slots, p) by {
+        if p < 64 {
+            assert(code.at[p] == head.at[p] && code.at[p + 1] == head.at[p + 1]);
+            assert(code.ready[p] == head.ready[p]);
+        } else {
+            assert(tail.at[64] == head.at[64]);
+            assert(code.at[p] == tail.at[p] && code.at[p + 1] == tail.at[p + 1]);
+            assert(code.ready[p] == tail.ready[p]);
+        }
+    }
+    let body = SlotsRun { code, test };
+    reveal(SlotsRun::steps);
+    assert(body.steps(fs, slots, neg));
+    body.advance(fs, slots, neg);
+    (next, body)
+}
+
+/// Both divisor-three arms now supply the same downstream certificate.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_short_child_three_trace(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    round: TrialDispatch, visit: ShortTrialVisit, first: int, finish: int, slots: usize, neg: usize)
+    -> (trace: SlotsThreeTrace)
+    requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        slots_run_code(fs, slots, neg), visit.on_path(fs, path.v, first, finish, round),
+        round.entered.active.id == slots, round.entered.active.slots[2].value == 3,
+    ensures trace.steps(round, fs, slots, neg),
+        trace.entry.start() == path.v[visit.call + 1],
+        trace.ret.end() == path.v[visit.back - 1],
+{
+    reveal(slots_run_code);
+    reveal(slots_three_return_code);
+    let v = path.v;
+    if slots_three_sparse(round.entered.active.slots[1].value >> 1) {
+        let trace = ordinary_short_child_three_sparse(fs, bytes, path, round, visit, first, finish, slots, neg);
+        assert(trace.entry.start() == round.entered);
+        return trace;
+    }
+    let (head, entry) = ordinary_short_child_start(fs, bytes, path, round, visit, first, finish, slots, neg);
+    entry.advance(fs, slots, neg, v[visit.call]);
+    let limit = visit.back - 1;
+    RowTrace::ordinary_first_shallow(fs, bytes, v, visit.call + 1);
+    let (tail, run) = ordinary_short_child_three_run(fs, bytes, path, head, limit, slots, neg);
+    let ret = ordinary_short_child_three_return(fs, bytes, path, round, visit, first, tail, finish, slots, neg);
+    // The certificate consumes body only on the looping arm.
+    let body = SlotsThreeLoop { visits: seq![], rounds: seq![], leave: entry.end, end: run.end() };
     SlotsThreeTrace { entry, body, run, ret }
 }
 
