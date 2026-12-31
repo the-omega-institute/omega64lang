@@ -44978,6 +44978,140 @@ impl RowTrace {
             Self::ordinary_operation(fs,bytes,v[j],v[j+1],seg[j],seg[j+1])
     }
 
+}
+
+// Only a word from the current segment can still need a local row lookup.
+proof fn ordinary_segment_keeps_word(s: &ReplaySegment, t: &ReplaySegment, word: ReplayWord)
+    requires expansion::sourced(s, word), s.number() <= t.number(),
+        s.number() == t.number() ==> s.goals().len() <= t.goals().len()
+            && t.goals().take(s.goals().len() as int) == s.goals(),
+    ensures expansion::sourced(t, word),
+{
+    if let Some((owner, row)) = word.origin {
+        if owner == t.number() {
+            assert(owner == s.number());
+            assert(row < s.goals().len() && s.goals()[row as int].out == word.value);
+            assert(t.goals().take(s.goals().len() as int)[row as int] == t.goals()[row as int]);
+            assert(t.goals()[row as int] == s.goals()[row as int]);
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_expansion_keeps_word(s: &ReplaySegment, t: &ReplaySegment,
+    e: Expansion, receipt: expansion::Receipt, word: ReplayWord)
+    requires s.shaped(), t.shaped(), expansion::transition(s, t, e, receipt),
+        expansion::sourced(s, word),
+    ensures expansion::sourced(t, word),
+{
+    match receipt {
+        Err(_) => {},
+        Ok((seal, None)) => { expansion::after_reserve(s, t, e, seal); },
+        Ok((seal, Some(written))) => {
+            let start = choose |start: ReplaySegment| #[trigger]
+                expansion::ready(s, &start, expansion::cost(e), Ok(seal))
+                && start.shaped() && expansion::emitted(&start, t, e, written);
+            expansion::after_reserve(s, &start, e, seal);
+            ordinary_segment_keeps_word(&start, t, word);
+        },
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_raw_keeps_word(k: Kind, a: ReplayState, b: ReplayState,
+    s: &ReplaySegment, t: &ReplaySegment, word: ReplayWord)
+    requires k == Kind::Op(25) || k == Kind::Op(26), record_result(k, a, b, s, t),
+        expansion::sourced(s, word),
+    ensures expansion::sourced(t, word),
+{
+    let out = choose |out: crate::procedure::RawStatus|
+        #[trigger] crate::procedure::raw_instruction(k, s, t, a.frame.base,
+            a.stack, b.stack, a.fuel, b.fuel, out) && out.0.is_ok();
+    assert(crate::procedure::can_invoke(k, PRIMITIVES@, 0, a.frame.base, a.stack, a.fuel));
+    let r = choose |r| #[trigger] crate::procedure::raw_completion(k, s, t,
+        a.stack, b.stack, a.fuel, b.fuel, r, out);
+    assert(r.is_ok());
+    let n = a.stack.len()-4;
+    let op = a.stack[n].value;
+    let x = a.stack[n+1];
+    let y = a.stack[n+2];
+    let z = a.stack[n+3];
+    assert(crate::scalar_closure::raw_transition(s, t, k == Kind::Op(26), op, x, y, z, r));
+    if s.number() == t.number() {
+        if crate::business_graph::row_domain(op, x.value, y.value, z.value) {
+            assert(s.nodes().len() != crate::audit_rules::K5_ROWS);
+            assert(t.goals() == s.goals().push(t.goals().last()));
+            assert(t.goals().len() == s.goals().len()+1);
+        } else {
+            assert(*t == *s);
+        }
+        assert(s.goals().len() <= t.goals().len());
+        assert(t.goals().take(s.goals().len() as int) =~= s.goals());
+    }
+    ordinary_segment_keeps_word(s, t, word);
+}
+
+impl RowTrace {
+    #[verifier::spinoff_prover]
+    proof fn ordinary_operation_keeps_word(fs: Seq<Function>, bytes: Seq<u8>,
+        p: RowPoint, q: RowPoint, s: ReplaySegment, t: ReplaySegment, word: ReplayWord)
+        requires Self::ordinary_operation(fs, bytes, p, q, s, t), expansion::sourced(&s, word),
+        ensures expansion::sourced(&t, word),
+    {
+        let k = p.active.kind(fs);
+        match k {
+            Kind::Op(i @ (0..=11 | 27)) => {
+                let len = fs[p.active.id as int].code@.len() as usize;
+                let (a, b, op, _) = choose |a: DataBoundary, b: DataBoundary, op: Operation, d: DispatchStatus| {
+                    &&& a.matches_point(p, s) && b.matches_point(q, t)
+                    &&& #[trigger] a.applied(k, 0, bytes, b, op)
+                    &&& #[trigger] a.control(k, len, b, op, Some(d))
+                    &&& d.0 == Ok(ReplayProgress::Moved)
+                };
+                if i == 27 {
+                    assert(s == t);
+                } else {
+                    match op {
+                        Operation::Numeric(out) => {
+                            assert(out.0.is_ok());
+                            assert(crate::procedure::can_invoke(k, PRIMITIVES@, 0, a.vm.frame.base, a.vm.stack, a.vm.fuel));
+                            let receipt = choose |receipt: expansion::Receipt| #[trigger] crate::procedure::numeric_completion(
+                                i, &s, &t, a.vm.stack, b.vm.stack, a.vm.fuel, b.vm.fuel, receipt, out);
+                            ordinary_expansion_keeps_word(&s, &t, crate::procedure::operands(i, a.vm.stack), receipt, word);
+                        },
+                        _ => { assert(false); },
+                    }
+                }
+            },
+            Kind::If(_) => {
+                let receipt = p.active.branch_receipt(fs, q.active.vm, &s, &t);
+                ordinary_expansion_keeps_word(&s, &t, Expansion::Condition(p.active.vm.stack.last()), receipt, word);
+            },
+            Kind::Op(25 | 26) => ordinary_raw_keeps_word(k, p.active.vm, p.dispatch_input(fs, q), &s, &t, word),
+            _ => {},
+        }
+    }
+
+    /// Preserve an already sourced word along the actual segment sequence.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_path_keeps_word(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+        seg: Seq<ReplaySegment>, start: int, end: int, word: ReplayWord)
+        requires Self::ordinary_edges(fs, bytes, v, seg), 0 <= start <= end < v.len(),
+            expansion::sourced(&seg[start], word),
+        ensures expansion::sourced(&seg[end], word),
+        decreases end - start,
+    {
+        if start < end {
+            Self::ordinary_path_keeps_word(fs, bytes, v, seg, start, end-1, word);
+            let i = end-1;
+            assert(0 <= i < v.len()-1 && i+1 == end);
+            assert(Self::ordinary_operation(fs, bytes, v[i], v[i+1], seg[i], seg[i+1]));
+            Self::ordinary_operation_keeps_word(fs, bytes, v[i], v[i+1], seg[i], seg[i+1], word);
+        }
+    }
+}
+
+impl RowTrace {
     #[verifier::opaque]
     pub open spec fn ordinary_operations(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>) -> bool {
         exists |seg:Seq<ReplaySegment>| #[trigger] Self::ordinary_edges(fs,bytes,v,seg)
@@ -87100,7 +87234,7 @@ pub(crate) use mode_launch::{
     ordinary_parse_init, ordinary_parse_init_edges, ordinary_parse_init_path,
     ordinary_parse_index_call, ordinary_parse_guard_code, ordinary_parse_guard_head,
     OrdinaryRecordedWrite, ordinary_parse_guard_test, ordinary_parse_guard_path,
-    ordinary_parse_count_code, ordinary_parse_count_turns, ordinary_parse_count_path, ordinary_parse_path_heap,
+    ordinary_parse_count_code, ordinary_parse_count_turns, ordinary_parse_count_path, ordinary_parse_path_heap, ordinary_parse_keeps_word,
     ordinary_parse_line_enter, ordinary_parse_line_enter_at,
     ordinary_line_lf_code, ordinary_line_lf_finish, ordinary_line_head_path, ordinary_line_byte_path, ordinary_line_advance_path, ordinary_line_return_path, ordinary_line_bind_return, ordinary_line_limit_step, ordinary_line_waiting_caller, ordinary_line_keep_waiting, ordinary_zero_fields_code, ordinary_zero_fields_finish,
     ordinary_fields_return_site, ordinary_observed_fields_path,
@@ -87117,6 +87251,7 @@ pub(crate) use mode_launch::{
     ordinary_space_measured, ordinary_space_round_path, ordinary_space_visit_start,
     ordinary_space_prefix_state,
     ordinary_field_space_path,
+    ordinary_field_blank_code, ordinary_field_blank_record, ordinary_field_blank_path, ordinary_field_blank_edges, ordinary_field_blank_mask,
 };
 #[cfg(verus_keep_ghost)]
 pub(crate) use replay_link::{ModeAnswer, ModeMachine, Waiting};
