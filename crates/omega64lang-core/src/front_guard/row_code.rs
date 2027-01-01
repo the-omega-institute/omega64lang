@@ -12,7 +12,7 @@ use crate::procedure::Instruction;
 use crate::Layout;
 
 pub(super) const ROW_LIMIT: &[u8; 9] = b"row limit";
-pub(super) const UNKNOWN: &[u8; 17] = b"unknown operation";
+pub(crate) const UNKNOWN: &[u8; 17] = b"unknown operation";
 pub(super) const BAD_OPERAND: &[u8; 16] = b"invalid operand ";
 pub(super) const EXTRA: &[u8; 15] = b"extra operand 4";
 pub(super) const INVALID: &[u8; 8] = b"invalid ";

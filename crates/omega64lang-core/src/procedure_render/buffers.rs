@@ -12548,6 +12548,89 @@ proof fn ordinary_lookup_tail_after_slot(
     assert(2 <= a.heap.words()[word]@.len() <= a.heap.active() <= 256_000_000 <= usize::MAX);
 }
 
+// Stop at the original Call with its fresh message and unchanged line word.
+#[verifier::spinoff_prover]
+fn ordinary_unknown_message_args_model(
+    h: &mut H, segment: &crate::scalar_closure::ReplaySegment, line: u64,
+    compiler: &[u8], start: usize, end: usize,
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(row): Ghost<usize>, Ghost(message): Ghost<usize>, Ghost(p): Ghost<render::Positions>,
+    Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: (u64, Ghost<OrdinaryLineTrace>))
+    requires procedure::valid_program(fs, procedure::PRIMITIVES@),
+        crate::front_guard::ordinary_unknown_message_site(fs, compiler@, row, message, start, end),
+        p.located(fs, compiler@, row, files) && p.at[22].live,
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@.len() == 0 && old(h).memory >= 136 && old(h).fuel >= 2,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == row && a.vm.frame.pc == 22 && a.vm.frame.base == 0 && a.vm.stack.len() == 0
+            &&& a.slots.len() == 24 && a.slots[6].value == 0 && a.slots[4].value == line
+            &&& a.heap.balanced() && a.heap.size() <= 2_000_000
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.vm.fuel == old(h).fuel && a.segment == *segment
+            &&& path.v.last().heaps.last().used()+17 <= crate::mode_transfer::quota()
+        }),
+    ensures ({
+        let (handle, receipt) = out;
+        let (turns, answers, path) = receipt@;
+        let j = trace.2.v.len()-1;
+        let a = trace.0.last();
+        let b = turns[j+1];
+        let c = turns.last();
+        &&& ordinary_line_extends(trace, receipt@)
+        &&& turns.len() == trace.0.len()+2 && answers.len() == trace.1.len()+2
+        &&& path.v.len() == turns.len() && path.seg.len() == turns.len()
+        &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
+        &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, path)
+        &&& b == (ModeMachine { vm: b.vm, heap: c.heap, ..a })
+        &&& c == (ModeMachine { vm: c.vm, ..b }) && c.heap.valid() && c.heap.balanced()
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 23, ..a.vm.frame })
+        &&& c.vm.frame == (crate::control::ReplayFrame { pc: 24, ..a.vm.frame })
+        &&& b.vm.stack == seq![expansion::lit(handle)]
+        &&& c.vm.stack == b.vm.stack.push(a.slots[4]) && c.vm.fuel == final(h).fuel
+        &&& handle == old(h).heap@.len() && final(h).stack@ == seq![handle, line]
+        &&& final(h).memory+136 == old(h).memory && final(h).fuel+2 == old(h).fuel
+        &&& final(h).heap@.len() == old(h).heap@.len()+1
+        &&& final(h).fault == 0 && final(h).mode == 0 && final(h).table == 0
+        &&& final(h).pending == old(h).pending
+        &&& final(h).files == old(h).files && final(h).name == old(h).name
+        &&& final(h).budget == old(h).budget && final(h).bytes == old(h).bytes
+        &&& c.heap.words() == final(h).heap@ && c.heap.free() == final(h).memory
+        &&& path.seg[j+1] == *segment && path.seg.last() == *segment
+        &&& path.v.last().heaps == path.v[j+1].heaps
+        &&& path.v.last().heaps.last().used() == trace.2.v.last().heaps.last().used()+17
+        &&& crate::front_guard::token_bytes(&path.v.last().heaps.last(), handle, crate::front_guard::UNKNOWN@)
+        &&& p.at[24].live
+    }),
+{
+    let ghost (w, o, path) = trace;
+    let ghost a = w.last();
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+        crate::procedure::value_limit();
+        crate::buffer_rules::byte_units();
+        let replay = path.v.last().heaps.last();
+        assert(replay.active() == a.heap.active() && replay.active() <= replay.used());
+        assert(path.seg.len() == path.v.len());
+    }
+    let (handle, Ghost(text)) = binary::ordinary_unknown_message_args_read(
+        h, line, compiler, start, end, Ghost((fs, files, row, message, p)));
+    let ghost heap = {
+        let literal = compiler@.subrange(start as int, end as int);
+        assert(handle == a.heap.size());
+        a.heap.ordinary_text_heap(text.heap, text.memory as usize, literal)
+    };
+    let ghost receipt = crate::front_guard::ordinary_unknown_message_args_path(
+        fs, compiler@, row, message, start, end, w, o, path, heap, handle, text.fuel, h.fuel);
+    proof { assert(ordinary_line_extends(trace, receipt)); }
+    (handle, Ghost(receipt))
+}
+
 // Test the returned word with the original not call and the row's If.
 #[verifier::spinoff_prover]
 fn ordinary_row_name_guard_model(

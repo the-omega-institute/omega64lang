@@ -40,7 +40,7 @@ pub use row_code::{check_parser, Parser};
 #[cfg(verus_keep_ghost)]
 pub(crate) use row_code::parser_code;
 #[cfg(verus_keep_ghost)]
-pub(crate) use row_code::NO_ROWS;
+pub(crate) use row_code::{NO_ROWS, UNKNOWN};
 #[cfg(verus_keep_ghost)]
 use crate::business_graph::{accepts_slot, machine_arity};
 #[cfg(verus_keep_ghost)]
@@ -88713,6 +88713,7 @@ pub(crate) use mode_launch::{
     ordinary_lookup_short_return_code, ordinary_lookup_short_start, ordinary_lookup_short_return_path,
     ordinary_row_name_result_code, ordinary_row_name_result_path,
     ordinary_row_name_guard_code, ordinary_row_name_guard_path,
+    ordinary_unknown_message_site, ordinary_unknown_message_range, ordinary_unknown_message_args_path,
     ordinary_lookup_long_first_code, ordinary_lookup_long_first_start,
     ordinary_lookup_long_first_measured, ordinary_lookup_long_first_path,
     ordinary_lookup_slot_prefix_code, ordinary_lookup_slot_prefix_start,
