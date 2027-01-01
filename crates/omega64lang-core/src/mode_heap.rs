@@ -881,7 +881,34 @@ impl ModeHeap {
         ensures self.store()@ == self.words(),
     {}
 
-    // Reconstruct the counters from the receiver after a successful word append.
+    // Reconstruct the counters from the receiver after a successful append.
+    pub(crate) proof fn ordinary_append_heap(&self, buffers: Vec<Vec<u64>>,
+        free: usize, destination: int, cells: Seq<u64>) -> (next: ModeHeap)
+        requires self.valid(), self.balanced(), self.kind() == 0, self.handle(destination),
+            !streamed(self.kind(), destination),
+            self.active() + cells.len() <= 32_000_000,
+            buffers@.len() == self.size(), free + 8*cells.len() == self.free(),
+            buffers@[destination]@ == self.words()[destination]@ + cells,
+            forall |i: int| 0 <= i < self.size() && i != destination ==> #[trigger] buffers@[i] == self.words()[i],
+        ensures next.valid(), next.balanced(), next.kind() == 0,
+            next.words() == buffers@ && next.free() == free,
+            next.active() == self.active() + cells.len(),
+            self.appended(&next, destination, cells, Ok(())),
+    {
+        byte_units();
+        let live = (self.active() + cells.len()) as usize;
+        let peak = if live > self.high() { live } else { self.high() };
+        let next = ModeHeap { mode: 0, buffers, left: free, live, peak };
+        let n = cells.len() as int;
+        assert(self.stopped(destination, cells, n, Ok(())));
+        assert(self.paid(&next, destination, n));
+        assert(cells.take(n) =~= cells);
+        assert(self.edited(&next, destination, self.words()[destination]@ + cells.take(n)));
+        assert(self.appended(&next, destination, cells, Ok(())));
+        self.preserve_append(&next, destination, cells, Ok(()));
+        next
+    }
+
     pub(crate) proof fn ordinary_word_append_heap(&self, buffers: Vec<Vec<u64>>,
         free: usize, destination: int, word: u64) -> (next: ModeHeap)
         requires self.valid(), self.balanced(), self.kind() == 0, self.handle(destination),
@@ -895,18 +922,8 @@ impl ModeHeap {
             next.active() == self.active() + 1,
             self.appended(&next, destination, seq![word], Ok(())),
     {
-        byte_units();
-        let live = (self.active() + 1) as usize;
-        let peak = if live > self.high() { live } else { self.high() };
-        let next = ModeHeap { mode: 0, buffers, left: free, live, peak };
-        let cells = seq![word];
-        assert(self.stopped(destination, cells, 1, Ok(())));
-        assert(self.paid(&next, destination, 1));
-        assert(self.words()[destination]@ + cells.take(1) =~= self.words()[destination]@.push(word));
-        assert(self.edited(&next, destination, self.words()[destination]@ + cells.take(1)));
-        assert(self.appended(&next, destination, cells, Ok(())));
-        self.preserve_append(&next, destination, cells, Ok(()));
-        next
+        assert(self.words()[destination]@ + seq![word] =~= self.words()[destination]@.push(word));
+        self.ordinary_append_heap(buffers, free, destination, seq![word])
     }
 
     // A new buffer lies above both streams.

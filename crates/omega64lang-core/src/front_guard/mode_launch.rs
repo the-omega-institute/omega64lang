@@ -821,8 +821,18 @@ proof fn launch_gain(k: Kind, bytes: Seq<u8>, words: Seq<alloc::vec::Vec<u64>>, 
     ensures (HeapOp { kind: k, args }).gain(bytes, words) <= projected_buffer_growth(k, args),
 {}
 
+// Cat and Num charge for the words they actually append to the receiver.
+pub(super) open spec fn launch_buffer_charge(k: Kind, bytes: Seq<u8>, a: ModeMachine) -> nat {
+    if matches!(k, Kind::Op(17 | 21)) {
+        let args = a.vm.stack.subrange(a.vm.stack.len()-2, a.vm.stack.len() as int);
+        (HeapOp { kind: k, args }).gain(bytes, a.heap.words())
+    } else {
+        projected_buffer_growth(k, a.vm.stack)
+    }
+}
+
 #[verifier::spinoff_prover]
-proof fn launch_buffer_edge(fs: Seq<Function>, bytes: Seq<u8>, a: ModeMachine, b: ModeMachine,
+proof fn launch_buffer_edge_charged(fs: Seq<Function>, bytes: Seq<u8>, a: ModeMachine, b: ModeMachine,
     heaps: Seq<ReplayHeap>) -> (next: ReplayHeap)
     requires a.heap.kind() == 0, a.id < fs.len(),
         a.vm.frame.pc < fs[a.id as int].code@.len() <= usize::MAX,
@@ -831,15 +841,15 @@ proof fn launch_buffer_edge(fs: Seq<Function>, bytes: Seq<u8>, a: ModeMachine, b
         mode_turn(fs, bytes, a, b, moved()),
         ({
             let k = a.launch_point(heaps).active.kind(fs);
-            &&& projected_buffer_kind(k, bytes)
-            &&& heaps.last().used() + projected_buffer_growth(k, a.vm.stack) <= quota()
+            &&& (projected_buffer_kind(k, bytes) || matches!(k, Kind::Op(17 | 21)))
+            &&& heaps.last().used() + launch_buffer_charge(k, bytes, a) <= quota()
         }),
     ensures ({
         let p = a.launch_point(heaps);
         let q = b.launch_point(heaps.push(next));
         &&& next.valid() && b.heap.valid() && b.heap.kind() == 0
         &&& next.words() == b.heap.words() && crate::mode_heap::covered(&next, &b.heap)
-        &&& next.used() <= heaps.last().used() + projected_buffer_growth(p.active.kind(fs), p.active.vm.stack)
+        &&& next.used() <= heaps.last().used() + launch_buffer_charge(p.active.kind(fs), bytes, a)
         &&& p.active.kind(fs) == Kind::Op(12) ==> next.used() == heaps.last().used()
         &&& matches!(p.active.kind(fs), Kind::Op(13 | 14 | 20)) ==> next == heaps.last()
         &&& b.segment == a.segment && b.id == a.id && b.callers == a.callers && b.slots == a.slots
@@ -879,7 +889,12 @@ proof fn launch_buffer_edge(fs: Seq<Function>, bytes: Seq<u8>, a: ModeMachine, b
         assert(cost.0 == 3 && args.len() == 3);
         assert(args.last() == a.vm.stack.last());
     }
-    launch_gain(k, bytes, a.heap.words(), args);
+    if matches!(k, Kind::Op(17 | 21)) {
+        assert(cost.0 == 2);
+        assert(op.gain(bytes, a.heap.words()) == launch_buffer_charge(k, bytes, a));
+    } else {
+        launch_gain(k, bytes, a.heap.words(), args);
+    }
     crate::audit_rules::buffer_rows();
     assert(op.ready(a.heap.size()));
     let (z, r) = mirror_step(op, bytes, &a.heap, &b.heap, &h, result);
@@ -907,6 +922,35 @@ proof fn launch_buffer_edge(fs: Seq<Function>, bytes: Seq<u8>, a: ModeMachine, b
     assert(p.data_done(fs, bytes, q, ready));
     assert(p.vm_step(fs, bytes, q));
     z
+}
+
+proof fn launch_buffer_edge(fs: Seq<Function>, bytes: Seq<u8>, a: ModeMachine, b: ModeMachine,
+    heaps: Seq<ReplayHeap>) -> (next: ReplayHeap)
+    requires a.heap.kind() == 0, a.id < fs.len(),
+        a.vm.frame.pc < fs[a.id as int].code@.len() <= usize::MAX,
+        a.segment.shaped(), heaps.len() > 0, heaps.last().valid(), a.heap.valid(),
+        heaps.last().words() == a.heap.words(), crate::mode_heap::covered(&heaps.last(), &a.heap),
+        mode_turn(fs, bytes, a, b, moved()),
+        ({
+            let k = a.launch_point(heaps).active.kind(fs);
+            &&& projected_buffer_kind(k, bytes)
+            &&& heaps.last().used() + projected_buffer_growth(k, a.vm.stack) <= quota()
+        }),
+    ensures ({
+        let p = a.launch_point(heaps);
+        let q = b.launch_point(heaps.push(next));
+        &&& next.valid() && b.heap.valid() && b.heap.kind() == 0
+        &&& next.words() == b.heap.words() && crate::mode_heap::covered(&next, &b.heap)
+        &&& next.used() <= heaps.last().used() + projected_buffer_growth(p.active.kind(fs), p.active.vm.stack)
+        &&& p.active.kind(fs) == Kind::Op(12) ==> next.used() == heaps.last().used()
+        &&& matches!(p.active.kind(fs), Kind::Op(13 | 14 | 20)) ==> next == heaps.last()
+        &&& b.segment == a.segment && b.id == a.id && b.callers == a.callers && b.slots == a.slots
+        &&& p.vm_step(fs, bytes, q)
+        &&& RowTrace::ordinary_operation(fs, bytes, p, q, a.segment, b.segment)
+        &&& q.active.vm.frame.pc == p.active.vm.frame.pc + 1
+    }),
+{
+    launch_buffer_edge_charged(fs, bytes, a, b, heaps)
 }
 
 // Recover the literal from the audited compiler source, not the input
@@ -1445,8 +1489,8 @@ proof fn ordinary_buffer_finish(
             let ins = fs[a.id as int].code@[a.vm.frame.pc as int];
             let k = ins.kind;
             &&& a.vm.stack.len() == a.vm.frame.base + ins.depth
-            &&& projected_buffer_kind(k, bytes)
-            &&& heaps.last().used() + projected_buffer_growth(k, a.vm.stack) <= quota()
+            &&& (projected_buffer_kind(k, bytes) || matches!(k, Kind::Op(17 | 21)))
+            &&& heaps.last().used() + launch_buffer_charge(k, bytes, a) <= quota()
             &&& crate::procedure::can_invoke(k, PRIMITIVES@, a.heap.size() as usize,
                 a.vm.frame.base, a.vm.stack, a.vm.fuel)
             &&& mode_completion(k, bytes, a, b, result, Ok(()))
@@ -1456,7 +1500,7 @@ proof fn ordinary_buffer_finish(
         let k = fs[a.id as int].code@[a.vm.frame.pc as int].kind;
         &&& next == heaps.push(next.last()) && next.last().valid()
         &&& next.last().words() == b.heap.words() && crate::mode_heap::covered(&next.last(), &b.heap)
-        &&& next.last().used() <= heaps.last().used() + projected_buffer_growth(k, a.vm.stack)
+        &&& next.last().used() <= heaps.last().used() + launch_buffer_charge(k, bytes, a)
         &&& r == moved() && mode_turn(fs, bytes, a, b, r)
         &&& a.launch_point(heaps).vm_step(fs, bytes, b.launch_point(next))
     }),
@@ -1486,7 +1530,7 @@ proof fn ordinary_buffer_finish(
     });
     assert(mode_host(fs, bytes, a, b, moved()));
     assert(mode_turn(fs, bytes, a, b, moved()));
-    let next = launch_buffer_edge(fs, bytes, a, b, heaps);
+    let next = launch_buffer_edge_charged(fs, bytes, a, b, heaps);
     (heaps.push(next), moved())
 }
 
@@ -8000,10 +8044,10 @@ pub(super) proof fn mode_zero_parse_project_edge(fs: Seq<Function>, bytes: Seq<u
             &&& v.last().heaps.len() > 0 && h.valid()
             &&& h.words() == a.heap.words() && crate::mode_heap::covered(h, &a.heap)
             &&& turned(fs, bytes, w, o, i) && o[i] == moved()
-            &&& projected_parse_kind(fs, bytes, a)
             &&& ({
                 let k = fs[a.id as int].code@[a.vm.frame.pc as int].kind;
-                buffer_kind(k) ==> h.used() + projected_buffer_growth(k, a.vm.stack) <= quota()
+                &&& (projected_parse_kind(fs, bytes, a) || matches!(k, Kind::Op(17 | 21)))
+                &&& buffer_kind(k) ==> h.used() + launch_buffer_charge(k, bytes, a) <= quota()
             })
         }),
     ensures ({
@@ -8018,7 +8062,7 @@ pub(super) proof fn mode_zero_parse_project_edge(fs: Seq<Function>, bytes: Seq<u
         &&& RowTrace::ordinary_prefix(fs, bytes, y) && RowTrace::ordinary_edges(fs, bytes, y, ys)
         &&& z.valid() && b.heap.valid() && b.heap.kind() == 0 && b.segment.shaped()
         &&& z.words() == b.heap.words() && crate::mode_heap::covered(&z, &b.heap)
-        &&& z.used() <= h.used() + projected_buffer_growth(v.last().active.kind(fs), v.last().active.vm.stack)
+        &&& z.used() <= h.used() + launch_buffer_charge(v.last().active.kind(fs), bytes, w[v.len()-1])
         &&& if let Kind::End(Some(head)) = v.last().active.kind(fs) {
             let from = v.last();
             let to = y.last();
@@ -8040,7 +8084,7 @@ pub(super) proof fn mode_zero_parse_project_edge(fs: Seq<Function>, bytes: Seq<u
     assert(p == v.last() && p == a.launch_point(heaps) && seg[i] == a.segment);
     let k = p.active.kind(fs);
     let next = if buffer_kind(k) {
-        let z = launch_buffer_edge(fs, bytes, a, b, heaps);
+        let z = launch_buffer_edge_charged(fs, bytes, a, b, heaps);
         heaps.push(z)
     } else if matches!(k, Kind::Local(_) | Kind::Op(0 | 1 | 2 | 5 | 7 | 8 | 10 | 11)) {
         launch_data_edge(fs, bytes, a, b, heaps);
@@ -8073,8 +8117,223 @@ pub(super) proof fn mode_zero_parse_project_edge(fs: Seq<Function>, bytes: Seq<u
     assert(RowTrace::ordinary_prefix(fs, bytes, y));
     assert(y.last() == q && q.heaps.len() > 0);
     assert(q.heaps.last().valid() && crate::mode_heap::covered(&q.heaps.last(), &b.heap));
-    assert(q.heaps.last().used() <= heaps.last().used() + projected_buffer_growth(k, a.vm.stack));
+    assert(q.heaps.last().used() <= heaps.last().used() + launch_buffer_charge(k, bytes, a));
     (y, ys)
+}
+
+pub(crate) proof fn ordinary_message_body_range(fs: Seq<Function>, bytes: Seq<u8>,
+    parser: Parser,
+) -> (span: (usize, usize))
+    requires parser_code(fs, bytes, parser),
+    ensures ({
+        let id = parser.message;
+        let c = fs[id as int].code@;
+        &&& id < fs.len() && fs[id as int].args == 2 && fs[id as int].slots == 2 && 7 < c.len()
+        &&& c[0].kind == Kind::Local(Local::Get(0))
+        &&& c[1].kind == (Kind::Text { start: span.0, end: span.1 })
+        &&& span.0+9 == span.1 && span.1 <= bytes.len()
+        &&& bytes.subrange(span.0 as int, span.1 as int) == row_code::ON_LINE@
+        &&& c[2].kind == Kind::Op(17)
+        &&& c[3].kind == Kind::Local(Local::Get(0)) && c[4].kind == Kind::Local(Local::Get(1))
+        &&& c[5].kind == Kind::Op(21) && c[6].kind == Kind::Local(Local::Get(0))
+        &&& c[7].kind == Kind::Finish
+    }),
+{
+    row_code::parser_facts(fs, bytes, parser);
+    let c = fs[parser.message as int].code@;
+    assert(row_code::shape(fs, parser.message, 2, 2));
+    assert(row_code::message_code(c, bytes, parser));
+    assert(row_code::ON_LINE@.len() == 9);
+    match c[1].kind {
+        Kind::Text { start, end } => {
+            assert(start <= end <= bytes.len());
+            assert(bytes.subrange(start as int, end as int) == row_code::ON_LINE@);
+            assert(start+9 == end);
+            (start, end)
+        },
+        _ => { assert(false); (0, 0) },
+    }
+}
+
+// The first Get and Text on the original message child.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_message_text_path(
+    fs: Seq<Function>, bytes: Seq<u8>, parser: Parser,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, heap: ModeHeap, fuel: usize,
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires parser_code(fs, bytes, parser), valid_program(fs, PRIMITIVES@),
+        fs[parser.message as int].code@.len() <= usize::MAX,
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
+        mode_zero_parse_prefix(fs, bytes, w, path),
+        ({
+            let a = w.last();
+            &&& a.id == parser.message && a.vm.frame.pc == 0 && a.vm.frame.base == 0
+            &&& a.vm.stack.len() == 0 && a.slots.len() == 2 && fuel+2 == a.vm.fuel
+            &&& a.heap.size() <= crate::buffer_rules::HANDLE_LIMIT
+            &&& a.heap.text_effect(&heap, row_code::ON_LINE@, Ok(a.heap.size() as usize))
+            &&& path.v.last().heaps.last().used()+9 <= quota()
+        }),
+    ensures ({
+        let (turns, answers, extended) = out;
+        let a = w.last();
+        let b = turns.last();
+        let handle = a.heap.size() as u64;
+        &&& turns.len() == w.len()+2 && answers.len()+1 == turns.len()
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
+        &&& extended.start == path.start && extended.budget == path.budget
+        &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
+        &&& extended.v.take(path.v.len() as int) == path.v && extended.seg.take(path.seg.len() as int) == path.seg
+        &&& b == (ModeMachine { vm: b.vm, heap, ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 2, ..a.vm.frame })
+        &&& b.vm.stack == seq![a.slots[0], expansion::lit(handle)] && b.vm.fuel == fuel
+        &&& extended.v.last().heaps.last().used() <= path.v.last().heaps.last().used()+9
+    }),
+{
+    let (start, end) = ordinary_message_body_range(fs, bytes, parser);
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    let a = w.last();
+    let code = fs[a.id as int].code@;
+    assert(crate::procedure::valid_function(fs, PRIMITIVES@, a.id as int));
+    crate::procedure::next_depth(fs, PRIMITIVES@, a.id as int, 0, false, 0, 1);
+    assert(code[1].depth == 1);
+    let heaps = path.v.last().heaps;
+    let (pushed, _) = ordinary_launch_tail_get(fs, bytes, a, heaps, 0, (fuel+1) as usize);
+    let visit = seq![a, pushed];
+    assert(mode_turn(fs, bytes, visit[0], visit[1], moved()));
+    assert(projected_parse_kind(fs, bytes, a));
+    let (turns, answers, with_get) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
+    ordinary_parse_path_heap(fs, bytes, turns, with_get);
+    ordinary_line_project_record_at(fs, bytes, turns, with_get, w.len()-1);
+    ordinary_line_project_record_at(fs, bytes, turns, with_get, w.len() as int);
+    reveal(mode_zero_parse_prefix);
+    RowTrace::launch_vm_step(fs, bytes, with_get.v, w.len()-1);
+    ordinary_parse_guard_heap_step(fs, bytes, path.v.last(), with_get.v.last());
+    assert(with_get.v.last().heaps == heaps);
+    let kind = Kind::Text { start, end };
+    let word = arg(a.heap.size() as u64);
+    let vm = ReplayState {
+        frame: crate::control::ReplayFrame { pc: 2, ..a.vm.frame },
+        stack: pushed.vm.stack.push(word), fuel,
+    };
+    let b = ModeMachine { vm, heap, ..pushed };
+    let result: crate::mode_heap::ModeResult = Ok(Some(word));
+    crate::procedure::buffer_arity(kind);
+    crate::procedure::value_limit();
+    assert(pushed.vm.stack.len() == 1 && pushed.vm.fuel == fuel+1);
+    assert(mode_completion(kind, bytes, pushed, b, result, Ok(()))) by {
+        assert(pushed.vm.stack.subrange(1, 1) =~= Seq::<ReplayWord>::empty());
+        assert(pushed.vm.stack.take(1) =~= pushed.vm.stack);
+        assert(crate::mode_heap::issued(Ok(a.heap.size() as usize)) == result);
+        assert(pushed.heap.text_effect(&b.heap, bytes.subrange(start as int, end as int),
+            Ok(a.heap.size() as usize)));
+        assert(crate::mode_heap::mode_effect(kind, bytes, &pushed.heap, &b.heap, Seq::empty(), result));
+    }
+    ordinary_buffer_finish(fs, bytes, pushed, b, with_get.v.last().heaps, result);
+    let (all, done) = ordinary_launch_tail_extend(fs, bytes, turns, answers, b);
+    ordinary_parse_keep_prefix(fs, bytes, all, with_get);
+    ordinary_parse_turn_at(fs, bytes, all, done, w.len() as int, (w.len()+1) as int);
+    reveal(projected_launch);
+    let (v, seg) = mode_zero_parse_project_edge(fs, bytes, all, done, with_get.v, with_get.seg);
+    let extended = DrivePath { v, seg, ..with_get };
+    assert(mode_zero_parse_prefix(fs, bytes, all, extended));
+    assert(all.take(w.len() as int) =~= w);
+    assert(done.take(o.len() as int) =~= o);
+    assert(v.take(path.v.len() as int) =~= path.v);
+    assert(seg.take(path.seg.len() as int) =~= path.seg);
+    (all, done, extended)
+}
+
+// Lift the observed Cat or Num into the original ordinary path.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_message_append_path(
+    fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath,
+    operation: usize, buffers: alloc::vec::Vec<alloc::vec::Vec<u64>>, free: usize, fuel: usize,
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
+        mode_zero_parse_prefix(fs, bytes, w, path),
+        ({
+            let a = w.last();
+            let pc = if operation == 17 { 2int } else { 5int };
+            let destination = a.vm.stack[0].value as int;
+            let argument = a.vm.stack[1].value;
+            let cells = if operation == 17 { a.heap.words()[argument as int]@ }
+                else { crate::mode_heap::digits(argument) };
+            &&& matches!(operation, 17 | 21) && a.id < fs.len()
+            &&& pc+1 < fs[a.id as int].code@.len() <= usize::MAX
+            &&& fs[a.id as int].code@[pc].kind == Kind::Op(operation)
+            &&& fs[a.id as int].code@[pc].depth == 2
+            &&& a.vm.frame.pc == pc && a.vm.frame.base == 0 && a.vm.stack.len() == 2
+            &&& a.heap.balanced() && a.heap.size() <= usize::MAX
+            &&& 6 <= destination < a.heap.size()
+            &&& operation == 17 ==> 6 <= argument < a.heap.size()
+            &&& a.heap.active()+cells.len() <= 32_000_000
+            &&& path.v.last().heaps.last().used()+cells.len() <= quota()
+            &&& buffers@.len() == a.heap.size() && free+8*cells.len() == a.heap.free()
+            &&& buffers@[destination]@ == a.heap.words()[destination]@ + cells
+            &&& forall |i: int| 0 <= i < a.heap.size() && i != destination ==>
+                (#[trigger] buffers@[i]) == a.heap.words()[i]
+            &&& fuel+3 == a.vm.fuel
+        }),
+    ensures ({
+        let (turns, answers, extended) = out;
+        let a = w.last();
+        let b = turns.last();
+        let cells = if operation == 17 { a.heap.words()[a.vm.stack[1].value as int]@ }
+            else { crate::mode_heap::digits(a.vm.stack[1].value) };
+        &&& turns.len() == w.len()+1 && answers.len() == o.len()+1
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
+        &&& extended.start == path.start && extended.budget == path.budget
+        &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
+        &&& extended.v.take(path.v.len() as int) == path.v && extended.seg.take(path.seg.len() as int) == path.seg
+        &&& b == (ModeMachine { vm: b.vm, heap: b.heap, ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: (a.vm.frame.pc+1) as usize, ..a.vm.frame })
+        &&& b.vm.stack.len() == 0 && b.vm.fuel == fuel
+        &&& b.heap.words() == buffers@ && b.heap.free() == free && b.heap.balanced()
+        &&& b.heap.active() == a.heap.active()+cells.len() && b.heap.size() == a.heap.size()
+        &&& extended.v.last().heaps.last().used() <= path.v.last().heaps.last().used()+cells.len()
+    }),
+{
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    let a = w.last();
+    let kind = Kind::Op(operation);
+    let destination = a.vm.stack[0].value as int;
+    let argument = a.vm.stack[1].value;
+    let cells = if operation == 17 { a.heap.words()[argument as int]@ }
+        else { crate::mode_heap::digits(argument) };
+    let heap = a.heap.ordinary_append_heap(buffers, free, destination, cells);
+    let vm = ReplayState {
+        frame: crate::control::ReplayFrame { pc: (a.vm.frame.pc+1) as usize, ..a.vm.frame },
+        stack: Seq::empty(), fuel,
+    };
+    let b = ModeMachine { vm, heap, ..a };
+    let heaps = path.v.last().heaps;
+    crate::procedure::buffer_arity(kind);
+    crate::procedure::value_limit();
+    let result = crate::mode_heap::done(Ok(()));
+    assert(crate::mode_heap::op_effect(operation, &a.heap, &heap, destination as u64, argument, 0, result));
+    assert(mode_completion(kind, bytes, a, b, result, Ok(()))) by {
+        assert(a.vm.stack.subrange(0, 2) =~= a.vm.stack);
+        assert(a.vm.stack.take(0) =~= b.vm.stack);
+        assert(result == Ok(None));
+        assert(crate::mode_heap::mode_effect(kind, bytes, &a.heap, &b.heap, a.vm.stack, result));
+    }
+    assert(launch_buffer_charge(kind, bytes, a) == cells.len());
+    ordinary_buffer_finish(fs, bytes, a, b, heaps, result);
+    let (turns, answers) = ordinary_launch_tail_extend(fs, bytes, w, o, b);
+    ordinary_parse_keep_prefix(fs, bytes, turns, path);
+    ordinary_parse_turn_at(fs, bytes, turns, answers, w.len()-1, w.len() as int);
+    reveal(projected_launch);
+    let (v, seg) = mode_zero_parse_project_edge(fs, bytes, turns, answers, path.v, path.seg);
+    let extended = DrivePath { v, seg, ..path };
+    reveal(mode_zero_parse_prefix);
+    assert(mode_zero_parse_prefix(fs, bytes, turns, extended));
+    (turns, answers, extended)
 }
 
 // The loop guard and the final rows test both read a length without
