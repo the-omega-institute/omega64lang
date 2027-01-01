@@ -25951,6 +25951,7 @@ pub closed spec fn lookup_index(fs:Seq<Function>,bytes:Seq<u8>,parse:usize) -> b
             let index = bytes.subrange(start as int,end as int);
             &&& start <= end <= bytes.len() && index.len() == 64
             &&& crate::business_input::catalogue_index(index,crate::business_verdict::names())
+            &&& forall |slot: int| 0 <= slot < 64 ==> (#[trigger] index[slot] as u64).wrapping_sub(48) <= 33
         },
         _ => false,
     }
@@ -25965,6 +25966,13 @@ pub(crate) open spec fn lookup_index_payload(fs: Seq<Function>, bytes: Seq<u8>, 
         },
         _ => Seq::empty(),
     }
+}
+
+pub(crate) proof fn lookup_index_cell_bound(fs: Seq<Function>, bytes: Seq<u8>, parse: usize, slot: int)
+    requires lookup_index(fs, bytes, parse), 0 <= slot < 64,
+    ensures (lookup_index_payload(fs, bytes, parse)[slot] as u64).wrapping_sub(48) <= 33,
+{
+    reveal(lookup_index);
 }
 }
 
@@ -36519,6 +36527,24 @@ pub open spec fn op_names_table(z:ReplayHeap,n:int) -> bool {
     &&& forall |i:int| 0 <= i < 33 ==> (#[trigger] z.words()[n]@[i]) == n+1+i
         && token_bytes(&z,(n+1+i) as u64,crate::business_verdict::names()[i])
 }
+// A later allocation may change the heap counters while leaving the actual
+// table and all 33 name handles in the original words prefix.
+#[verifier::spinoff_prover]
+pub(crate) proof fn op_names_table_preserved(before: ReplayHeap, after: ReplayHeap, names: int)
+    requires op_names_table(before, names), after.valid(), before.words().len() <= after.words().len(),
+        after.words().take(names+34) == before.words().take(names+34),
+    ensures op_names_table(after, names),
+{
+    let old_words = before.words();
+    let words = after.words();
+    let limit = names+34;
+    crate::buffer_rules::replay_limits();
+    assert forall |i: int| names <= i < limit implies #[trigger] words[i] == old_words[i] by {
+        assert(words.take(limit)[i] == words[i] && old_words.take(limit)[i] == old_words[i]);
+    }
+    main_names_preserve(before, after, names);
+}
+
 
 impl RowTrace {
     // Positions are trace indices. The actual PCs, arguments, table
@@ -88700,6 +88726,8 @@ pub(crate) use mode_launch::{
     ordinary_lookup_hit_branch_code, ordinary_lookup_hit_branch_start,
     ordinary_lookup_hit_branch_measured, ordinary_lookup_hit_branch_path,
     ordinary_lookup_zero_return_code, ordinary_lookup_zero_return_start, ordinary_lookup_zero_return_path,
+    ordinary_lookup_name_read_code, ordinary_lookup_name_read_start,
+    ordinary_lookup_name_read_measured, ordinary_lookup_name_read_path,
     ordinary_row_limit_code, ordinary_row_limit_start, ordinary_row_limit_measured,
     ordinary_row_limit_path,
     ordinary_parse_advance_code, ordinary_parse_advance_path,

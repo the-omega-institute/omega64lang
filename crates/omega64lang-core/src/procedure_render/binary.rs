@@ -4138,6 +4138,72 @@ pub(super) fn ordinary_lookup_hit_branch_run(
     ((hit, taken), Ghost(steps))
 }
 
+// Read the name selected by the actual nonzero lookup candidate.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_lookup_name_read(
+    h: &mut H, names: u64, hit: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions)>,
+) -> (out: (u64, Ghost<Seq<(Seq<u64>, u64)>>))
+    requires ({
+        let (fs, bytes, files, row, lookup, p) = site;
+        &&& lookup < row < fs.len() && 17 < fs[row as int].code@.len()
+        &&& fs[row as int].code@[17].kind == Kind::Call(lookup)
+        &&& crate::front_guard::lookup_body(fs, row) && procedure::valid_program(fs, PRIMITIVES@)
+        &&& p.located(fs, bytes, lookup, files) && p.at[36].live
+    }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@.len() == 0 && old(h).fuel >= 11,
+        old(h).valid(names) && !crate::buffer_rules::is_stream_spec(0, names),
+        old(h).heap@[names as int]@.len() == 33, 1 <= hit <= 33,
+    ensures ({
+        let (name, receipt) = out;
+        let steps = receipt@;
+        &&& name == old(h).heap@[names as int]@[(hit-1) as int]
+        &&& steps.len() == 5
+        &&& steps[0].0 == seq![names] && steps[0].1+1 == old(h).fuel
+        &&& steps[1].0 == seq![names, hit] && steps[1].1+2 == old(h).fuel
+        &&& steps[2].0 == seq![names, hit, 1u64] && steps[2].1+3 == old(h).fuel
+        &&& steps[3].0 == seq![names, (hit-1) as u64] && steps[3].1+7 == old(h).fuel
+        &&& steps[4] == (final(h).stack@, final(h).fuel)
+        &&& final(h).stack@ == seq![name] && final(h).fuel+11 == old(h).fuel
+        &&& final(h).fault == 0 && old(h).env(final(h)) && final(h).heap@ == old(h).heap@
+        &&& site.5.at[41].live
+    }),
+{
+    proof {
+        let (fs, bytes, files, row, lookup, p) = site;
+        crate::front_guard::ordinary_lookup_name_read_code(fs, row, lookup);
+        render::flow::follow(p, fs, bytes, files, lookup, 36, 37);
+        render::flow::follow(p, fs, bytes, files, lookup, 37, 38);
+        render::flow::follow(p, fs, bytes, files, lookup, 38, 39);
+        render::flow::follow(p, fs, bytes, files, lookup, 39, 40);
+        render::flow::follow(p, fs, bytes, files, lookup, 40, 41);
+        assert forall |pc: int| 36 <= pc < 41 implies #[trigger] p.emit[pc] by {
+            assert(pc == 36 || pc == 37 || pc == 38 || pc == 39 || pc == 40);
+            render::flow::emitted(p, fs, bytes, files, lookup, pc);
+            ordinary_guard_statement(p, fs, bytes, files, lookup, pc);
+        }
+    }
+    let _ = h.p(names);
+    let ghost table = (h.stack@, h.fuel);
+    let _ = h.p(hit);
+    let ghost candidate = (h.stack@, h.fuel);
+    let _ = h.p(1);
+    let ghost args = (h.stack@, h.fuel);
+    let _ = h.op(1);
+    let ghost index = (h.stack@, h.fuel);
+    proof {
+        assert((hit as int-1) % 0x10000000000000000 == hit as int-1);
+        assert(index.0 =~= seq![names, (hit-1) as u64]);
+        assert(h.view_cells(names) == old(h).heap@[names as int]@);
+        assert(h.ordinary_at_input());
+    }
+    let _ = h.op(14);
+    let name = h.stack[0];
+    let ghost steps = seq![table, candidate, args, index, (h.stack@, h.fuel)];
+    (name, Ghost(steps))
+}
+
 // The four emitted statements update the cursor on the current receiver.
 // The closing brace has no H operation, including no tick.
 #[verifier::spinoff_prover]
