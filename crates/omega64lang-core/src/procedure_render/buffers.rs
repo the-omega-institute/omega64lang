@@ -13709,6 +13709,71 @@ fn ordinary_row_width_call_model(
     (value, Ghost(next))
 }
 
+// Consume the original tagged operation and record Eq before taking the If.
+#[verifier::spinoff_prover]
+fn ordinary_width_zero_test_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, operation: ReplayWord,
+    compiler: &[u8], Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(width): Ghost<usize>, Ghost(p): Ghost<render::Positions>, Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<(bool, Ghost<OrdinaryLineTrace>), crate::scalar_closure::SealFault>)
+    requires crate::front_guard::ordinary_width_zero_code(fs, width),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        p.located(fs, compiler@, width, files) && p.at[0].live,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == width && a.vm.frame.pc == 0 && a.vm.frame.base == 0
+            &&& a.vm.stack.len() == 0 && a.slots == seq![operation]
+            &&& a.vm.fuel == old(h).fuel && a.segment == *old(segment) && a.segment.shaped()
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+        }),
+        old(h).fault == 0 && old(h).stack@.len() == 0 && 7 <= old(h).fuel <= usize::MAX,
+    ensures final(h).fault == 0 && final(h).heap@ == old(h).heap@,
+        old(h).env(final(h)) && final(segment).shaped(),
+        out.is_err() ==> final(h).fuel+6 == old(h).fuel || final(h).fuel+7 == old(h).fuel,
+        out.is_ok() ==> ({
+            let (zero, view) = out.unwrap();
+            let (w, o, path) = view@;
+            let a = trace.0.last();
+            let b = w.last();
+            &&& ordinary_line_extends(trace, view@)
+            &&& w.len() == trace.0.len()+4 && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& zero == (operation.value == 19)
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: if zero { 4 } else { 7 }, ..a.vm.frame })
+            &&& b == (ModeMachine { vm: b.vm, segment: *final(segment), ..a })
+            &&& b.vm.stack.len() == 0 && final(h).stack@.len() == 0
+            &&& b.vm.fuel == final(h).fuel && final(h).fuel+7 == old(h).fuel
+            &&& path.v.last().heaps == trace.2.v.last().heaps && path.seg.last() == *final(segment)
+            &&& p.at[b.vm.frame.pc as int].live
+            &&& ordinary_line_keeps_frame(trace, view@, false)
+        }),
+{
+    binary::ordinary_width_zero_eq_read(h, operation.value, Ghost((fs, compiler@, files, width, p)));
+    let ghost measured = (h.stack@, h.fuel);
+    let (eq_seal, eq) = segment.expand(expansion::Expansion::Numeric(10, operation, crate::control::literal(19)))?;
+    let eq = eq.unwrap();
+    let ghost compared = *segment;
+    let zero = binary::ordinary_width_zero_if_read(h, Ghost((fs, compiler@, files, width, p)));
+    let (branch_seal, branch) = segment.expand(expansion::Expansion::Condition(eq.0))?;
+    let branch = branch.unwrap();
+    let ghost (w, o, path) = trace;
+    let ghost next = crate::front_guard::ordinary_width_zero_test_path(
+        fs, compiler@, width, w, o, path, measured, h.fuel as usize, compared, *segment,
+        (eq_seal, eq), (branch_seal, branch));
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+        assert(ordinary_line_extends(trace, next));
+        assert(w[w.len()-1] == w.last() && next.0[w.len()-1] == w.last());
+        assert(ordinary_line_keeps_frame(trace, next, false));
+    }
+    Ok((zero, Ghost(next)))
+}
+
 // Finish a short lookup and use its original zero as the parent's condition.
 #[verifier::spinoff_prover]
 fn ordinary_operation_lookup_short_case(

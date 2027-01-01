@@ -3897,6 +3897,68 @@ pub(super) fn ordinary_row_first_field_read(
     (field, Ghost(steps))
 }
 
+// Read the first width comparison before recording its branch.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_width_zero_eq_read(
+    h: &mut H, operation: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+)
+    requires ({
+        let (fs, bytes, files, width, p) = site;
+        &&& crate::front_guard::ordinary_width_zero_code(fs, width)
+        &&& procedure::valid_program(fs, PRIMITIVES@)
+        &&& p.located(fs, bytes, width, files) && p.at[0].live
+    }),
+        old(h).fault == 0 && old(h).stack@.len() == 0 && old(h).fuel >= 6,
+    ensures final(h).fault == 0 && final(h).stack@ == seq![(operation == 19) as u64],
+        final(h).fuel+6 == old(h).fuel && old(h).env(final(h)) && final(h).heap@ == old(h).heap@,
+        site.4.at[3].live,
+{
+    proof {
+        let (fs, bytes, files, width, p) = site;
+        reveal(procedure::valid_program);
+        render::flow::follow(p, fs, bytes, files, width, 0, 1);
+        render::flow::follow(p, fs, bytes, files, width, 1, 2);
+        render::flow::follow(p, fs, bytes, files, width, 2, 3);
+        assert forall |i: int| 0 <= i < 3 implies #[trigger] p.emit[i] by {
+            assert(i == 0 || i == 1 || i == 2);
+            render::flow::emitted(p, fs, bytes, files, width, i);
+            ordinary_guard_statement(p, fs, bytes, files, width, i);
+        }
+    }
+    let _ = h.p(operation);
+    let _ = h.p(19);
+    let _ = h.op(10);
+}
+
+// Take the actual comparison result at the original width If.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_width_zero_if_read(
+    h: &mut H, Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+) -> (taken: bool)
+    requires ({
+        let (fs, bytes, files, width, p) = site;
+        &&& crate::front_guard::ordinary_width_zero_code(fs, width)
+        &&& procedure::valid_program(fs, PRIMITIVES@)
+        &&& p.located(fs, bytes, width, files) && p.at[3].live
+    }),
+        old(h).fault == 0 && old(h).stack@.len() == 1 && old(h).fuel >= 1,
+    ensures taken == (old(h).stack@.last() != 0),
+        final(h).fault == 0 && final(h).stack@.len() == 0 && final(h).fuel+1 == old(h).fuel,
+        old(h).env(final(h)) && final(h).heap == old(h).heap,
+        site.4.at[4].live && site.4.at[7].live,
+{
+    proof {
+        let (fs, bytes, files, width, p) = site;
+        reveal(procedure::valid_program);
+        render::flow::follow(p, fs, bytes, files, width, 3, 4);
+        render::flow::follow(p, fs, bytes, files, width, 3, 7);
+        render::flow::emitted(p, fs, bytes, files, width, 3);
+        ordinary_guard_statement(p, fs, bytes, files, width, 3);
+    }
+    h.take() != 0
+}
+
 // Save and reload the word returned by the original lookup call.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_row_name_result_read(
