@@ -88730,6 +88730,7 @@ pub(crate) use mode_launch::{
     ordinary_lookup_name_read_measured, ordinary_lookup_name_read_path,
     ordinary_lookup_compare_code, ordinary_lookup_compare_start,
     ordinary_lookup_compare_measured, ordinary_lookup_compare_path,
+    ordinary_lookup_match_return_code, ordinary_lookup_compare_return_start, ordinary_lookup_compare_return_path,
     ordinary_row_limit_code, ordinary_row_limit_start, ordinary_row_limit_measured,
     ordinary_row_limit_path,
     ordinary_parse_advance_code, ordinary_parse_advance_path,
