@@ -2692,6 +2692,18 @@ where
         ordinary_first_visit_from_native_guard(h, guarded, compiler, input,
             Ghost(program@), Ghost(files), Ghost(initial), Ghost(sites))?
     };
+    let visit = match visit {
+        NativeOrdinaryFirstVisit::Operation(operation) => {
+            if operation.3.value == 0 {
+                let prefix = ordinary_native_unknown_message_prefix(h, operation, program, compiler, parse,
+                    Ghost(files), Ghost(initial), Ghost(sites), Ghost(native_read_bytes(source)), Ghost(parser));
+                NativeOrdinaryFirstVisit::UnknownArguments(prefix)
+            } else {
+                NativeOrdinaryFirstVisit::Operation(operation)
+            }
+        },
+        other => other,
+    };
     Ok(Some(visit))
 }
 
@@ -9908,6 +9920,7 @@ fn ordinary_field_scan_loop_model(
             &&& a.id == sites.fields && a.vm.frame.pc == 83 && a.vm.frame.base == 0 && a.vm.stack.len() == 0
             &&& a.callers == entry.0.0.last().callers
             &&& a.slots.len() == 7 && a.slots[4] == table && a.heap.handle(table.value as int)
+            &&& a.heap.balanced()
             &&& a.heap.words()[table.value as int]@.len() == run.log.len() <= 5
             &&& a.heap.words() == final(h).heap@ && a.heap.free() == final(h).memory
             &&& final(h).heap@.take(table.value as int) == old(h).heap@.take(table.value as int)
@@ -10080,6 +10093,7 @@ fn ordinary_nonempty_field_scan_model(
             &&& b.id == sites.parse && b.vm.frame == (crate::control::ReplayFrame { pc: 26, ..a.vm.frame })
             &&& b.callers == a.callers && b.slots == a.slots && b.vm.stack == seq![table]
             &&& b.vm.fuel == final(h).fuel && b.heap.words() == final(h).heap@ && b.heap.free() == final(h).memory
+            &&& b.heap.balanced()
             &&& b.heap.handle(table.value as int) && b.heap.words()[table.value as int]@.len() == run.log.len() <= 5
             &&& run.heap.len() > 0 && run.heap.last() == next.2.v.last().heaps.last()
             &&& final(h).heap@.take(table.value as int) == old(h).heap@
@@ -10181,6 +10195,7 @@ spec fn ordinary_line_gate_result(
     &&& b.slots == a.slots.update(5, run.line.end.slots[1]).update(6, table) && b.callers == a.callers
     &&& b.vm.stack.len() == 0 && b.vm.fuel == after.fuel
     &&& b.heap.words() == after.heap@ && b.heap.free() == after.memory && b.segment == *segment
+    &&& b.heap.balanced()
     &&& b.heap.handle(table.value as int) && expansion::sourced(segment, table)
     &&& length == run.log.len() <= 5 && length == handles && length == b.heap.words()[table.value as int]@.len()
     &&& after.heap@.take(table.value as int) == before.heap@
@@ -10323,6 +10338,7 @@ spec fn ordinary_nonempty_line_scan_result(
         let words = crate::front_guard::ordinary_row_call_setup_words(slots);
         let (arguments, rows_length) = actual.unwrap();
         &&& actual is Some && row is Some && j >= trace.0.len()
+        &&& b.heap.balanced()
         &&& parent.id == sites.parse && parent.slots == slots && parent.callers == a.callers
         &&& parent.vm.frame == (crate::control::ReplayFrame { pc: 30, ..a.vm.frame })
         &&& call.id == sites.parse && call.slots == slots
@@ -10529,6 +10545,7 @@ fn ordinary_first_row_count_model(
             &&& ordinary_line_fields_input(final(h), final(segment), fs, compiler@, sites.parse, next, 1, cursor, input)
             &&& counted.value == *final(count) == 1 && expansion::sourced(final(segment), counted)
             &&& a.slots == trace.0.last().slots.update(4, counted) && a.heap == trace.0.last().heap
+            &&& next.2.v.last().heaps == trace.2.v.last().heaps
             &&& old(h).heap@ == final(h).heap@ && final(h).fuel == 499999768 && parse_at.at[19].live
             &&& final(h).fuel >= ordinary_line_fields_cost(input, cursor)+15
             &&& final(h).fuel >= need+(if handles > 0 { 15int } else { 0 })
@@ -10606,6 +10623,8 @@ fn ordinary_first_counted_row_model(
             let (ready, before) = receipt@;
             &&& ordinary_line_extends(trace, ready) && ready.0.len() >= 121
             &&& before.heap@ == old(h).heap@ && before.fuel == 499999768
+            &&& ready.2.v.last().heaps.last().used() <= ordinary_initial_replay_charge()+64
+            &&& ready.2.v.last().heaps.last().words().len() == 44
             &&& ready.0.last().slots == trace.0.last().slots.update(4, counted)
             &&& *final(count) == 1
             &&& counted.value == *final(count) && expansion::sourced(final(segment), counted)
@@ -10644,6 +10663,10 @@ fn ordinary_first_counted_row_model(
     proof {
         assert(ordinary_line_extends(trace, ready) && ready.0.len() >= 121);
         assert(before.heap@ == old(h).heap@ && before.fuel == 499999768);
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, trace.0, trace.2);
+        assert(ready.2.v.last().heaps == trace.2.v.last().heaps);
+        assert(trace.2.v.last().heaps.last().words() == trace.0.last().heap.words());
+        assert(ready.2.v.last().heaps.last().words().len() == 44);
         assert(ready.0.last().slots == trace.0.last().slots.update(4, counted));
         assert(counted.value == *count == 1 && expansion::sourced(segment, counted));
         assert(locals@ =~= seq![rows, names, index, counted.value]);
@@ -10789,6 +10812,7 @@ fn ordinary_first_row_operation_field(
         let (field, view) = out.unwrap();
         let (w, o, path) = view@;
         let a = w.last();
+        let run = scan.3@.0.2;
         &&& ordinary_line_extends(scan.3@.0.0, view@)
         &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
         &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
@@ -10802,6 +10826,7 @@ fn ordinary_first_row_operation_field(
         &&& field > scan.0.value && a.slots[4] == trace.0.last().slots[4]
         &&& final(h).stack@ == values(a.vm.stack) && a.vm.fuel == final(h).fuel
         &&& a.heap.words() == final(h).heap@ && a.heap.free() == final(h).memory
+        &&& a.heap.balanced()
         &&& a.segment == *final(segment) && final(segment).shaped()
         &&& ordinary_launch_names(trace.2, before.heap@) ==> {
             &&& ordinary_launch_names(path, final(h).heap@)
@@ -10809,6 +10834,9 @@ fn ordinary_first_row_operation_field(
         }
         &&& final(h).heap@ == old(h).heap@ && old(h).env(final(h))
         &&& final(h).fault == 0 && final(h).fuel + 15 == old(h).fuel
+        &&& run.log.len() == scan.1 <= 5
+        &&& crate::front_guard::scan_cost(input, 0, &trace.2.v.last().heaps.last(), run)
+        &&& path.v.last().heaps.last() == run.heap.last()
         &&& crate::front_guard::token_bytes(&path.v.last().heaps.last(), field,
             crate::front_guard::source_field(input, 0, 0nat))
     }),
@@ -10854,6 +10882,7 @@ fn ordinary_first_row_operation_field(
         Ghost(files), Ghost(row_at), Ghost(sites.row), Ghost(ready), Ghost(field_bytes));
     proof {
         ordinary_line_chain(start, ready, selected);
+        assert(selected.2.v.last().heaps.last() == field_heap);
         if ordinary_launch_names(trace.2, before.heap@) {
             assert(ordinary_line_extends(trace, start));
             ordinary_line_chain(trace, start, selected);
@@ -10863,6 +10892,62 @@ fn ordinary_first_row_operation_field(
         assert(field == field_heap.words()[table.value as int]@[0] && field > table.value);
     }
     Ok((field, Ghost(selected)))
+}
+
+// The same scanned heap reaches either missing-operation branch. Its original
+// first-line debit leaves room for the diagnostic with count equal to one.
+#[verifier::spinoff_prover]
+proof fn ordinary_first_row_diagnostic_allowance(
+    fs: Seq<procedure::Function>, bytes: Seq<u8>, input: Seq<u8>, ready: OrdinaryLineTrace,
+    run: crate::front_guard::FieldTrace, resumed: OrdinaryLineTrace, h: &H,
+)
+    requires 0 < crate::front_guard::line_limit(input, 0) <= input.len() <= 524288,
+        crate::front_guard::mode_zero_parse_prefix(fs, bytes, resumed.0, resumed.2),
+        resumed.2.v.len() == resumed.0.len(),
+        ({
+            let before = ready.2.v.last().heaps.last();
+            let point = resumed.0.last();
+            let limit = crate::front_guard::line_limit(input, 0);
+            let (ticks, _, _) = crate::front_guard::FieldTrace::ordinary_remaining(input, 0, limit, 0);
+            &&& before.used() <= ordinary_initial_replay_charge()+64 && before.words().len() == 44
+            &&& crate::front_guard::scan_cost(input, 0, &before, run) && run.log.len() <= 5
+            &&& run.heap.last() == resumed.2.v.last().heaps.last()
+            &&& point.vm.frame.pc == 22 && point.slots.len() == 24 && point.slots[4].value == 1
+            &&& point.heap.words() == h.heap@ && point.heap.free() == h.memory && point.vm.fuel == h.fuel
+            &&& h.fault == 0 && h.stack@.len() == 0
+            &&& h.fuel + ordinary_line_fields_cost(input, expansion::lit(0)) + ticks + 144 >= 499999768
+        }),
+    ensures ({
+        let heap = resumed.2.v.last().heaps.last();
+        let point = resumed.0.last();
+        &&& heap.used() <= 1574013 && h.heap@.len() == 45+run.log.len() <= 50
+        &&& heap.used()+17 <= crate::mode_transfer::quota()
+        &&& heap.used()+36 <= crate::mode_transfer::quota()
+        &&& point.heap.active()+36 <= 32_000_000
+        &&& 6 <= point.heap.size() && point.heap.size()+2 <= crate::buffer_rules::HANDLE_LIMIT+1
+        &&& h.admissible() && h.memory >= 136 && h.memory >= 288 && h.fuel >= 439181239 && h.fuel >= 17
+        &&& crate::business_render::decimal(point.slots[4].value) == seq![49u8]
+    }),
+{
+    crate::front_guard::ordinary_parse_path_heap(fs, bytes, resumed.0, resumed.2);
+    crate::buffer_rules::byte_units();
+    let before = ready.2.v.last().heaps.last();
+    let heap = resumed.2.v.last().heaps.last();
+    let point = resumed.0.last();
+    let fields = run.log.len();
+    assert(before.used() <= 1049720);
+    assert(run.bytes(fields) <= input.len());
+    assert(heap.used() <= 1574013 && heap.active() <= heap.used());
+    assert(h.heap@.len() == 45+fields <= 50);
+    assert(crate::mode_heap::covered(&heap, &point.heap));
+    assert(256_000_000 - h.memory <= 8 * heap.used());
+    assert(h.memory >= 243407896);
+
+    let limit = crate::front_guard::line_limit(input, 0);
+    crate::front_guard::FieldTrace::ordinary_remaining_nonnegative(input, 0, limit, 0);
+    assert(ordinary_line_fields_cost(input, expansion::lit(0)) <= 30*limit+31);
+    assert(h.fuel >= 439181239);
+    assert(crate::business_render::decimal(1) == seq![49u8]);
 }
 
 type NativeOrdinaryFirstLine = (crate::scalar_closure::ReplaySegment, ReplayWord, OrdinaryRowScan,
@@ -10888,6 +10973,8 @@ fn ordinary_first_line_from_native_guard(
         &&& ordinary_line_extends(admitted, ready) && ready.0.len() >= 121
         &&& ordinary_launch_names(ready.2, before.heap@)
         &&& before.fuel == 499999768 && before.heap@ == old(h).heap@
+        &&& ready.2.v.last().heaps.last().used() <= ordinary_initial_replay_charge()+64
+        &&& ready.2.v.last().heaps.last().words().len() == 44
         &&& before.heap@[42]@.len() == 0 && counted.value == 1 && expansion::sourced(&segment, counted)
         &&& before.heap@[43]@.len() == 64
         &&& before.heap@[43]@ == ordinary_index_cells(fs, compiler@, sites.parse)
@@ -11001,6 +11088,7 @@ enum NativeOrdinaryFirstVisit {
     Lf(NativeOrdinaryFirstLf),
     NoFields(NativeOrdinaryNoFields),
     Operation(NativeOrdinaryFirstOperation),
+    UnknownArguments(NativeOrdinaryUnknownPrefix),
 }
 
 type NativeOrdinaryEmptyRejection = (u64, crate::scalar_closure::ReplaySegment,
@@ -11085,6 +11173,30 @@ spec fn ordinary_native_first_visit(
             &&& h.fuel + 40 + ordinary_line_fields_cost(input, expansion::lit(0)) + ticks == 499999768
             &&& (if at_end { parse_at.at[43].live } else { parse_at.at[13].live })
         },
+        NativeOrdinaryFirstVisit::UnknownArguments((segment, handle, line, view)) => {
+            let (origin, trace, pos) = view@;
+            let a = origin.0.last();
+            let b = trace.0.last();
+            &&& 0 < input.len() <= 524288 && line == 1
+            &&& ordinary_line_extends(origin, trace) && trace.0.len() == origin.0.len()+2
+            &&& 121 <= trace.0.len() && trace.0.len() == trace.1.len()+1 && trace.2.v.len() == trace.0.len()
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, bytes, trace.0, trace.2)
+            &&& crate::front_guard::ordinary_after_second_mode(fs, bytes, trace.0, trace.1, 5, trace.1.len() as int)
+            &&& trace.2.start == root && trace.2.budget == 500_000_000
+            &&& a.id == sites.row && a.vm.frame.pc == 22 && a.slots[6].value == 0
+            &&& b.id == a.id && b.vm.frame == (crate::control::ReplayFrame { pc: 24, ..a.vm.frame })
+            &&& b.vm.frame.base == 0 && b.vm.frame.depth == 4
+            &&& b.slots == a.slots && b.slots.len() == 24 && b.slots[4].value == line
+            &&& b.callers == a.callers && b.vm.stack == seq![expansion::lit(handle), a.slots[4]]
+            &&& a.segment == segment && b.segment == segment && segment.shaped()
+            &&& pos.located(fs, bytes, sites.row, files) && pos.at[24].live
+            &&& h.stack@ == seq![handle, line] && h.fault == 0 && h.mode == 0 && h.table == 0
+            &&& b.vm.fuel == h.fuel && h.fuel+2 == a.vm.fuel && h.fuel >= 15
+            &&& b.heap.words() == h.heap@ && b.heap.free() == h.memory && b.heap.balanced() && h.memory >= 152
+            &&& h.heap@.len() <= 51
+            &&& trace.2.v.last().heaps.last().used()+19 <= crate::mode_transfer::quota()
+            &&& crate::front_guard::token_bytes(&trace.2.v.last().heaps.last(), handle, crate::front_guard::UNKNOWN@)
+        },
         NativeOrdinaryFirstVisit::Operation((segment, field, length, operation, comparison, counted, view)) => {
             let ((w, o, path), row_at) = view@;
             let a = w.last();
@@ -11098,7 +11210,7 @@ spec fn ordinary_native_first_visit(
             let (ticks, _, _) = crate::front_guard::FieldTrace::ordinary_remaining(input, 0, limit, 0);
             &&& 0 < limit <= input.len() <= 524288
             &&& path.start == root && path.budget == 500_000_000
-            &&& w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
             &&& crate::front_guard::mode_zero_parse_prefix(fs, bytes, w, path)
             &&& crate::front_guard::ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int)
             &&& row_at.located(fs, bytes, sites.row, files) && counted.value == 1
@@ -11114,6 +11226,12 @@ spec fn ordinary_native_first_visit(
                 + ticks == 499999768
             &&& a.id == sites.row && a.vm.frame.pc == next_pc && row_at.at[next_pc as int].live
             &&& a.slots[4] == counted && a.slots[6] == operation && a.vm.stack.len() == 0
+            &&& (operation.value == 0 ==> ({
+                &&& a.vm.frame.base == 0 && a.vm.frame.depth == 4 && a.slots.len() == 24
+                &&& a.heap.balanced() && a.heap.size() <= 50
+                &&& path.v.last().heaps.last().used()+36 <= crate::mode_transfer::quota()
+                &&& h.memory >= 288 && h.fuel >= 17
+            }))
             &&& (compared ==> ({
                 let (name, same) = comparison.unwrap();
                 &&& 1 <= indexed.slots[5].value <= 33
@@ -11215,6 +11333,8 @@ fn ordinary_first_scanned_operation(
             &&& before.heap@[43]@.len() == 64
             &&& before.heap@[43]@ == ordinary_index_cells(fs, compiler@, sites.parse)
             &&& ordinary_launch_names(ready.2, before.heap@)
+            &&& ready.2.v.last().heaps.last().used() <= ordinary_initial_replay_charge()+64
+            &&& ready.2.v.last().heaps.last().words().len() == 44
             &&& segment.shaped() && scan.1 > 0 && row_at.located(fs, compiler@, sites.row, files)
             &&& ordinary_nonempty_line_scan_result(fs, compiler@, p, row_at, sites, input,
                 ready, expansion::lit(1), expansion::lit(0), seq![42u64, 7u64, 43u64, counted.value],
@@ -11225,6 +11345,7 @@ fn ordinary_first_scanned_operation(
     let (mut segment, counted, scan, Ghost(view)) = visit;
     let ghost (ready, before, row_at) = view;
     let ghost scanned = scan.3@.0.0;
+    let ghost fields = scan.3@.0.2;
     let ghost table = scan.0;
     let ghost locals = seq![42u64, 7u64, 43u64, counted.value];
     proof {
@@ -11268,6 +11389,9 @@ fn ordinary_first_scanned_operation(
             assert(indexed.callers.last().slots[4] == counted);
             assert(indexed.slots.take(3)[2] == indexed.slots[2]);
             assert(indexed.slots[2].value == field);
+        }
+        if operation.value == 0 {
+            ordinary_first_row_diagnostic_allowance(fs, compiler@, input, ready, fields, resumed, h);
         }
     }
     Ok(NativeOrdinaryFirstVisit::Operation((
@@ -11345,6 +11469,85 @@ fn ordinary_native_empty_source_rejection(
         assert(stopped.2.v[last].active.id == sites.parse);
     }
     Ok(NativeOrdinaryFirstVisit::Rejected((handle, segment, Ghost((guard, stopped)))))
+}
+
+// Read the original row's diagnostic bytes from the checked program.
+#[verifier::spinoff_prover]
+fn ordinary_native_unknown_message_code(
+    program: &[procedure::Function], compiler: &[u8], parse: usize,
+    Ghost(parser): Ghost<crate::front_guard::Parser>,
+) -> (out: (usize, usize, usize))
+    requires parse == parser.parse,
+        procedure::valid_program(program@, procedure::PRIMITIVES@),
+        crate::front_guard::parser_code(program@, compiler@, parser),
+        crate::front_guard::field_sites(program@, parse, parser.line, parser.fields, parser.row),
+        program@[parse as int].code@.len() <= usize::MAX
+            && program@[parser.row as int].code@.len() <= usize::MAX,
+    ensures out.0 == parser.row,
+        crate::front_guard::ordinary_unknown_message_site(
+            program@, compiler@, out.0, parser.message, out.1, out.2),
+{
+    proof { crate::front_guard::ordinary_row_call_setup_code(program@, parse, parser.line, parser.fields, parser.row); }
+    let row = match program[parse].code[35].kind {
+        Kind::Call(row) => row,
+        _ => { assert(false); 0 },
+    };
+    let ghost range = crate::front_guard::ordinary_unknown_message_range(program@, compiler@, parser);
+    match program[row].code[22].kind {
+        Kind::Text { start, end } => {
+            proof { assert((start, end) == range); }
+            (row, start, end)
+        },
+        _ => { assert(false); (row, 0, 0) },
+    }
+}
+
+type NativeOrdinaryUnknownPrefix = (
+    crate::scalar_closure::ReplaySegment, u64, u64,
+    Ghost<(OrdinaryLineTrace, OrdinaryLineTrace, render::Positions)>,
+);
+
+// Use the original PC22 receiver and line word for the diagnostic arguments.
+#[verifier::spinoff_prover]
+fn ordinary_native_unknown_message_prefix(
+    h: &mut H, visit: NativeOrdinaryFirstOperation, program: &[procedure::Function], compiler: &[u8], parse: usize,
+    Ghost(files): Ghost<render::Output>, Ghost(root): Ghost<crate::procedure::ReplayStart>,
+    Ghost(sites): Ghost<OrdinaryParseSites>, Ghost(input): Ghost<Seq<u8>>,
+    Ghost(parser): Ghost<crate::front_guard::Parser>,
+) -> (out: NativeOrdinaryUnknownPrefix)
+    requires parse == sites.parse && parse == parser.parse && sites.row == parser.row
+        && sites.line == parser.line && sites.fields == parser.fields,
+        procedure::valid_program(program@, procedure::PRIMITIVES@),
+        crate::front_guard::parser_code(program@, compiler@, parser),
+        crate::front_guard::field_sites(program@, parse, sites.line, sites.fields, sites.row),
+        program@[parse as int].code@.len() <= usize::MAX
+            && program@[sites.row as int].code@.len() <= usize::MAX,
+        ordinary_native_first_visit(program@, compiler@, files, root, sites, input, old(h),
+            NativeOrdinaryFirstVisit::Operation(visit)),
+        visit.3.value == 0,
+    ensures ordinary_native_first_visit(program@, compiler@, files, root, sites, input, final(h),
+        NativeOrdinaryFirstVisit::UnknownArguments(out)),
+{
+    reveal(ordinary_native_first_visit);
+    let (segment, _, _, _, _, counted, Ghost(observed)) = visit;
+    let ghost (trace, pos) = observed;
+    let (row, start, end) = ordinary_native_unknown_message_code(program, compiler, parse, Ghost(parser));
+    let line = counted.value;
+    proof {
+        let a = trace.0.last();
+        assert(a.slots[4].value == line && a.vm.frame.base == 0 && a.vm.frame.depth == 4);
+        assert(a.slots.len() == 24 && a.heap.size() <= 50);
+        assert(121 <= trace.0.len());
+    }
+    let (handle, Ghost(next)) = ordinary_unknown_message_args_model(
+        h, &segment, line, compiler, start, end, Ghost(program@), Ghost(files),
+        Ghost(row), Ghost(parser.message), Ghost(pos), Ghost(trace));
+    proof {
+        assert(next.0.last().vm.stack =~= seq![expansion::lit(handle), trace.0.last().slots[4]]);
+        assert(next.2.v.last().heaps.last().used() == trace.2.v.last().heaps.last().used()+17);
+        assert(next.2.v.last().heaps.last().used()+19 <= crate::mode_transfer::quota());
+    }
+    (segment, handle, line, Ghost((trace, next, pos)))
 }
 
 // Select a verified first visit using the bytes from the original read.
@@ -11985,6 +12188,7 @@ fn ordinary_row_call_length_model(
         &&& b == (ModeMachine { vm: b.vm, slots: child.slots.update(5, expansion::lit(length)), ..child })
         &&& b.vm.frame == (crate::control::ReplayFrame { pc: 3, ..child.vm.frame })
         &&& b.vm.stack.len() == 0 && b.vm.fuel == final(h).fuel
+        &&& b.heap == a.heap
         &&& b.heap.words() == final(h).heap@ && b.heap.free() == final(h).memory && b.segment == *segment
         &&& path.v[j+5].call(fs, path.v[j+6])
         &&& path.v[j+5].heaps == path.v[j].heaps && path.v[j+6].heaps == path.v[j].heaps
