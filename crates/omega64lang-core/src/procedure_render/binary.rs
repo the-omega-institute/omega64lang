@@ -1564,8 +1564,65 @@ pub(super) fn ordinary_parse_guard_len(
     Ghost((cursor_read, next))
 }
 
-// Consume the emitted not's argument once, then take its result at the
-// caller's If. The child's Finish has no physical H operation.
+// Execute the emitted not once and leave its result above the caller's prefix.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_not_read(
+    h: &mut H,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions)>,
+    Ghost(call): Ghost<usize>,
+) -> (out: Ghost<(H, H, H, H)>)
+    requires ({
+        let (fs, bytes, files, id, neg, p, q) = site;
+        &&& id < fs.len() && procedure::valid_program(fs, PRIMITIVES@)
+        &&& crate::front_guard::neg_code(fs, neg) && call < fs[id as int].code@.len()
+        &&& fs[id as int].code@[call as int].kind == Kind::Call(neg)
+        &&& p.located(fs, bytes, id, files) && p.at[call as int].live
+        &&& q.located(fs, bytes, neg, files) && q.at[0].live
+    }),
+        old(h).fault == 0 && old(h).fuel >= 7 && 1 <= old(h).stack@.len() < 16384,
+    ensures ({
+        let (entered, read, zero, eq) = out@;
+        let before = old(h).stack@;
+        let prefix = before.drop_last();
+        &&& entered.stack@ == prefix && entered.fuel + 1 == old(h).fuel
+        &&& read.stack@ == before && read.fuel + 1 == entered.fuel
+        &&& zero.stack@ == before.push(0u64) && zero.fuel + 1 == read.fuel
+        &&& eq.stack@ == prefix.push((before.last() == 0) as u64) && eq.fuel + 4 == zero.fuel
+        &&& eq == *final(h)
+        &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0
+    }),
+{
+    proof {
+        let (fs, bytes, files, id, neg, p, q) = site;
+        render::flow::emitted(p, fs, bytes, files, id, call as int);
+        ordinary_guard_statement(p, fs, bytes, files, id, call as int);
+        render::flow::follow(q, fs, bytes, files, neg, 0, 1);
+        render::flow::follow(q, fs, bytes, files, neg, 1, 2);
+        render::flow::follow(q, fs, bytes, files, neg, 2, 3);
+        assert forall |pc: int| 0 <= pc <= 3 implies #[trigger] q.emit[pc] by {
+            assert(pc == 0 || pc == 1 || pc == 2 || pc == 3);
+            render::flow::emitted(q, fs, bytes, files, neg, pc);
+            ordinary_guard_statement(q, fs, bytes, files, neg, pc);
+        }
+        render::entry_step(q, fs, bytes, files, neg, h.stack@, h.fuel as usize, 0);
+    }
+    let word = h.take();
+    let ghost entered = *h;
+    let _ = h.p(word);
+    let ghost read = *h;
+    assert(read.stack@ =~= old(h).stack@);
+    let _ = h.p(0);
+    let ghost zero = *h;
+    let _ = h.op(10);
+    proof {
+        let before = old(h).stack@;
+        assert(zero.stack@.take(zero.stack@.len()-2) =~= before.drop_last());
+        assert(h.stack@ =~= before.drop_last().push((word == 0) as u64));
+    }
+    Ghost((entered, read, zero, *h))
+}
+
+// Take the emitted not's result at the caller's If.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_not_if_read(
     h: &mut H,
@@ -1599,39 +1656,104 @@ pub(super) fn ordinary_not_if_read(
     }),
 {
     proof {
-        let (fs, bytes, files, id, neg, p, q) = site;
+        let (fs, bytes, files, id, _, p, _) = site;
         render::flow::follow(p, fs, bytes, files, id, call as int, call as int + 1);
-        render::flow::emitted(p, fs, bytes, files, id, call as int);
         render::flow::emitted(p, fs, bytes, files, id, call as int + 1);
-        ordinary_guard_statement(p, fs, bytes, files, id, call as int);
         ordinary_guard_statement(p, fs, bytes, files, id, call as int + 1);
-        render::flow::follow(q, fs, bytes, files, neg, 0, 1);
-        render::flow::follow(q, fs, bytes, files, neg, 1, 2);
-        render::flow::follow(q, fs, bytes, files, neg, 2, 3);
-        assert forall |pc: int| 0 <= pc <= 3 implies #[trigger] q.emit[pc] by {
-            assert(pc == 0 || pc == 1 || pc == 2 || pc == 3);
-            render::flow::emitted(q, fs, bytes, files, neg, pc);
-            ordinary_guard_statement(q, fs, bytes, files, neg, pc);
-        }
-        render::entry_step(q, fs, bytes, files, neg, h.stack@, h.fuel as usize, 0);
     }
-    let word = h.take();
-    let ghost entered = *h;
-    let _ = h.p(word);
-    let ghost read = *h;
-    let _ = h.p(0);
-    let ghost zero = *h;
-    proof { assert(zero.stack@ =~= seq![word, 0u64]); }
-    let _ = h.op(10);
-    let ghost eq = *h;
-    proof { assert(eq.stack@ =~= seq![(word == 0) as u64]); }
+    let Ghost(states) = ordinary_not_read(h, Ghost(site), Ghost(call));
     let branch = h.take() != 0;
     proof {
         let (fs, bytes, files, id, _, p, _) = site;
         let dest = if branch { call as int + 2 } else { target as int };
         render::flow::follow(p, fs, bytes, files, id, call as int + 1, dest);
+        let (entered, read, zero, eq) = states;
+        let word = old(h).stack@[0];
+        assert(entered.stack@ =~= Seq::<u64>::empty());
+        assert(read.stack@ =~= seq![word] && zero.stack@ =~= seq![word, 0u64]);
+        assert(eq.stack@ =~= seq![(word == 0) as u64]);
     }
-    (branch, Ghost((entered, read, zero, eq)))
+    (branch, Ghost(states))
+}
+
+// Stop each comparison at its result so the caller can record before continuing.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_width_between_compare_read(
+    h: &mut H, words: &[u64; 3], low: bool,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, crate::front_guard::Parser, Positions)>,
+) -> (out: Ghost<(H, H, H)>)
+    requires ({
+        let (fs, bytes, files, parser, p) = site;
+        &&& crate::front_guard::parser_code(fs, bytes, parser) && procedure::valid_program(fs, PRIMITIVES@)
+        &&& p.located(fs, bytes, parser.between, files) && p.at[if low { 0int } else { 4int }].live
+    }),
+        old(h).fault == 0 && old(h).fuel >= 6 && old(h).stack@.len() <= 16382,
+    ensures ({
+        let (a, b, end) = out@;
+        let lhs = if low { words@[0] } else { words@[2] };
+        let rhs = if low { words@[1] } else { words@[0] };
+        let before = old(h).stack@;
+        &&& a.stack@ == before.push(lhs) && a.fuel+1 == old(h).fuel
+        &&& b.stack@ == before.push(lhs).push(rhs) && b.fuel+2 == old(h).fuel
+        &&& end == *final(h) && final(h).fuel+6 == old(h).fuel
+        &&& final(h).stack@ == before.push((lhs < rhs) as u64)
+        &&& site.4.at[if low { 3int } else { 7int }].live
+        &&& final(h).fault == 0 && final(h).heap@ == old(h).heap@ && old(h).env(final(h))
+    }),
+{
+    let ghost (fs, bytes, files, parser, p) = site;
+    let ghost j = if low { 0int } else { 4int };
+    proof {
+        crate::front_guard::ordinary_width_between_code(fs, bytes, parser);
+        let id = parser.between;
+        render::flow::follow(p, fs, bytes, files, id, j, j+1);
+        render::flow::follow(p, fs, bytes, files, id, j+1, j+2);
+        render::flow::follow(p, fs, bytes, files, id, j+2, j+3);
+        assert forall |pc: int| j <= pc < j+3 implies #[trigger] p.emit[pc] by {
+            assert(pc == j || pc == j+1 || pc == j+2);
+            render::flow::emitted(p, fs, bytes, files, id, pc);
+            ordinary_guard_statement(p, fs, bytes, files, id, pc);
+        }
+    }
+    let (lhs, rhs) = if low { (words[0], words[1]) } else { (words[2], words[0]) };
+    let _ = h.p(lhs);
+    let ghost a = *h;
+    let _ = h.p(rhs);
+    let ghost b = *h;
+    let _ = h.op(11);
+    proof { assert(h.stack@ =~= old(h).stack@.push((lhs < rhs) as u64)); }
+    Ghost((a, b, *h))
+}
+
+// Execute the final And and leave its result for the original Finish.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_width_between_and_read(
+    h: &mut H,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, crate::front_guard::Parser, Positions)>,
+)
+    requires ({
+        let (fs, bytes, files, parser, p) = site;
+        &&& crate::front_guard::parser_code(fs, bytes, parser) && procedure::valid_program(fs, PRIMITIVES@)
+        &&& p.located(fs, bytes, parser.between, files) && p.at[8].live
+    }),
+        old(h).fault == 0 && old(h).fuel >= 4 && 2 <= old(h).stack@.len() <= 16384,
+    ensures ({
+        let before = old(h).stack@;
+        let base = before.len()-2;
+        &&& final(h).stack@ == before.take(base).push(before[base] & before.last())
+        &&& final(h).fuel+4 == old(h).fuel && final(h).fault == 0
+        &&& final(h).heap@ == old(h).heap@ && old(h).env(final(h))
+        &&& site.4.at[9].live
+    }),
+{
+    proof {
+        let (fs, bytes, files, parser, p) = site;
+        crate::front_guard::ordinary_width_between_code(fs, bytes, parser);
+        render::flow::follow(p, fs, bytes, files, parser.between, 8, 9);
+        render::flow::emitted(p, fs, bytes, files, parser.between, 8);
+        ordinary_guard_statement(p, fs, bytes, files, parser.between, 8);
+    }
+    let _ = h.op(7);
 }
 
 // Bind the loop guard to the real less-than, not call, and take.
@@ -4098,6 +4220,80 @@ pub(super) fn ordinary_row_name_result_read(
     Ghost(stored)
 }
 
+// Take a callee's three parameters and retain the suspended caller's stack prefix.
+#[verifier::spinoff_prover]
+fn ordinary_three_call_takes(
+    h: &mut H,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+) -> (out: [u64; 3])
+    requires ({
+        let (fs, bytes, files, id, child) = site;
+        &&& id < fs.len() && fs[id as int].args == 3 && 3 <= fs[id as int].slots
+        &&& child.located(fs, bytes, id, files)
+    }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        3 <= old(h).stack@.len() && 3 <= old(h).fuel <= usize::MAX,
+    ensures out@ == old(h).stack@.skip(old(h).stack@.len()-3),
+        final(h).stack@ == old(h).stack@.take(old(h).stack@.len()-3),
+        final(h).fuel+3 == old(h).fuel && final(h).fault == 0,
+        old(h).env(final(h)) && final(h).heap == old(h).heap,
+        site.4.at[0].live,
+{
+    proof {
+        let (fs, bytes, files, id, child) = site;
+        let fuel = h.fuel as usize;
+        render::entry_step(child, fs, bytes, files, id, h.stack@, fuel, 0);
+        render::entry_step(child, fs, bytes, files, id, h.stack@, fuel, 1);
+        render::entry_step(child, fs, bytes, files, id, h.stack@, fuel, 2);
+    }
+    let last = h.take();
+    let middle = h.take();
+    let first = h.take();
+    let out = [first, middle, last];
+    proof {
+        let stack = old(h).stack@;
+        let base = stack.len()-3;
+        assert(h.stack@ =~= stack.take(base));
+        assert(out@ =~= stack.skip(base));
+    }
+    out
+}
+
+// Enter the original between child while keeping width's accumulated operand.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_width_between_call_read(
+    h: &mut H,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, crate::front_guard::Parser, Positions, Positions)>,
+    Ghost(pc): Ghost<usize>,
+) -> (out: [u64; 3])
+    requires ({
+        let (fs, bytes, files, parser, p, child) = site;
+        &&& crate::front_guard::parser_code(fs, bytes, parser) && procedure::valid_program(fs, PRIMITIVES@)
+        &&& parser.width < fs.len()
+        &&& matches!(pc, 17 | 34) && pc+1 < fs[parser.width as int].code@.len()
+        &&& fs[parser.width as int].code@[pc as int].kind == Kind::Call(parser.between)
+        &&& p.located(fs, bytes, parser.width, files) && p.at[pc as int].live
+        &&& child.located(fs, bytes, parser.between, files)
+    }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@.len() == (if pc == 17 { 4nat } else { 3nat }),
+        3 <= old(h).fuel <= usize::MAX,
+    ensures out@ == old(h).stack@.skip(old(h).stack@.len()-3),
+        final(h).stack@ == old(h).stack@.take(old(h).stack@.len()-3),
+        final(h).fuel+3 == old(h).fuel && final(h).fault == 0,
+        old(h).env(final(h)) && final(h).heap == old(h).heap,
+        site.4.at[pc as int + 1].live && site.5.at[0].live,
+{
+    let ghost (fs, bytes, files, parser, p, child) = site;
+    proof {
+        crate::front_guard::ordinary_width_between_code(fs, bytes, parser);
+        render::flow::follow(p, fs, bytes, files, parser.width, pc as int, pc as int+1);
+        render::flow::emitted(p, fs, bytes, files, parser.width, pc as int);
+        ordinary_guard_statement(p, fs, bytes, files, parser.width, pc as int);
+    }
+    ordinary_three_call_takes(h, Ghost((fs, bytes, files, parser.between, child)))
+}
+
 // Consume the arguments at the original lookup entry on the same receiver.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_operation_call_enter(
@@ -4123,19 +4319,14 @@ pub(super) fn ordinary_operation_call_enter(
         site.6.at[0].live,
 {
     proof {
-        let (fs, bytes, files, row, lookup, p, child) = site;
+        let (fs, bytes, files, row, _, p, _) = site;
         render::flow::emitted(p, fs, bytes, files, row, 17);
         ordinary_guard_statement(p, fs, bytes, files, row, 17);
-        let fuel = h.fuel as usize;
-        render::entry_step(child, fs, bytes, files, lookup, h.stack@, fuel, 0);
-        render::entry_step(child, fs, bytes, files, lookup, h.stack@, fuel, 1);
-        render::entry_step(child, fs, bytes, files, lookup, h.stack@, fuel, 2);
     }
-    let word = h.take();
-    let index = h.take();
-    let names = h.take();
-    let out = [names, index, word];
+    let ghost (fs, bytes, files, _, lookup, _, child) = site;
+    let out = ordinary_three_call_takes(h, Ghost((fs, bytes, files, lookup, child)));
     proof {
+        assert(old(h).stack@.skip(0) =~= old(h).stack@);
         assert(ext_equal(out@, old(h).stack@));
         assert(ext_equal(render::entry_slots(site.0[site.4 as int], old(h).stack@, 3),
             out@ + seq![0u64, 0u64, 0u64]));
