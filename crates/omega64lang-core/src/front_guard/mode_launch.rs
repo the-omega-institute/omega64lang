@@ -807,7 +807,7 @@ pub(super) open spec fn projected_buffer_kind(k: Kind, bytes: Seq<u8>) -> bool {
     }
 }
 
-pub(super) open spec fn projected_buffer_growth(k: Kind, stack: Seq<ReplayWord>) -> nat {
+pub(crate) open spec fn projected_buffer_growth(k: Kind, stack: Seq<ReplayWord>) -> nat {
     match k {
         Kind::Text { start, end } => (end - start) as nat,
         Kind::Op(16) => 1,
@@ -4998,7 +4998,7 @@ pub(crate) proof fn ordinary_field_slice_edge(
     (b, projected, answer)
 }
 
-// Extend the verified field trace by the actual buffer operation.
+// Extend the verified trace with the actual Append or Slice operation.
 #[verifier::spinoff_prover]
 pub(crate) proof fn ordinary_field_buffer_project(
     fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath,
@@ -5011,12 +5011,14 @@ pub(crate) proof fn ordinary_field_buffer_project(
             let pc = a.vm.frame.pc;
             let kind = fs[a.id as int].code@[pc as int].kind;
             &&& a.id < fs.len() && pc+1 < fs[a.id as int].code@.len()
-            &&& (pc == 72 && kind == Kind::Op(19) || pc == 73 && kind == Kind::Op(16))
-            &&& path.v.last().heaps.last().used() + (if pc == 72 { a.vm.stack.last().value as nat } else { 1nat }) <= quota()
+            &&& matches!(kind, Kind::Op(16 | 19))
+            &&& path.v.last().heaps.last().used() + projected_buffer_growth(kind, a.vm.stack) <= quota()
             &&& ordinary_after_second_mode(fs, bytes, seq![a, next], seq![answer], 0, 1)
         }),
     ensures ({
         let (turns, answers, extended) = out;
+        let a = w.last();
+        let kind = fs[a.id as int].code@[a.vm.frame.pc as int].kind;
         &&& turns == w.push(next) && answers == o.push(answer)
         &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
         &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
@@ -5026,7 +5028,7 @@ pub(crate) proof fn ordinary_field_buffer_project(
         &&& extended.v.last() == next.launch_point(extended.v.last().heaps)
         &&& extended.seg.last() == next.segment
         &&& extended.v.last().heaps.last().used() <= path.v.last().heaps.last().used()
-            + (if w.last().vm.frame.pc == 72 { w.last().vm.stack.last().value as nat } else { 1nat })
+            + projected_buffer_growth(kind, a.vm.stack)
     }),
 {
     ordinary_parse_path_heap(fs, bytes, w, path);
@@ -5051,7 +5053,7 @@ pub(crate) proof fn ordinary_field_buffer_project(
 }
 
 #[verifier::spinoff_prover]
-pub(crate) proof fn ordinary_field_append_path(
+pub(crate) proof fn ordinary_word_append_path(
     fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath,
     next_heap: ModeHeap, fuel: u64,
 ) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
@@ -5061,9 +5063,9 @@ pub(crate) proof fn ordinary_field_append_path(
             let a = w.last();
             let table = a.vm.stack[0].value;
             let word = a.vm.stack[1].value;
-            &&& a.id < fs.len() && 74 < fs[a.id as int].code@.len() <= usize::MAX
-            &&& a.vm.frame.pc == 73 && a.vm.frame.base == 0 && a.vm.stack.len() == 2
-            &&& fs[a.id as int].code@[73].kind == Kind::Op(16) && fs[a.id as int].code@[73].depth == 2
+            &&& a.id < fs.len() && a.vm.frame.pc + 1 < fs[a.id as int].code@.len() <= usize::MAX
+            &&& a.vm.frame.base == 0 && a.vm.stack.len() == 2
+            &&& fs[a.id as int].code@[a.vm.frame.pc as int].kind == Kind::Op(16) && fs[a.id as int].code@[a.vm.frame.pc as int].depth == 2
             &&& a.heap.handle(table as int) && fuel + 3 == a.vm.fuel
             &&& next_heap.valid() && next_heap.kind() == 0
             &&& a.heap.appended(&next_heap, table as int, seq![word], Ok(()))
@@ -5081,7 +5083,7 @@ pub(crate) proof fn ordinary_field_append_path(
         &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
         &&& extended.v.take(path.v.len() as int) == path.v && extended.seg.take(path.seg.len() as int) == path.seg
         &&& b == (ModeMachine { vm: b.vm, heap: next_heap, ..a })
-        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 74, ..a.vm.frame })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: (a.vm.frame.pc + 1) as usize, ..a.vm.frame })
         &&& b.vm.stack.len() == 0 && b.vm.fuel == fuel
         &&& extended.v.last().heaps.last().used() <= path.v.last().heaps.last().used() + 1
         &&& extended.seg.last() == a.segment
@@ -5091,7 +5093,7 @@ pub(crate) proof fn ordinary_field_append_path(
     ordinary_space_prefix_state(fs, bytes, w, path);
     let a = w.last();
     let k = Kind::Op(16);
-    let vm = ReplayState { frame: crate::control::ReplayFrame { pc: 74, ..a.vm.frame },
+    let vm = ReplayState { frame: crate::control::ReplayFrame { pc: (a.vm.frame.pc + 1) as usize, ..a.vm.frame },
         stack: Seq::empty(), fuel: fuel as usize };
     let b = ModeMachine { vm, heap: next_heap, ..a };
     let result: crate::mode_heap::ModeResult = Ok(None);
@@ -5116,6 +5118,104 @@ pub(crate) proof fn ordinary_field_append_path(
     assert(turns.last() == b && extended.seg.last() == b.segment);
     (turns, answers, extended)
 }
+
+pub(crate) open spec fn ordinary_row_header_site(fs: Seq<Function>, row: usize, first: bool) -> bool {
+    let code = fs[row as int].code@;
+    let pc = if first { 30int } else { 33int };
+    &&& row < fs.len() && pc+3 < code.len() <= usize::MAX
+    &&& code[pc].kind == Kind::Local(Local::Get(1)) && code[pc].depth == 0
+    &&& code[pc+1].kind == (if first { Kind::Local(Local::Get(6)) } else { Kind::Local(Local::Push(0)) })
+    &&& code[pc+1].depth == 1
+    &&& code[pc+2].kind == Kind::Op(16) && code[pc+2].depth == 2
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_row_header_code(fs: Seq<Function>, bytes: Seq<u8>, parser: Parser)
+    requires parser_code(fs, bytes, parser), valid_program(fs, PRIMITIVES@),
+        fs[parser.row as int].code@.len() <= usize::MAX,
+    ensures ordinary_row_header_site(fs, parser.row, true),
+        ordinary_row_header_site(fs, parser.row, false),
+{
+    row_code::parser_facts(fs, bytes, parser);
+    ordinary_row_width_code(fs, bytes, parser);
+    let row = parser.row;
+    let code = fs[row as int].code@;
+    assert(crate::procedure::valid_function(fs, PRIMITIVES@, row as int));
+    crate::audit_rules::buffer_rows();
+    crate::procedure::next_depth(fs, PRIMITIVES@, row as int, 29, false, 1, 0);
+    assert(code[30].depth == 0);
+    crate::procedure::next_depth(fs, PRIMITIVES@, row as int, 30, false, 0, 1);
+    assert(code[31].depth == 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, row as int, 31, false, 0, 1);
+    assert(code[32].depth == 2);
+    crate::procedure::next_depth(fs, PRIMITIVES@, row as int, 32, false, 2, 0);
+    assert(code[33].depth == 0);
+    crate::procedure::next_depth(fs, PRIMITIVES@, row as int, 33, false, 0, 1);
+    assert(code[34].depth == 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, row as int, 34, false, 0, 1);
+    assert(code[35].depth == 2);
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_row_header_arguments_path(
+    fs: Seq<Function>, bytes: Seq<u8>, row: usize, first: bool,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, fuel: usize,
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires ordinary_row_header_site(fs, row, first), valid_program(fs, PRIMITIVES@),
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
+        mode_zero_parse_prefix(fs, bytes, w, path), ({
+            let a = w.last();
+            &&& a.id == row && a.vm.frame.pc == (if first { 30usize } else { 33usize })
+            &&& a.vm.frame.base == 0 && a.vm.stack.len() == 0
+            &&& a.slots.len() == 24 && fuel+2 == a.vm.fuel
+        }),
+    ensures ({
+        let (turns, answers, ext) = out;
+        let a = w.last();
+        let b = turns.last();
+        &&& turns.len() == w.len()+2 && answers.len()+1 == turns.len()
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& mode_zero_parse_prefix(fs, bytes, turns, ext)
+        &&& ext.start == path.start && ext.budget == path.budget
+        &&& ext.v.len() == turns.len() && ext.seg.len() == turns.len()
+        &&& ext.v.take(path.v.len() as int) == path.v && ext.seg.take(path.seg.len() as int) == path.seg
+        &&& b == (ModeMachine { vm: b.vm, ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: if first { 32 } else { 35 }, ..a.vm.frame })
+        &&& b.vm.stack == seq![a.slots[1], if first { a.slots[6] } else { expansion::lit(0) }]
+        &&& b.vm.fuel == fuel && ext.v.last().heaps == path.v.last().heaps && ext.seg.last() == a.segment
+    }),
+{
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    let a = w.last();
+    let h = path.v.last().heaps;
+    let (read, _) = ordinary_launch_tail_get(fs, bytes, a, h, 1, (fuel+1) as usize);
+    let pair = if first {
+        ordinary_launch_tail_get(fs, bytes, read, h, 6, fuel).0
+    } else {
+        ordinary_parse_push(fs, bytes, read, h, 0, fuel)
+    };
+    assert(pair.vm.stack =~= seq![a.slots[1], if first { a.slots[6] } else { expansion::lit(0) }]);
+    let visit = seq![a, read, pair];
+    assert forall |k: int| 0 <= k < 2 implies ({
+        let state = #[trigger] visit[k];
+        &&& mode_turn(fs, bytes, state, visit[k+1], moved())
+        &&& state.callers == a.callers
+        &&& state.id < fs.len() && state.vm.frame.pc < fs[state.id as int].code@.len()
+        &&& projected_parse_kind(fs, bytes, state)
+        &&& projected_buffer_growth(fs[state.id as int].code@[state.vm.frame.pc as int].kind, state.vm.stack) == 0
+    }) by { assert(k == 0 || k == 1); }
+    let (turns, answers, ext) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
+    let i = w.len()-1;
+    assert(turns.last() == pair && turns[i+2] == pair);
+    ordinary_line_project_record_at(fs, bytes, turns, ext, i+2);
+    reveal(mode_zero_parse_prefix);
+    assert(ext.v.last() == ext.v[i+2]);
+    ordinary_parse_count_history(fs, bytes, ext.v, i, i+2);
+    (turns, answers, ext)
+}
+
 
 pub(crate) open spec fn ordinary_field_count_site(fs: Seq<Function>, fields: usize) -> bool {
     let c = fs[fields as int].code@;

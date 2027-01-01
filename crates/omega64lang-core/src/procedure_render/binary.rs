@@ -4377,6 +4377,43 @@ pub(super) fn ordinary_width_nonzero_exit_read(
 }
 
 
+// Read the row handle and the original header word before Append.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_row_header_arguments_read(
+    h: &mut H, table: u64, operation: u64, first: bool,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+)
+    requires ({
+        let (fs, bytes, files, row, p) = site;
+        &&& crate::front_guard::ordinary_row_header_site(fs, row, first)
+        &&& procedure::valid_program(fs, PRIMITIVES@)
+        &&& p.located(fs, bytes, row, files) && p.at[if first { 30int } else { 33int }].live
+    }),
+        old(h).fault == 0 && old(h).stack@.len() == 0 && old(h).fuel >= 2,
+    ensures final(h).fault == 0 && old(h).env(final(h)) && final(h).heap == old(h).heap,
+        final(h).fuel+2 == old(h).fuel,
+        final(h).stack@ == seq![table, if first { operation } else { 0u64 }],
+        site.4.at[if first { 32int } else { 35int }].live,
+{
+    proof {
+        let (fs, bytes, files, row, p) = site;
+        let pc = if first { 30int } else { 33int };
+        reveal(procedure::valid_program);
+        render::flow::follow(p, fs, bytes, files, row, pc, pc+1);
+        render::flow::follow(p, fs, bytes, files, row, pc+1, pc+2);
+        render::flow::emitted(p, fs, bytes, files, row, pc);
+        render::flow::emitted(p, fs, bytes, files, row, pc+1);
+        ordinary_guard_statement(p, fs, bytes, files, row, pc);
+        ordinary_guard_statement(p, fs, bytes, files, row, pc+1);
+    }
+    let _ = h.p(table);
+    let _ = h.p(if first { operation } else { 0 });
+    proof {
+        assert(h.stack@ =~= seq![table, if first { operation } else { 0u64 }]);
+    }
+}
+
+
 // Save and reload the word returned by the original lookup call.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_row_name_result_read(
@@ -5424,17 +5461,17 @@ pub(super) fn ordinary_field_count_read(
 }
 
 #[verifier::spinoff_prover]
-pub(super) fn ordinary_field_append(
+pub(super) fn ordinary_word_append(
     h: &mut H,
-    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions, int)>,
     Ghost(heap): Ghost<crate::mode_heap::ModeHeap>,
 ) -> (out: Ghost<crate::mode_heap::ModeHeap>)
     requires ({
-        let (fs, bytes, files, fields, p) = site;
-        &&& fields < fs.len() && 74 < fs[fields as int].code@.len()
+        let (fs, bytes, files, fields, p, pc) = site;
+        &&& fields < fs.len() && 0 <= pc && pc + 1 < fs[fields as int].code@.len()
         &&& procedure::valid_function(fs, PRIMITIVES@, fields as int)
-        &&& p.located(fs, bytes, fields, files) && p.at[73].live
-        &&& fs[fields as int].code@[73].kind == Kind::Op(16)
+        &&& p.located(fs, bytes, fields, files) && p.at[pc].live
+        &&& fs[fields as int].code@[pc].kind == Kind::Op(16)
     }),
     ({
         let table = old(h).stack@[0] as int;
@@ -5451,18 +5488,20 @@ pub(super) fn ordinary_field_append(
         &&& final(h).fault == 0 && final(h).stack@.len() == 0
         &&& final(h).fuel + 3 == old(h).fuel && final(h).memory + 8 == old(h).memory
         &&& final(h).mode == old(h).mode && final(h).table == old(h).table
+        &&& final(h).files == old(h).files && final(h).name == old(h).name && final(h).budget == old(h).budget
+        &&& final(h).pending == old(h).pending && final(h).bytes == old(h).bytes
         &&& next.valid() && next.balanced() && next.kind() == 0
         &&& next.words() == final(h).heap@ && next.free() == final(h).memory
         &&& next.active() == heap.active() + 1
         &&& heap.appended(&next, table, seq![word], Ok(()))
-        &&& site.4.at[74].live
+        &&& site.4.at[site.5 + 1].live
     }),
 {
     proof {
-        let (fs, bytes, files, fields, p) = site;
-        render::flow::follow(p, fs, bytes, files, fields, 73, 74);
-        render::flow::emitted(p, fs, bytes, files, fields, 73);
-        ordinary_guard_statement(p, fs, bytes, files, fields, 73);
+        let (fs, bytes, files, fields, p, pc) = site;
+        render::flow::follow(p, fs, bytes, files, fields, pc, pc + 1);
+        render::flow::emitted(p, fs, bytes, files, fields, pc);
+        ordinary_guard_statement(p, fs, bytes, files, fields, pc);
     }
     let ghost table = old(h).stack@[0] as int;
     let ghost word = old(h).stack@[1];

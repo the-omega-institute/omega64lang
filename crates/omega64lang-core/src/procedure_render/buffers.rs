@@ -6608,9 +6608,9 @@ fn ordinary_field_append_model(
         crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
         assert(old(h).stack@ =~= seq![a.vm.stack[0].value, a.vm.stack[1].value]);
     }
-    let Ghost(next) = binary::ordinary_field_append(h,
-        Ghost((fs, compiler@, files, a.id, p)), Ghost(a.heap));
-    let ghost extended = crate::front_guard::ordinary_field_append_path(fs, compiler@, w, o, path, next, h.fuel);
+    let Ghost(next) = binary::ordinary_word_append(h,
+        Ghost((fs, compiler@, files, a.id, p, 73int)), Ghost(a.heap));
+    let ghost extended = crate::front_guard::ordinary_word_append_path(fs, compiler@, w, o, path, next, h.fuel);
     proof {
         assert(path.seg.len() == path.v.len());
         assert(ordinary_line_extends(trace, extended));
@@ -15314,6 +15314,182 @@ fn ordinary_row_width_nonzero_model(
         ordinary_line_chain(trace, returned, next);
     }
     Ok(Ghost(next))
+}
+
+
+// Use the original row handle for either of the two consecutive header writes.
+#[verifier::spinoff_prover]
+fn ordinary_row_header_step_model(
+    h: &mut H, table: u64, operation: u64, first: bool, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(row): Ghost<usize>, Ghost(p): Ghost<render::Positions>, Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Ghost<OrdinaryLineTrace>)
+    requires crate::front_guard::ordinary_row_header_site(fs, row, first),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        p.located(fs, compiler@, row, files) && p.at[if first { 30int } else { 33int }].live,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == row && a.vm.frame.pc == (if first { 30usize } else { 33usize })
+            &&& a.vm.frame.base == 0 && a.vm.stack.len() == 0 && a.slots.len() == 24
+            &&& a.slots[1].value == table && a.slots[6].value == operation && a.segment.shaped()
+            &&& a.vm.fuel == old(h).fuel && a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.heap.balanced() && a.heap.handle(table as int) && !crate::mode_heap::streamed(0, table as int)
+            &&& a.heap.words()[table as int]@.len() < usize::MAX
+            &&& a.heap.active()+1 <= 32_000_000 && path.v.last().heaps.last().used()+1 <= crate::mode_transfer::quota()
+        }),
+        old(h).fault == 0 && old(h).mode == 0 && old(h).table == 0
+            && old(h).stack@.len() == 0 && 5 <= old(h).fuel <= usize::MAX && old(h).memory >= 8,
+    ensures final(h).fault == 0 && final(h).mode == 0 && final(h).table == 0 && final(h).stack@.len() == 0,
+        final(h).fuel+5 == old(h).fuel && final(h).memory+8 == old(h).memory,
+        final(h).files == old(h).files && final(h).name == old(h).name && final(h).budget == old(h).budget
+            && final(h).pending == old(h).pending && final(h).bytes == old(h).bytes,
+        p.at[if first { 33int } else { 36int }].live,
+        ({
+            let (w, o, path) = out@;
+            let a = trace.0.last();
+            let b = w.last();
+            let contents = a.heap.words()[table as int]@.push(if first { operation } else { 0u64 });
+            &&& ordinary_line_extends(trace, out@)
+            &&& w.len() == trace.0.len()+3 && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& b == (ModeMachine { vm: b.vm, heap: b.heap, ..a })
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: if first { 33 } else { 36 }, ..a.vm.frame })
+            &&& b.vm.stack.len() == 0 && b.vm.fuel == final(h).fuel
+            &&& b.heap.valid() && b.heap.balanced() && b.heap.kind() == 0 && b.heap.active() == a.heap.active()+1
+            &&& b.heap.words() == final(h).heap@ && b.heap.free() == final(h).memory
+            &&& a.heap.edited(&b.heap, table as int, contents)
+            &&& path.v.last().heaps.last().used() <= trace.2.v.last().heaps.last().used()+1
+            &&& path.seg.last() == a.segment
+        }),
+{
+    let ghost (w, o, path) = trace;
+    let ghost a = w.last();
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+        crate::buffer_rules::replay_limits();
+        assert(a == w[path.v.len()-1] && a.heap.valid());
+        assert(a.heap.handle(table as int) && a.heap.words() == h.heap@);
+        assert(0 < table < h.heap@.len() <= crate::buffer_rules::HANDLE_LIMIT+1);
+        reveal(procedure::valid_program);
+        assert(procedure::valid_function(fs, procedure::PRIMITIVES@, row as int));
+    }
+    binary::ordinary_row_header_arguments_read(h, table, operation, first, Ghost((fs, compiler@, files, row, p)));
+    let ghost loaded = crate::front_guard::ordinary_row_header_arguments_path(
+        fs, compiler@, row, first, w, o, path, h.fuel as usize);
+    let ghost pc = if first { 32int } else { 35int };
+    proof {
+        assert(ordinary_line_extends(trace, loaded));
+        assert(loaded.2.v.last().heaps == path.v.last().heaps);
+        assert(h.stack@.len() == 2 && h.stack@[0] == table);
+        assert(h.mode == 0 && h.table == 0 && h.fault == 0);
+        assert(!crate::buffer_rules::is_stream_spec(h.mode, table));
+        assert(a.heap.words() == h.heap@);
+        assert(0 < table < h.heap@.len() <= usize::MAX);
+        assert(h.view_cells(table) == h.heap@[table as int]@);
+        assert(h.view_cells(table).len() < usize::MAX && h.valid(table));
+        assert(h.ordinary_word_append_input());
+    }
+    let Ghost(heap) = binary::ordinary_word_append(h, Ghost((fs, compiler@, files, row, p, pc)), Ghost(a.heap));
+    let ghost next = crate::front_guard::ordinary_word_append_path(
+        fs, compiler@, loaded.0, loaded.1, loaded.2, heap, h.fuel);
+    proof {
+        assert(ordinary_line_extends(loaded, next));
+        ordinary_line_chain(trace, loaded, next);
+        let cells = seq![if first { operation } else { 0u64 }];
+        let n = choose |n: int| a.heap.stopped(table as int, cells, n, Ok(())) && a.heap.paid(&heap, table as int, n)
+            && a.heap.edited(&heap, table as int, a.heap.words()[table as int]@+cells.take(n));
+        assert(n == 1);
+        assert(a.heap.words()[table as int]@ + cells.take(n)
+            =~= a.heap.words()[table as int]@.push(cells[0]));
+    }
+    Ghost(next)
+}
+
+
+// Append the two original header words before the row's allocation at PC36.
+#[verifier::spinoff_prover]
+fn ordinary_row_header_model(
+    h: &mut H, table: u64, operation: u64, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(parser): Ghost<crate::front_guard::Parser>, Ghost(p): Ghost<render::Positions>,
+    Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Ghost<OrdinaryLineTrace>)
+    requires crate::front_guard::parser_code(fs, compiler@, parser), procedure::valid_program(fs, procedure::PRIMITIVES@),
+        fs[parser.row as int].code@.len() <= usize::MAX,
+        p.located(fs, compiler@, parser.row, files) && p.at[30].live,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == parser.row && a.vm.frame.pc == 30 && a.vm.frame.base == 0
+            &&& a.vm.stack.len() == 0 && a.slots.len() == 24
+            &&& a.slots[1].value == table && a.slots[6].value == operation && a.segment.shaped()
+            &&& a.slots[7].value == crate::business_graph::machine_arity(operation)
+            &&& a.vm.fuel == old(h).fuel && a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.heap.balanced() && a.heap.handle(table as int) && !crate::mode_heap::streamed(0, table as int)
+            &&& a.heap.words()[table as int]@.len()+2 <= usize::MAX
+            &&& a.heap.active()+2 <= 32_000_000 && path.v.last().heaps.last().used()+2 <= crate::mode_transfer::quota()
+        }),
+        old(h).fault == 0 && old(h).mode == 0 && old(h).table == 0
+            && old(h).stack@.len() == 0 && 10 <= old(h).fuel <= usize::MAX && old(h).memory >= 16,
+    ensures final(h).fault == 0 && final(h).mode == 0 && final(h).table == 0 && final(h).stack@.len() == 0,
+        final(h).fuel+10 == old(h).fuel && final(h).memory+16 == old(h).memory,
+        final(h).files == old(h).files && final(h).name == old(h).name && final(h).budget == old(h).budget
+            && final(h).pending == old(h).pending && final(h).bytes == old(h).bytes,
+        p.at[36].live,
+        ({
+            let (w, o, path) = out@;
+            let a = trace.0.last();
+            let b = w.last();
+            let contents = a.heap.words()[table as int]@.push(operation).push(0);
+            &&& ordinary_line_extends(trace, out@)
+            &&& w.len() == trace.0.len()+6 && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& b == (ModeMachine { vm: b.vm, heap: b.heap, ..a })
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: 36, ..a.vm.frame })
+            &&& b.vm.stack.len() == 0 && b.vm.fuel == final(h).fuel
+            &&& b.heap.valid() && b.heap.balanced() && b.heap.kind() == 0 && b.heap.active() == a.heap.active()+2
+            &&& b.heap.words() == final(h).heap@ && b.heap.free() == final(h).memory
+            &&& a.heap.edited(&b.heap, table as int, contents)
+            &&& path.v.last().heaps.last().used() <= trace.2.v.last().heaps.last().used()+2
+            &&& path.seg.last() == a.segment
+        }),
+{
+    proof {
+        crate::front_guard::ordinary_row_header_code(fs, compiler@, parser);
+    }
+    let Ghost(mid) = ordinary_row_header_step_model(
+        h, table, operation, true, compiler, Ghost(fs), Ghost(files), Ghost(parser.row), Ghost(p), Ghost(trace));
+    proof {
+        let a = trace.0.last();
+        let b = mid.0.last();
+        let pos = table as int;
+        assert(b.heap.words()[pos]@.len() == a.heap.words()[pos]@.len()+1);
+        assert(b.heap.handle(pos) && b.segment.shaped());
+    }
+    let Ghost(next) = ordinary_row_header_step_model(
+        h, table, operation, false, compiler, Ghost(fs), Ghost(files), Ghost(parser.row), Ghost(p), Ghost(mid));
+    proof {
+        ordinary_line_chain(trace, mid, next);
+        let a = trace.0.last();
+        let b = mid.0.last();
+        let c = next.0.last();
+        let pos = table as int;
+        assert forall |i: int| 0 <= i < a.heap.size() && i != pos implies
+            #[trigger] c.heap.words()[i] == a.heap.words()[i] by {
+            assert(b.heap.words()[i] == a.heap.words()[i]);
+            assert(c.heap.words()[i] == b.heap.words()[i]);
+        }
+    }
+    Ghost(next)
 }
 
 
