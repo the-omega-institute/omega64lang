@@ -3399,6 +3399,52 @@ pub(super) fn ordinary_parse_empty_rows_read(
     Ghost(Seq::new(7, |i: int| (states[i].stack@, states[i].fuel)))
 }
 
+// The generated message entry consumes slot 1 before slot 0 on this receiver.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_unknown_message_call_enter(
+    h: &mut H,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions)>,
+) -> (out: ([u64; 2], Ghost<H>))
+    requires ({
+        let (fs, bytes, files, row, message, parent, child) = site;
+        &&& crate::front_guard::ordinary_unknown_message_call_site(fs, row, message)
+        &&& procedure::valid_program(fs, PRIMITIVES@)
+        &&& parent.located(fs, bytes, row, files) && parent.at[24].live
+        &&& child.located(fs, bytes, message, files)
+    }),
+        old(h).fault == 0 && old(h).stack@.len() == 2 && 2 <= old(h).fuel <= usize::MAX,
+    ensures ({
+        let (slots, first) = out;
+        &&& slots@ == old(h).stack@
+        &&& first@.stack@ == seq![slots@[0]] && first@.fuel+1 == old(h).fuel
+        &&& old(h).env(&first@) && first@.heap == old(h).heap && first@.fault == 0
+        &&& final(h).stack@.len() == 0 && final(h).fuel+1 == first@.fuel && final(h).fault == 0
+        &&& old(h).env(final(h)) && final(h).heap == old(h).heap
+        &&& render::entry_slots(site.0[site.4 as int], old(h).stack@, 2) == slots@
+        &&& site.5.at[25].live && site.6.at[0].live
+    }),
+{
+    proof {
+        let (fs, bytes, files, row, message, parent, child) = site;
+        render::flow::follow(parent, fs, bytes, files, row, 24, 25);
+        render::flow::emitted(parent, fs, bytes, files, row, 24);
+        ordinary_guard_statement(parent, fs, bytes, files, row, 24);
+        let fuel = h.fuel as usize;
+        render::entry_step(child, fs, bytes, files, message, h.stack@, fuel, 0);
+        render::entry_step(child, fs, bytes, files, message, h.stack@, fuel, 1);
+    }
+    let line = h.take();
+    let ghost first = *h;
+    let message = h.take();
+    let slots = [message, line];
+    proof {
+        assert(first.stack@ =~= seq![message]);
+        assert(slots@ =~= old(h).stack@);
+        assert(render::entry_slots(site.0[site.4 as int], old(h).stack@, 2) =~= slots@);
+    }
+    (slots, Ghost(first))
+}
+
 // Read the original two arguments without invoking the message function.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_unknown_message_args_read(

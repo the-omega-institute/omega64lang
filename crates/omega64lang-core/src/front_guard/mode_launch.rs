@@ -13274,6 +13274,100 @@ pub(crate) proof fn ordinary_unknown_message_args_path(
     (turns, answers, extended)
 }
 
+pub(crate) open spec fn ordinary_unknown_message_call_site(
+    fs: Seq<Function>, row: usize, message: usize,
+) -> bool {
+    let parent = fs[row as int].code@;
+    let child = fs[message as int];
+    &&& message < row < fs.len() && 25 < parent.len() <= usize::MAX
+    &&& parent[24].kind == Kind::Call(message) && parent[24].depth == 2
+    &&& parent[25].kind == Kind::Op(23)
+    &&& child.args == 2 && child.slots == 2 && child.code@.len() > 0
+    &&& child.code@[0].kind == Kind::Local(Local::Get(0)) && child.code@[0].depth == 0
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_unknown_message_call_code(fs: Seq<Function>, bytes: Seq<u8>, parser: Parser)
+    requires row_code::parser_code(fs, bytes, parser), valid_program(fs, PRIMITIVES@),
+        fs[parser.row as int].code@.len() <= usize::MAX,
+    ensures ordinary_unknown_message_call_site(fs, parser.row, parser.message),
+{
+    row_code::parser_facts(fs, bytes, parser);
+    let row = parser.row as int;
+    let code = fs[row].code@;
+    assert(row_code::row_name(code, bytes, parser) && row_code::row_open(code, bytes, parser));
+    assert(row_code::shape(fs, parser.message, 2, 2));
+    assert(row_code::message_code(fs[parser.message as int].code@, bytes, parser));
+    assert(fs[row].slots == 24 && parser.message < parser.row < fs.len());
+    assert(code[22].kind is Text);
+    assert(crate::procedure::valid_function(fs, PRIMITIVES@, row));
+    assert(crate::procedure::valid_function(fs, PRIMITIVES@, parser.message as int));
+    crate::procedure::next_depth(fs, PRIMITIVES@, row, 21, true, 1, 0);
+    crate::procedure::next_depth(fs, PRIMITIVES@, row, 22, false, 0, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, row, 23, false, 0, 1);
+}
+
+// Extend the existing path with the original message call, using its observed two slots.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_unknown_message_call_path(
+    fs: Seq<Function>, bytes: Seq<u8>, row: usize, message: usize,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, fuel: usize, observed: Seq<u64>,
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires ordinary_unknown_message_call_site(fs, row, message), valid_program(fs, PRIMITIVES@),
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int), mode_zero_parse_prefix(fs, bytes, w, path),
+        ({
+            let a = w.last();
+            &&& a.id == row && a.vm.frame.pc == 24 && a.vm.frame.base == 0
+            &&& 1 <= a.vm.frame.depth <= 4 && a.vm.stack.len() == 2
+            &&& fuel+2 == a.vm.fuel
+            &&& observed == crate::procedure_render::entry_slots(
+                fs[message as int], values(a.vm.stack), 2)
+        }),
+    ensures ({
+        let (turns, answers, extended) = out;
+        let a = w.last();
+        let b = turns.last();
+        &&& turns.len() == w.len()+1 && answers.len() == o.len()+1
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& extended.start == path.start && extended.budget == path.budget
+        &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
+        &&& extended.v.take(path.v.len() as int) == path.v && extended.seg.take(path.seg.len() as int) == path.seg
+        &&& b.id == message && b.vm.frame.pc == 0 && b.vm.frame.base == 0
+        &&& b.vm.frame.depth == a.vm.frame.depth+1 && b.vm.stack.len() == 0 && b.vm.fuel == fuel
+        &&& b.slots == a.vm.stack && values(b.slots) == observed
+        &&& b.callers == a.callers.push(Waiting { id: row, vm: a.vm, slots: a.slots })
+        &&& b.callers.last().vm.frame.pc+1 == 25
+        &&& b.heap == a.heap && b.files == a.files && b.segment == a.segment
+        &&& path.v.last().call(fs, extended.v.last())
+        &&& extended.v.last().heaps == path.v.last().heaps && extended.seg.last() == path.seg.last()
+    }),
+{
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    let a = w.last();
+    assert(a.segment.shaped()) by { reveal(mode_zero_parse_prefix); }
+    let (b, _) = ordinary_launch_tail_call(
+        fs, bytes, a, path.v.last().heaps, message, fuel, observed);
+    let visit = seq![a, b];
+    assert(mode_turn(fs, bytes, visit[0], visit[1], moved()));
+    assert(projected_parse_kind(fs, bytes, a));
+    assert(projected_buffer_growth(Kind::Call(message), a.vm.stack) == 0);
+    let (turns, answers, extended) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
+    let i = path.v.len()-1;
+    assert(turns.last() == b);
+    assert(extended.v[i] == path.v.last() && extended.v[i+1] == extended.v.last());
+    reveal(mode_zero_parse_prefix);
+    RowTrace::launch_vm_step(fs, bytes, extended.v, i);
+    assert(path.v.last().call(fs, extended.v.last()));
+    ordinary_line_project_record_at(fs, bytes, turns, extended, i+1);
+    assert(b.slots.take(2) =~= b.slots);
+    assert(b.callers.len() == a.callers.len()+1);
+    assert(b.callers.last() == (Waiting { id: row, vm: a.vm, slots: a.slots }));
+    (turns, answers, extended)
+}
+
 // Read the result test from the compiler's existing operand-graph check.
 pub(crate) proof fn ordinary_row_name_guard_code(fs: Seq<Function>, row: usize, neg: usize)
     requires parse_write_code(fs, row), name_branch(fs, row, neg), neg_code(fs, neg),
