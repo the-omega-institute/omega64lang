@@ -2236,6 +2236,7 @@ where
             &&& path.v[120].active.id == sites.parse && path.v[120].active.vm == turns[120].vm
             &&& path.v[120].active.vm.frame.pc == 1 && path.v[120].active.slots == turns[120].slots
             &&& path.v[120].heaps.last().words() == final(h).heap@ && path.seg[120] == segment
+            &&& ordinary_launch_names(path, final(h).heap@)
             &&& ordinary_parse_ready(program@, compiler@, sites.parse, turns, path, native_read_bytes(source))
         }),
 {
@@ -2310,7 +2311,7 @@ where
     let Ghost(parsed) = ordinary_parse_call_model(h, compiler, &slots, Ghost(fs), Ghost(files),
         Ghost(renderer), Ghost(parse), Ghost(sites.parent), Ghost(sites.caller_pc), Ghost(sites.line),
         Ghost(sites.fields), Ghost(sites.row), Ghost(render_pos), Ghost(parse_pos), Ghost(w), Ghost(o), Ghost(point));
-    let ghost (continued, results, _) = parsed;
+    let ghost (continued, results, parse_point) = parsed;
     proof {
         assert(continued.take(6) =~= turns && results.take(5) =~= answers);
         assert(continued[120].segment == w[116].segment && w[116].segment == segment);
@@ -2323,6 +2324,7 @@ where
         fs, compiler_bytes, args.source@, args.extra@, root, continued, results,
         main, names, renderer, parse, sites.parent, sites.caller_pc, sites.line, sites.fields, sites.row, files);
     proof {
+        ordinary_launch_names_entered(path, parse_point, h.heap@);
         ordinary_parse_setup_capacity(fs, compiler_bytes, parse, path, continued, args.source@, args.extra@);
         assert(ordinary_parse_launch_scan(fs, parse, args.source@, path, scan)) by {
             reveal(ordinary_parse_launch_scan);
@@ -2440,6 +2442,7 @@ spec fn ordinary_native_initialized(
     &&& crate::front_guard::mode_zero_parse_prefix(fs, bytes, turns, path)
     &&& path.start == root && path.budget == 500_000_000
     &&& path.v.len() == 126 && path.seg.len() == 126
+    &&& ordinary_launch_names(path, h.heap@)
     &&& ordinary_parse_launch_scan(fs, parse, input, path, scan)
     &&& path.v.last().callers == path.v[119].callers
     &&& RowTrace::ordinary_shallower(path.v, 122).index_of_first(true) == Some(2)
@@ -2523,6 +2526,7 @@ where
         assert(path.v.last() == path.v[120] && path.seg.last() == path.seg[120]);
     }
     let ghost p = choose |p: render::Positions| #[trigger] p.located(program@, compiler@, parse, files);
+    let ghost launch_words = h.heap@;
     let (handles, Ghost(view)) = ordinary_parse_init_model(h, program, compiler, parse,
         Ghost(files), Ghost(p), Ghost(sites.line), Ghost(sites.fields), Ghost(sites.row),
         Ghost(turns), Ghost(answers), Ghost(path));
@@ -2530,6 +2534,8 @@ where
         crate::front_guard::ordinary_parse_path_heap(program@, compiler@, view.0, view.2);
         let before = path.v.last().heaps.last();
         let after = view.2.v.last().heaps.last();
+        assert(h.heap@.take(41) =~= launch_words.take(41));
+        ordinary_launch_names_keep(path, view.2, launch_words, h.heap@);
         assert(before.words()[1] == after.words()[1]);
         assert(crate::front_guard::token_bytes(&after, 1, native_read_bytes(source)));
         assert(view.2.v.take(121) =~= path.v.take(121));
@@ -2559,6 +2565,7 @@ spec fn ordinary_native_guarded(
     &&& crate::front_guard::ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
     &&& crate::front_guard::mode_zero_parse_prefix(fs, bytes, turns, path)
     &&& path.start == root && path.budget == 500_000_000 && path.v.len() == turns.len() && path.seg.len() == turns.len()
+    &&& ordinary_launch_names(path, h.heap@)
     &&& ordinary_parse_launch_scan(fs, parse, input, path, scan)
     &&& path.v.last().callers == path.v[119].callers
     &&& a.id == parse && a.vm.frame == (crate::control::ReplayFrame {
@@ -2606,6 +2613,7 @@ fn ordinary_guard_initialized_parser(
         crate::front_guard::ordinary_parse_path_heap(fs, compiler@, guarded.0, guarded.2);
         assert(crate::front_guard::token_bytes(&guarded.2.v.last().heaps.last(), 1, input));
         assert(guarded.0.last() == guarded.0[guarded.0.len()-1]);
+        ordinary_launch_names_keep(path, guarded.2, old(h).heap@, h.heap@);
         assert(guarded.2.v.take(121) =~= path.v.take(121));
         ordinary_keep_parse_launch_scan(fs, compiler@, sites.parse, input,
             scan, turns, path, guarded.0, guarded.2);
@@ -7460,6 +7468,72 @@ fn ordinary_line_return_model(
 
 type OrdinaryLineTrace = (Seq<ModeMachine>, Seq<crate::front_guard::ModeAnswer>, crate::front_guard::DrivePath);
 
+// The real parse call carries the names object in slot 1. Keep its original
+// table and 33 names as the prefix of the same receiver's words.
+#[verifier::opaque]
+spec fn ordinary_launch_names(path: crate::front_guard::DrivePath, words: Seq<Vec<u64>>) -> bool {
+    &&& 120 < path.v.len() && path.v[120].heaps.len() > 0
+    &&& path.v[120].active.slots.len() == 8 && path.v[120].active.slots[1] == expansion::lit(7)
+    &&& crate::front_guard::op_names_table(path.v[120].heaps.last(), 7)
+    &&& path.v[120].heaps.last().words().len() <= words.len()
+    &&& words.take(41) == path.v[120].heaps.last().words().take(41)
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_launch_names_entered(
+    path: crate::front_guard::DrivePath, actual: RowPoint, words: Seq<Vec<u64>>,
+)
+    requires path.v.len() == 121, path.v[120].heaps.len() > 0,
+        path.v[120].active.slots.len() == 8 && path.v[120].active.slots[1] == expansion::lit(7),
+        actual.heaps.len() > 0 && crate::front_guard::op_names_table(actual.heaps.last(), 7),
+        path.v[120].heaps.last().valid(),
+        actual.heaps.last().words() == words && path.v[120].heaps.last().words() == words,
+    ensures ordinary_launch_names(path, words),
+{
+    reveal(ordinary_launch_names);
+    crate::front_guard::op_names_table_preserved(actual.heaps.last(), path.v[120].heaps.last(), 7);
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_launch_names_keep(
+    path: crate::front_guard::DrivePath, extended: crate::front_guard::DrivePath,
+    before: Seq<Vec<u64>>, after: Seq<Vec<u64>>,
+)
+    requires ordinary_launch_names(path, before),
+        extended.v.take(path.v.len() as int) == path.v && path.v.len() <= extended.v.len(),
+        before.len() <= after.len() && after.take(41) == before.take(41),
+    ensures ordinary_launch_names(extended, after),
+{
+    reveal(ordinary_launch_names);
+    assert(extended.v[120] == path.v[120]);
+}
+
+proof fn ordinary_launch_names_table(path: crate::front_guard::DrivePath, heap: crate::buffer_rules::ReplayHeap)
+    requires ordinary_launch_names(path, heap.words()), heap.valid(),
+    ensures crate::front_guard::op_names_table(heap, 7),
+{
+    reveal(ordinary_launch_names);
+    crate::front_guard::op_names_table_preserved(path.v[120].heaps.last(), heap, 7);
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_scanned_names_at_operation(
+    fs: Seq<procedure::Function>, bytes: Seq<u8>, trace: OrdinaryLineTrace, selected: OrdinaryLineTrace,
+    before: Seq<Vec<u64>>, after: Seq<Vec<u64>>, table: u64,
+)
+    requires ordinary_launch_names(trace.2, before), ordinary_line_extends(trace, selected),
+        crate::front_guard::mode_zero_parse_prefix(fs, bytes, selected.0, selected.2),
+        selected.2.v.len() == selected.0.len() && selected.0.last().heap.words() == after,
+        41 <= table <= after.len() && after.take(table as int) == before,
+    ensures ordinary_launch_names(selected.2, after),
+        crate::front_guard::op_names_table(selected.2.v.last().heaps.last(), 7),
+{
+    crate::front_guard::ordinary_parse_path_heap(fs, bytes, selected.0, selected.2);
+    assert(after.take(41) =~= before.take(41));
+    ordinary_launch_names_keep(trace.2, selected.2, before, after);
+    ordinary_launch_names_table(selected.2, selected.2.v.last().heaps.last());
+}
+
 spec fn ordinary_line_extends(start: OrdinaryLineTrace, next: OrdinaryLineTrace) -> bool {
     let (w, o, path) = start;
     let (turns, answers, extended) = next;
@@ -10723,11 +10797,16 @@ fn ordinary_first_row_operation_field(
         &&& a.vm.frame == (crate::control::ReplayFrame { pc: 17, base: 0, depth: 4 })
         &&& a.slots.len() == 24
         &&& a.vm.stack == seq![a.slots[2], a.slots[3], expansion::lit(field)]
+        &&& a.slots[2] == trace.0.last().slots[1]
         &&& a.slots[3] == trace.0.last().slots[7]
         &&& field > scan.0.value && a.slots[4] == trace.0.last().slots[4]
         &&& final(h).stack@ == values(a.vm.stack) && a.vm.fuel == final(h).fuel
         &&& a.heap.words() == final(h).heap@ && a.heap.free() == final(h).memory
         &&& a.segment == *final(segment) && final(segment).shaped()
+        &&& ordinary_launch_names(trace.2, before.heap@) ==> {
+            &&& ordinary_launch_names(path, final(h).heap@)
+            &&& crate::front_guard::op_names_table(path.v.last().heaps.last(), 7)
+        }
         &&& final(h).heap@ == old(h).heap@ && old(h).env(final(h))
         &&& final(h).fault == 0 && final(h).fuel + 15 == old(h).fuel
         &&& crate::front_guard::token_bytes(&path.v.last().heaps.last(), field,
@@ -10748,6 +10827,9 @@ fn ordinary_first_row_operation_field(
         crate::front_guard::FieldTrace::ordinary_remaining_nonnegative(input, 0, lf, 0);
         assert(initial.fuel >= 15);
         let frame = values(trace.0.last().slots);
+        let call = start.0.len() as int-5;
+        let child = start.0[call+1];
+        assert(child.slots[2] == trace.0.last().slots[1] && read_words[2] == child.slots[2]);
         assert(read_words[3] == trace.0.last().slots[7]);
         crate::front_guard::source_fields(fs, sites.parse, sites.line, sites.fields, sites.row,
             frame, input, 0, 1, table.value, &trace.2.v.last().heaps.last(), run);
@@ -10772,6 +10854,12 @@ fn ordinary_first_row_operation_field(
         Ghost(files), Ghost(row_at), Ghost(sites.row), Ghost(ready), Ghost(field_bytes));
     proof {
         ordinary_line_chain(start, ready, selected);
+        if ordinary_launch_names(trace.2, before.heap@) {
+            assert(ordinary_line_extends(trace, start));
+            ordinary_line_chain(trace, start, selected);
+            assert(h.heap@.take(table.value as int) == before.heap@);
+            ordinary_scanned_names_at_operation(fs, compiler@, trace, selected, before.heap@, h.heap@, table.value);
+        }
         assert(field == field_heap.words()[table.value as int]@[0] && field > table.value);
     }
     Ok((field, Ghost(selected)))
@@ -10798,6 +10886,7 @@ fn ordinary_first_line_from_native_guard(
         let (ready, before, row_at) = view@;
         let (admitted, parse_at, _) = entered.3@;
         &&& ordinary_line_extends(admitted, ready) && ready.0.len() >= 121
+        &&& ordinary_launch_names(ready.2, before.heap@)
         &&& before.fuel == 499999768 && before.heap@ == old(h).heap@
         &&& before.heap@[42]@.len() == 0 && counted.value == 1 && expansion::sourced(&segment, counted)
         &&& before.heap@[43]@.len() == 64
@@ -10835,6 +10924,7 @@ fn ordinary_first_line_from_native_guard(
         handles[0], 7, handles[1], compiler, Ghost(input), Ghost(fs), Ghost(files), Ghost(parse_at), Ghost(line_at),
         Ghost(fields_at), Ghost(space_at), Ghost(row_at), Ghost(sites), Ghost(trace))?;
     let ghost (ready, before) = receipt;
+    proof { ordinary_launch_names_keep(trace.2, ready.2, old(h).heap@, before.heap@); }
     Ok((segment, counted, scan, Ghost((ready, before, row_at))))
 }
 
