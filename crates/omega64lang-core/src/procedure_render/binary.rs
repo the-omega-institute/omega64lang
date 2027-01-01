@@ -3720,6 +3720,69 @@ pub(super) fn ordinary_lookup_tail_cell_read(
     (tail, Ghost(steps))
 }
 
+// Carry out the original shift, subtract, mask and local store.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_lookup_slot_store_run(
+    h: &mut H, sum: u64, tail: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions)>,
+) -> (out: (u64, Ghost<Seq<(Seq<u64>, u64)>>))
+    requires ({
+        let (fs, bytes, files, row, lookup, p) = site;
+        &&& lookup < row < fs.len() && 17 < fs[row as int].code@.len()
+        &&& fs[row as int].code@[17].kind == Kind::Call(lookup)
+        &&& crate::front_guard::lookup_body(fs, row) && procedure::valid_program(fs, PRIMITIVES@)
+        &&& p.located(fs, bytes, lookup, files) && p.at[22].live
+    }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@ == seq![sum, tail] && old(h).fuel >= 15,
+    ensures ({
+        let (slot, receipt) = out;
+        let steps = receipt@;
+        let shifted = tail << 4u64;
+        &&& steps.len() == 6
+        &&& steps[0].0 == seq![sum, tail, 4u64] && steps[0].1+1 == old(h).fuel
+        &&& steps[1].0 == seq![sum, shifted] && steps[1].1+5 == old(h).fuel
+        &&& steps[2].0.len() == 1 && steps[2].1+9 == old(h).fuel
+        &&& crate::audit_rules::word_result(1, sum, shifted, steps[2].0[0])
+        &&& steps[3].0 == seq![steps[2].0[0], 63u64] && steps[3].1+10 == old(h).fuel
+        &&& steps[4].0 == seq![slot] && slot == steps[2].0[0] & 63u64 && steps[4].1+14 == old(h).fuel
+        &&& steps[5] == (final(h).stack@, final(h).fuel)
+        &&& final(h).stack@.len() == 0 && final(h).fuel+15 == old(h).fuel
+        &&& final(h).fault == 0 && old(h).env(final(h)) && final(h).heap@ == old(h).heap@
+        &&& site.5.at[28].live
+    }),
+{
+    proof {
+        let (fs, bytes, files, row, lookup, p) = site;
+        crate::front_guard::ordinary_lookup_slot_store_code(fs, row, lookup);
+        render::flow::follow(p, fs, bytes, files, lookup, 22, 23);
+        render::flow::follow(p, fs, bytes, files, lookup, 23, 24);
+        render::flow::follow(p, fs, bytes, files, lookup, 24, 25);
+        render::flow::follow(p, fs, bytes, files, lookup, 25, 26);
+        render::flow::follow(p, fs, bytes, files, lookup, 26, 27);
+        render::flow::follow(p, fs, bytes, files, lookup, 27, 28);
+        assert forall |pc: int| 22 <= pc < 28 implies #[trigger] p.emit[pc] by {
+            assert(pc == 22 || pc == 23 || pc == 24 || pc == 25 || pc == 26 || pc == 27);
+            render::flow::emitted(p, fs, bytes, files, lookup, pc);
+            ordinary_guard_statement(p, fs, bytes, files, lookup, pc);
+        }
+    }
+    let _ = h.p(4);
+    let ghost shift_args = (h.stack@, h.fuel);
+    let _ = h.op(5);
+    let ghost shifted = (h.stack@, h.fuel);
+    proof { assert(shift_args.0.take(1) =~= seq![sum]); }
+    let _ = h.op(1);
+    let ghost difference = (h.stack@, h.fuel);
+    let _ = h.p(63);
+    let ghost mask_args = (h.stack@, h.fuel);
+    let _ = h.op(7);
+    let ghost masked = (h.stack@, h.fuel);
+    let slot = h.take();
+    let ghost steps = seq![shift_args, shifted, difference, mask_args, masked, (h.stack@, h.fuel)];
+    (slot, Ghost(steps))
+}
+
 // The four emitted statements update the cursor on the current receiver.
 // The closing brace has no H operation, including no tick.
 #[verifier::spinoff_prover]

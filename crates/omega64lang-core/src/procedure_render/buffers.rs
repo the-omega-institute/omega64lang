@@ -11546,6 +11546,107 @@ fn ordinary_lookup_tail_cell_model(
     Ok((tail, Ghost(next)))
 }
 
+// Carry the same three physical results into the original expansions and Set.
+#[verifier::spinoff_prover]
+fn ordinary_lookup_slot_store_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment,
+    sum: ReplayWord, tail: u64, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(child): Ghost<render::Positions>, Ghost(row): Ghost<usize>, Ghost(lookup): Ghost<usize>,
+    Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<(ReplayWord, Ghost<OrdinaryLineTrace>), crate::scalar_closure::SealFault>)
+    requires lookup < row < fs.len(), crate::front_guard::lookup_body(fs, row),
+        17 < fs[row as int].code@.len() && fs[row as int].code@[17].kind == Kind::Call(lookup),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        child.located(fs, compiler@, lookup, files) && child.at[22].live, ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& crate::front_guard::ordinary_lookup_slot_store_start(a, lookup)
+            &&& a.vm.stack == seq![sum, expansion::lit(tail)]
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.vm.fuel == old(h).fuel && a.segment == *old(segment)
+        }),
+        old(segment).shaped(), expansion::sourced(old(segment), sum),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@ == seq![sum.value, tail] && old(h).fuel >= 15,
+    ensures old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0,
+        final(h).stack@.len() == 0 && final(h).fuel+15 == old(h).fuel && final(segment).shaped(),
+        forall |w: ReplayWord| #[trigger] expansion::sourced(old(segment), w)
+            ==> expansion::sourced(final(segment), w),
+        out.is_ok() ==> ({
+            let (slot, receipt) = out.unwrap();
+            let (turns, answers, path) = receipt@;
+            let j = trace.0.len()-1;
+            let a = trace.0.last();
+            let b = turns.last();
+            let shifted = turns[j+2].vm.stack[1];
+            let difference = turns[j+3].vm.stack[0];
+            &&& ordinary_line_extends(trace, receipt@)
+            &&& turns.len() == trace.0.len()+6 && answers.len() == trace.1.len()+6
+            &&& path.v.len() == turns.len() && path.seg.len() == turns.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, path)
+            &&& turns[j+1].vm.stack == seq![sum, expansion::lit(tail), expansion::lit(4)]
+            &&& turns[j+2].vm.stack == seq![sum, shifted]
+            &&& turns[j+3].vm.stack == seq![difference]
+            &&& turns[j+4].vm.stack == seq![difference, expansion::lit(63)]
+            &&& turns[j+5].vm.stack == seq![slot]
+            &&& shifted.value == tail << 4u64
+            &&& crate::audit_rules::word_result(1, sum.value, shifted.value, difference.value)
+            &&& slot.value == difference.value & 63u64 && slot.value < 64
+            &&& expansion::sourced(final(segment), slot)
+            &&& crate::front_guard::record_result(Kind::Op(5), path.v[j+1].active.vm, path.v[j+2].active.vm,
+                &path.seg[j+1], &path.seg[j+2])
+            &&& crate::front_guard::record_result(Kind::Op(1), path.v[j+2].active.vm, path.v[j+3].active.vm,
+                &path.seg[j+2], &path.seg[j+3])
+            &&& crate::front_guard::record_result(Kind::Op(7), path.v[j+4].active.vm, path.v[j+5].active.vm,
+                &path.seg[j+4], &path.seg[j+5])
+            &&& b == (ModeMachine { vm: b.vm, slots: a.slots.update(4, slot), segment: *final(segment), ..a })
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: 28, ..a.vm.frame }) && child.at[28].live
+            &&& b.vm.stack.len() == 0 && b.vm.fuel == final(h).fuel
+            &&& path.v.last().heaps == trace.2.v.last().heaps
+            &&& path.seg[j+1] == *old(segment) && path.seg[j+5] == *final(segment) && path.seg.last() == *final(segment)
+        }),
+{
+    let ghost (w, o, path) = trace;
+    let ghost a = w.last();
+    let (observed, Ghost(steps)) = binary::ordinary_lookup_slot_store_run(
+        h, sum.value, tail, Ghost((fs, compiler@, files, row, lookup, child)));
+    let (shift_seal, shifted) = segment.expand(expansion::Expansion::Numeric(
+        5, crate::control::literal(tail), crate::control::literal(4)))?;
+    let shifted = shifted.unwrap();
+    let ghost after_shift = *segment;
+    let subtraction = segment.expand(expansion::Expansion::Numeric(1, sum, shifted.0));
+    proof { ordinary_field_space_source_chain(*old(segment), after_shift, *segment); }
+    let (minus_seal, difference) = subtraction?;
+    let difference = difference.unwrap();
+    let ghost after_minus = *segment;
+    let masking = segment.expand(expansion::Expansion::Numeric(7, difference.0, crate::control::literal(63)));
+    proof { ordinary_field_space_source_chain(*old(segment), after_minus, *segment); }
+    let (mask_seal, slot) = masking?;
+    let slot = slot.unwrap();
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+        assert(path.seg.len() == w.len());
+        assert(crate::front_guard::ordinary_lookup_slot_store_measured(a, steps));
+        assert(crate::front_guard::ordinary_space_numeric(
+            a.segment, 5, a.vm.stack[1], expansion::lit(4), (shift_seal, shifted, after_shift)));
+        assert(crate::front_guard::ordinary_space_numeric(
+            after_shift, 1, a.vm.stack[0], shifted.0, (minus_seal, difference, after_minus)));
+        assert(crate::front_guard::ordinary_space_numeric(
+            after_minus, 7, difference.0, expansion::lit(63), (mask_seal, slot, *segment)));
+        assert(slot.0.value == observed);
+    }
+    let ghost next = crate::front_guard::ordinary_lookup_slot_store_path(
+        fs, compiler@, row, lookup, w, o, path, steps,
+        (shift_seal, shifted, after_shift), (minus_seal, difference, after_minus), (mask_seal, slot, *segment));
+    proof { assert(ordinary_line_extends(trace, next)); }
+    Ok((slot.0, Ghost(next)))
+}
+
 // An empty field table follows the original Len/If branch and Add/End backedge.
 #[verifier::spinoff_prover]
 fn ordinary_empty_backedge_model(
