@@ -817,7 +817,7 @@ pub(super) open spec fn projected_buffer_growth(k: Kind, stack: Seq<ReplayWord>)
 }
 
 proof fn launch_gain(k: Kind, bytes: Seq<u8>, words: Seq<alloc::vec::Vec<u64>>, args: Seq<ReplayWord>)
-    requires projected_buffer_kind(k, bytes),
+    requires projected_buffer_kind(k, bytes), k == Kind::Op(19) ==> args.len() == 3,
     ensures (HeapOp { kind: k, args }).gain(bytes, words) <= projected_buffer_growth(k, args),
 {}
 
@@ -874,12 +874,12 @@ proof fn launch_buffer_edge(fs: Seq<Function>, bytes: Seq<u8>, a: ModeMachine, b
     let cost = data_cost(k, PRIMITIVES@).unwrap();
     let args = a.vm.stack.subrange(a.vm.stack.len()-cost.0, a.vm.stack.len() as int);
     let op = HeapOp { kind: k, args };
-    launch_gain(k, bytes, a.heap.words(), args);
     crate::procedure::buffer_arity(k);
     if k == Kind::Op(19) {
         assert(cost.0 == 3 && args.len() == 3);
         assert(args.last() == a.vm.stack.last());
     }
+    launch_gain(k, bytes, a.heap.words(), args);
     crate::audit_rules::buffer_rows();
     assert(op.ready(a.heap.size()));
     let (z, r) = mirror_step(op, bytes, &a.heap, &b.heap, &h, result);
