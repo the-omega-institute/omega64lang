@@ -3545,6 +3545,41 @@ pub(super) fn ordinary_lookup_short_return_read(
     let _ = h.p(0);
 }
 
+// Finish closes the generated function. Only the literal push charges H.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_lookup_zero_return_read(
+    h: &mut H,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions)>,
+)
+    requires ({
+        let (fs, bytes, files, row, lookup, p, child) = site;
+        &&& lookup < row < fs.len() && 18 < fs[row as int].code@.len()
+        &&& fs[row as int].code@[17].kind == Kind::Call(lookup)
+        &&& crate::front_guard::lookup_body(fs, row)
+        &&& crate::front_guard::operation_site(fs[row as int].code@)
+        &&& procedure::valid_program(fs, PRIMITIVES@)
+        &&& p.located(fs, bytes, row, files) && p.at[17].live
+        &&& child.located(fs, bytes, lookup, files) && child.at[48].live
+    }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@.len() == 0 && old(h).fuel > 0,
+    ensures final(h).stack@ == seq![0u64] && final(h).fuel+1 == old(h).fuel,
+        final(h).fault == 0 && old(h).env(final(h)) && final(h).heap == old(h).heap,
+        site.5.at[18].live && site.6.at[49].live,
+{
+    proof {
+        let (fs, bytes, files, row, lookup, p, child) = site;
+        crate::front_guard::ordinary_lookup_zero_return_code(fs, row, lookup);
+        render::flow::follow(child, fs, bytes, files, lookup, 48, 49);
+        render::flow::emitted(child, fs, bytes, files, lookup, 48);
+        render::flow::emitted(child, fs, bytes, files, lookup, 49);
+        ordinary_guard_statement(child, fs, bytes, files, lookup, 48);
+        ordinary_guard_statement(child, fs, bytes, files, lookup, 49);
+        render::flow::follow(p, fs, bytes, files, row, 17, 18);
+    }
+    let _ = h.p(0);
+}
+
 // Take the original word handle from slot 2 and read its first cell.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_lookup_long_first_read(
