@@ -88655,6 +88655,8 @@ pub(crate) use mode_launch::{
     ordinary_lookup_long_first_measured, ordinary_lookup_long_first_path,
     ordinary_lookup_slot_prefix_code, ordinary_lookup_slot_prefix_start,
     ordinary_lookup_slot_prefix_measured, ordinary_lookup_slot_prefix_path,
+    ordinary_lookup_tail_cell_code, ordinary_lookup_tail_cell_start,
+    ordinary_lookup_tail_cell_measured, ordinary_lookup_tail_cell_path,
     ordinary_row_limit_code, ordinary_row_limit_start, ordinary_row_limit_measured,
     ordinary_row_limit_path,
     ordinary_parse_advance_code, ordinary_parse_advance_path,

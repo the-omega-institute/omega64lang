@@ -8207,14 +8207,15 @@ proof fn ordinary_parse_guard_heap_step(
 #[verifier::spinoff_prover]
 proof fn ordinary_field_byte_history(fs: Seq<Function>, bytes: Seq<u8>, a: RowPoint, b: RowPoint)
     requires a.vm_step(fs, bytes, b), a.active.kind(fs) == Kind::Op(14),
-        a.heaps.len() > 0 && b.heaps.len() > 0, a.active.vm.stack.len() == 2,
+        a.heaps.len() > 0 && b.heaps.len() > 0, a.active.vm.stack.len() >= 2,
     ensures b.heaps == a.heaps.push(a.heaps.last()),
         a.moved(fs, seq![], b, a.dispatch_input(fs, b)),
         step_result::<()>(fs, a.active.id as int, a.dispatch_input(fs, b), b.active.vm, Ok(ReplayProgress::Moved)),
 {
     let h = a.heaps.last();
     let l = a.active.vm.stack;
-    RowTrace::parse_recover_line_value(fs, bytes, a, b, &h, 14, l);
+    let args = l.subrange(l.len()-2, l.len() as int);
+    RowTrace::parse_recover_line_value(fs, bytes, a, b, &h, 14, args);
     a.launch_vm_data(fs, bytes, b);
     let ready = a.dispatch_input(fs, b);
     assert(a.moved(fs, bytes, b, ready));
@@ -13611,6 +13612,150 @@ pub(crate) proof fn ordinary_lookup_slot_prefix_path(
     assert(v[j+2].active.kind(fs) == Kind::Op(2) && v[j+3].active.kind(fs) == Kind::Op(0));
     RowTrace::ordinary_operation_on(fs, bytes, v, extended.seg, j+2);
     RowTrace::ordinary_operation_on(fs, bytes, v, extended.seg, j+3);
+    (turns, answers, extended)
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_lookup_tail_cell_code(fs: Seq<Function>, row: usize, lookup: usize)
+    requires lookup < row < fs.len(), lookup_body(fs, row), 17 < fs[row as int].code@.len(),
+        fs[row as int].code@[17].kind == Kind::Call(lookup), valid_program(fs, PRIMITIVES@),
+    ensures crate::procedure::valid_function(fs, PRIMITIVES@, lookup as int),
+        fs[lookup as int].code@.len() == 50, ({
+            let c = fs[lookup as int].code@;
+            &&& c[17].kind == Kind::Local(Local::Get(2)) && c[17].depth == 1
+            &&& c[18].kind == Kind::Local(Local::Get(3)) && c[18].depth == 2
+            &&& c[19].kind == Kind::Local(Local::Push(1)) && c[19].depth == 3
+            &&& c[20].kind == Kind::Op(1) && c[20].depth == 4
+            &&& c[21].kind == Kind::Op(14) && c[21].depth == 3
+            &&& c[22].kind == Kind::Local(Local::Push(4)) && c[22].depth == 2
+        }),
+{
+    ordinary_lookup_slot_prefix_code(fs, row, lookup);
+    reveal(lookup_body);
+    assert(lookup == called_at(fs, row, 17));
+    crate::audit_rules::numeric_row(1);
+    crate::audit_rules::buffer_rows();
+    crate::procedure::next_depth(fs, PRIMITIVES@, lookup as int, 17, false, 0, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, lookup as int, 18, false, 0, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, lookup as int, 19, false, 0, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, lookup as int, 20, false, 2, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, lookup as int, 21, false, 2, 1);
+}
+
+pub(crate) open spec fn ordinary_lookup_tail_cell_start(a: ModeMachine, lookup: usize) -> bool {
+    let word = a.slots[2].value;
+    let cells = a.heap.words()[word as int]@;
+    &&& a.id == lookup && a.vm.frame.pc == 17 && a.vm.frame.base == 0 && a.vm.stack.len() == 1
+    &&& a.slots.len() == 6 && a.slots[3] == expansion::lit(cells.len() as u64)
+    &&& a.heap.handle(word as int) && !crate::buffer_rules::is_stream_spec(0, word)
+    &&& 2 <= cells.len() <= usize::MAX
+}
+
+pub(crate) open spec fn ordinary_lookup_tail_cell_measured(
+    a: ModeMachine, steps: Seq<(Seq<u64>, u64)>,
+) -> bool {
+    let sum = a.vm.stack[0].value;
+    let word = a.slots[2].value;
+    let size = a.slots[3].value;
+    let cells = a.heap.words()[word as int]@;
+    let index = (size-1) as u64;
+    &&& steps.len() == 5
+    &&& steps[0].0 == seq![sum, word] && steps[0].1+1 == a.vm.fuel
+    &&& steps[1].0 == seq![sum, word, size] && steps[1].1+2 == a.vm.fuel
+    &&& steps[2].0 == seq![sum, word, size, 1u64] && steps[2].1+3 == a.vm.fuel
+    &&& steps[3].0 == seq![sum, word, index] && steps[3].1+7 == a.vm.fuel
+    &&& steps[4].0 == seq![sum, cells[index as int]] && steps[4].1+11 == a.vm.fuel
+}
+
+// Consume the last index produced by the original subtract, with the
+// partial sum saved below the two operands of At.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_lookup_tail_cell_path(
+    fs: Seq<Function>, bytes: Seq<u8>, row: usize, lookup: usize,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, steps: Seq<(Seq<u64>, u64)>,
+    minus: OrdinarySpaceReceipt,
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires lookup < row < fs.len(), lookup_body(fs, row), 17 < fs[row as int].code@.len(),
+        fs[row as int].code@[17].kind == Kind::Call(lookup), valid_program(fs, PRIMITIVES@),
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int), mode_zero_parse_prefix(fs, bytes, w, path),
+        ordinary_lookup_tail_cell_start(w.last(), lookup), ordinary_lookup_tail_cell_measured(w.last(), steps),
+        ordinary_space_numeric(w.last().segment, 1, w.last().slots[3], expansion::lit(1), minus),
+    ensures ({
+        let (turns, answers, extended) = out;
+        let j = w.len()-1;
+        let a = w.last();
+        let b = turns.last();
+        let cells = a.heap.words()[a.slots[2].value as int]@;
+        let v = extended.v;
+        let seg = extended.seg;
+        &&& turns.len() == w.len()+5 && answers.len() == o.len()+5
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& extended.start == path.start && extended.budget == path.budget
+        &&& v.len() == turns.len() && seg.len() == turns.len()
+        &&& v.take(path.v.len() as int) == path.v && seg.take(path.seg.len() as int) == path.seg
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
+        &&& turns[j+3].vm.stack == seq![a.vm.stack[0], a.slots[2], a.slots[3], expansion::lit(1)]
+        &&& turns[j+4].vm.stack == seq![a.vm.stack[0], a.slots[2], minus.1.0]
+        &&& minus.1.0.value+1 == cells.len() && expansion::sourced(&seg[j+4], minus.1.0)
+        &&& record_result(Kind::Op(1), v[j+3].active.vm, v[j+4].active.vm, &seg[j+3], &seg[j+4])
+        &&& b == (ModeMachine { vm: b.vm, segment: minus.2, ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 22, ..a.vm.frame })
+        &&& b.vm.stack == seq![a.vm.stack[0], expansion::lit(cells.last())]
+        &&& b.vm.fuel == steps[4].1 && b.vm.fuel+11 == a.vm.fuel
+        &&& v[j+4].heaps == path.v.last().heaps && v.last().heaps == v[j+4].heaps.push(v[j+4].heaps.last())
+        &&& seg[j+3] == a.segment && seg[j+4] == minus.2 && seg.last() == minus.2
+    }),
+{
+    ordinary_lookup_tail_cell_code(fs, row, lookup);
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    crate::buffer_rules::replay_limits();
+    let a = w.last();
+    let j = w.len()-1;
+    let heaps = path.v.last().heaps;
+    let (word, _) = ordinary_launch_tail_get(fs, bytes, a, heaps, 2, steps[0].1 as usize);
+    let (size, _) = ordinary_launch_tail_get(fs, bytes, word, heaps, 3, steps[1].1 as usize);
+    let args = ordinary_parse_push(fs, bytes, size, heaps, 1, steps[2].1 as usize);
+    let cells = a.heap.words()[a.slots[2].value as int]@;
+    assert(args.vm.stack =~= seq![a.vm.stack[0], a.slots[2], a.slots[3], expansion::lit(1)]);
+    let last = cells.len() - 1;
+    assert(last % 0x10000000000000000 == last);
+    assert(steps[3].0.take(2) =~= values(args.vm.stack.take(2)));
+    let index = ordinary_parse_recorded_binary(fs, bytes, args, heaps, 1, steps[3], minus.2, (minus.0, minus.1));
+    assert(index.vm.stack =~= seq![a.vm.stack[0], a.slots[2], minus.1.0]);
+    assert(values(index.vm.stack)[2] == minus.1.0.value && minus.1.0.value == last);
+    let tail = steps[4].0[1];
+    let read = ordinary_parse_read_word(fs, bytes, index, heaps, 14, tail, steps[4].1 as usize);
+    assert(read.vm.stack =~= seq![a.vm.stack[0], expansion::lit(cells.last())]);
+    let visit = seq![a, word, size, args, index, read];
+    assert forall |i: int| 0 <= i < 5 implies #[trigger] mode_turn(fs, bytes, visit[i], visit[i+1], moved()) by {
+        assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4);
+    }
+    assert forall |i: int| 0 <= i < 5 implies ({
+        let p = #[trigger] visit[i];
+        &&& p.id < fs.len() && p.vm.frame.pc < fs[p.id as int].code@.len()
+        &&& projected_parse_kind(fs, bytes, p)
+        &&& projected_buffer_growth(fs[p.id as int].code@[p.vm.frame.pc as int].kind, p.vm.stack) == 0
+        &&& p.callers == visit[0].callers
+    }) by { assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4); }
+    let (turns, answers, extended) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
+    assert(turns[j+3] == args && turns[j+4] == index && turns[j+5] == read && turns.last() == read);
+    let v = extended.v;
+    reveal(mode_zero_parse_prefix);
+    assert forall |i: int| j <= i < j+4 implies !buffer_kind((#[trigger] v[i]).active.kind(fs)) by {
+        ordinary_line_project_record_at(fs, bytes, turns, extended, i);
+        assert(turns[i] == visit[i-j]);
+        assert(i == j || i == j+1 || i == j+2 || i == j+3);
+    }
+    ordinary_parse_count_history(fs, bytes, v, j, j+4);
+    ordinary_line_project_record_at(fs, bytes, turns, extended, j+3);
+    ordinary_line_project_record_at(fs, bytes, turns, extended, j+4);
+    ordinary_line_project_record_at(fs, bytes, turns, extended, j+5);
+    assert(v[j+3].active.kind(fs) == Kind::Op(1) && v[j+4].active.kind(fs) == Kind::Op(14));
+    RowTrace::ordinary_operation_on(fs, bytes, v, extended.seg, j+3);
+    RowTrace::launch_vm_step(fs, bytes, v, j+4);
+    ordinary_field_byte_history(fs, bytes, v[j+4], v[j+5]);
     (turns, answers, extended)
 }
 
