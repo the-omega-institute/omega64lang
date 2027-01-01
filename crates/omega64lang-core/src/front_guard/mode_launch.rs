@@ -8654,7 +8654,7 @@ pub(crate) proof fn ordinary_message_append_path(
         mode_zero_parse_prefix(fs, bytes, w, path),
         ({
             let a = w.last();
-            let pc = if operation == 17 { 2int } else { 5int };
+            let pc = a.vm.frame.pc as int;
             let destination = a.vm.stack[0].value as int;
             let argument = a.vm.stack[1].value;
             let cells = if operation == 17 { a.heap.words()[argument as int]@ }
@@ -8663,7 +8663,7 @@ pub(crate) proof fn ordinary_message_append_path(
             &&& pc+1 < fs[a.id as int].code@.len() <= usize::MAX
             &&& fs[a.id as int].code@[pc].kind == Kind::Op(operation)
             &&& fs[a.id as int].code@[pc].depth == 2
-            &&& a.vm.frame.pc == pc && a.vm.frame.base == 0 && a.vm.stack.len() == 2
+            &&& a.vm.frame.base == 0 && a.vm.stack.len() == 2
             &&& a.heap.balanced() && a.heap.size() <= usize::MAX
             &&& 6 <= destination < a.heap.size()
             &&& operation == 17 ==> 6 <= argument < a.heap.size()
@@ -8694,6 +8694,8 @@ pub(crate) proof fn ordinary_message_append_path(
         &&& b.heap.words() == buffers@ && b.heap.free() == free && b.heap.balanced()
         &&& b.heap.active() == a.heap.active()+cells.len() && b.heap.size() == a.heap.size()
         &&& extended.v.last().heaps.last().used() <= path.v.last().heaps.last().used()+cells.len()
+        &&& extended.v.last().heaps == path.v.last().heaps.push(extended.v.last().heaps.last())
+        &&& extended.seg.last() == path.seg.last()
     }),
 {
     ordinary_parse_path_heap(fs, bytes, w, path);
@@ -8730,7 +8732,92 @@ pub(crate) proof fn ordinary_message_append_path(
     let extended = DrivePath { v, seg, ..path };
     reveal(mode_zero_parse_prefix);
     assert(mode_zero_parse_prefix(fs, bytes, turns, extended));
+    let i = path.v.len()-1;
+    assert(v[i] == path.v.last() && v[i+1] == v.last());
+    assert(v[i].active.kind(fs) == kind && buffer_kind(kind));
+    RowTrace::launch_vm_step(fs, bytes, v, i);
+    v[i].launch_vm_data(fs, bytes, v[i+1]);
     (turns, answers, extended)
+}
+
+pub(crate) open spec fn ordinary_row_operand_number_site(fs: Seq<Function>, row: usize) -> bool {
+    let code = fs[row as int].code@;
+    &&& row < fs.len() && 48 < code.len() <= usize::MAX
+    &&& code[45].kind == Kind::Local(Local::Get(12)) && code[45].depth == 0
+    &&& code[46].kind == Kind::Local(Local::Get(10)) && code[46].depth == 1
+    &&& code[47].kind == Kind::Op(21) && code[47].depth == 2
+}
+
+// The preceding text path supplies the live PC45 frame with an empty stack.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_row_operand_number_code(fs: Seq<Function>, bytes: Seq<u8>, parser: Parser)
+    requires parser_code(fs, bytes, parser), valid_program(fs, PRIMITIVES@),
+        parser.row < fs.len(),
+        45 < fs[parser.row as int].code@.len() <= usize::MAX,
+        fs[parser.row as int].code@[45].depth == 0,
+    ensures ordinary_row_operand_number_site(fs, parser.row),
+{
+    row_code::parser_facts(fs, bytes, parser);
+    let row = parser.row as int;
+    let code = fs[row].code@;
+    assert(code[45].kind == Kind::Local(Local::Get(12)) && code[46].kind == Kind::Local(Local::Get(10)));
+    crate::procedure::next_depth(fs, PRIMITIVES@, row, 45, false, 0, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, row, 46, false, 0, 1);
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_row_operand_number_args_path(
+    fs: Seq<Function>, bytes: Seq<u8>, row: usize, w: Seq<ModeMachine>, o: Seq<ModeAnswer>,
+    path: DrivePath, fuel: usize,
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires ordinary_row_operand_number_site(fs, row),
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
+        mode_zero_parse_prefix(fs, bytes, w, path), ({
+            let a = w.last();
+            &&& a.id == row && a.vm.frame.pc == 45 && a.vm.frame.base == 0
+            &&& a.vm.stack.len() == 0 && a.slots.len() == 24 && fuel+2 == a.vm.fuel
+        }),
+    ensures ({
+        let (turns, answers, ext) = out;
+        let a = w.last();
+        let b = turns.last();
+        &&& turns.len() == w.len()+2 && answers.len()+1 == turns.len()
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& mode_zero_parse_prefix(fs, bytes, turns, ext)
+        &&& ext.start == path.start && ext.budget == path.budget
+        &&& ext.v.len() == turns.len() && ext.seg.len() == turns.len()
+        &&& ext.v.take(path.v.len() as int) == path.v && ext.seg.take(path.seg.len() as int) == path.seg
+        &&& b == (ModeMachine { vm: b.vm, ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 47, ..a.vm.frame })
+        &&& b.vm.stack == seq![a.slots[12], a.slots[10]] && b.vm.fuel == fuel
+        &&& ext.v.last().heaps == path.v.last().heaps && ext.seg.last() == a.segment
+    }),
+{
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    let a = w.last();
+    let h = path.v.last().heaps;
+    let (read, _) = ordinary_launch_tail_get(fs, bytes, a, h, 12, (fuel+1) as usize);
+    let (pair, _) = ordinary_launch_tail_get(fs, bytes, read, h, 10, fuel);
+    assert(pair.vm.stack =~= seq![a.slots[12], a.slots[10]]);
+    let visit = seq![a, read, pair];
+    assert forall |k: int| 0 <= k < 2 implies ({
+        let state = #[trigger] visit[k];
+        &&& mode_turn(fs, bytes, state, visit[k+1], moved())
+        &&& state.callers == a.callers
+        &&& state.id < fs.len() && state.vm.frame.pc < fs[state.id as int].code@.len()
+        &&& projected_parse_kind(fs, bytes, state)
+        &&& projected_buffer_growth(fs[state.id as int].code@[state.vm.frame.pc as int].kind, state.vm.stack) == 0
+    }) by { assert(k == 0 || k == 1); }
+    let (turns, answers, ext) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
+    let i = w.len()-1;
+    assert(turns.last() == pair && turns[i+2] == pair);
+    ordinary_line_project_record_at(fs, bytes, turns, ext, i+2);
+    reveal(mode_zero_parse_prefix);
+    assert(ext.v[i] == path.v.last() && ext.v[i+2] == ext.v.last());
+    ordinary_parse_count_history(fs, bytes, ext.v, i, i+2);
+    (turns, answers, ext)
 }
 
 #[verifier::spinoff_prover]

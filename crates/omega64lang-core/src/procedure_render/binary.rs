@@ -3743,18 +3743,17 @@ pub(super) fn ordinary_message_text_read(
     h.stack[1]
 }
 
-// Observe the Cat or Num on the message receiver at its original child site.
+// Observe Cat or Num on the message receiver at the decoded instruction.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_message_append_read(
     h: &mut H, operation: u64, destination: u64, argument: u64,
-    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions, int)>,
 )
     requires operation == 17 || operation == 21,
         ({
-            let (fs, bytes, files, id, p) = site;
-            let pc = if operation == 17 { 2int } else { 5int };
+            let (fs, bytes, files, id, p, pc) = site;
             &&& id < fs.len() && procedure::valid_function(fs, PRIMITIVES@, id as int)
-            &&& pc+1 < fs[id as int].code@.len()
+            &&& 0 <= pc && pc+1 < fs[id as int].code@.len()
             &&& fs[id as int].code@[pc].kind == Kind::Op(operation as usize)
             &&& p.located(fs, bytes, id, files) && p.at[pc].live
         }),
@@ -3785,13 +3784,12 @@ pub(super) fn ordinary_message_append_read(
         &&& final(h).heap@[destination as int]@ == old(h).heap@[destination as int]@ + cells
         &&& final(h).memory + 8*cells.len() == old(h).memory
         &&& final(h).stack@.len() == 0 && final(h).fuel+3 == old(h).fuel && final(h).fault == 0
-        &&& site.4.at[if operation == 17 { 3int } else { 6int }].live
+        &&& site.4.at[site.5+1].live
     }),
 {
     proof {
         crate::buffer_rules::byte_units();
-        let (fs, bytes, files, id, p) = site;
-        let pc = if operation == 17 { 2int } else { 5int };
+        let (fs, bytes, files, id, p, pc) = site;
         render::flow::follow(p, fs, bytes, files, id, pc, pc+1);
         render::flow::emitted(p, fs, bytes, files, id, pc);
         ordinary_guard_statement(p, fs, bytes, files, id, pc);
@@ -3831,6 +3829,36 @@ pub(super) fn ordinary_message_append_read(
             assert(h.view_cells(d) =~= old(h).view_cells(d) + crate::mode_heap::digits(argument));
         }
     }
+}
+
+// Load parse_row's existing message handle and operand number before Num.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_row_operand_number_read(
+    h: &mut H, destination: u64, operand: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+)
+    requires ({
+        let (fs, bytes, files, row, p) = site;
+        &&& crate::front_guard::ordinary_row_operand_number_site(fs, row)
+        &&& procedure::valid_function(fs, PRIMITIVES@, row as int)
+        &&& p.located(fs, bytes, row, files) && p.at[45].live
+    }),
+        old(h).fault == 0 && old(h).stack@.len() == 0 && old(h).fuel >= 2,
+    ensures old(h).env(final(h)) && final(h).heap == old(h).heap && final(h).fault == 0,
+        final(h).stack@ == seq![destination, operand] && final(h).fuel+2 == old(h).fuel,
+        site.4.at[47].live,
+{
+    proof {
+        let (fs, bytes, files, row, p) = site;
+        render::flow::follow(p, fs, bytes, files, row, 45, 46);
+        render::flow::emitted(p, fs, bytes, files, row, 45);
+        ordinary_guard_statement(p, fs, bytes, files, row, 45);
+        render::flow::follow(p, fs, bytes, files, row, 46, 47);
+        render::flow::emitted(p, fs, bytes, files, row, 46);
+        ordinary_guard_statement(p, fs, bytes, files, row, 46);
+    }
+    h.p(destination);
+    h.p(operand);
 }
 
 // Reload the original destination and, before Num, the original line word.
