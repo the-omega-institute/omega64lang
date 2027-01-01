@@ -14583,6 +14583,8 @@ pub(crate) proof fn ordinary_lookup_compare_path(
     let result: crate::mode_heap::ModeResult = Ok(Some(bit));
     let args = loaded.vm.stack;
     assert(args =~= seq![a.vm.stack[0], a.slots[2]]);
+    crate::procedure::buffer_arity(Kind::Op(20));
+    assert(loaded.vm.fuel == compared.vm.fuel+4 && loaded.vm.stack.take(0) =~= Seq::<ReplayWord>::empty());
     assert(crate::mode_heap::mode_effect(Kind::Op(20), bytes, &loaded.heap, &compared.heap, args, result));
     assert(mode_completion(Kind::Op(20), bytes, loaded, compared, result, Ok(())));
     let (_, _) = ordinary_buffer_finish(fs, bytes, loaded, compared, heaps, result);
@@ -14610,6 +14612,12 @@ pub(crate) proof fn ordinary_lookup_compare_path(
         &&& p.callers == visit[0].callers
     }) by { assert(i == 0 || i == 1 || i == 2 || i == 3); }
     let (turns, answers, extended) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
+    assert(turns[j+1] == loaded && turns[j+2] == compared && turns[j+3] == decided);
+    assert(turns.last() == visit.last());
+    let b = turns.last();
+    assert(b == (ModeMachine { vm: b.vm, segment: next, ..a }));
+    assert(b.vm.frame == (crate::control::ReplayFrame { pc: if matched { 44 } else { 48 }, ..a.vm.frame }));
+    assert(b.vm.stack.len() == 0 && b.vm.fuel == steps[2].1);
     let v = extended.v;
     reveal(mode_zero_parse_prefix);
     let end = v.len()-1;
@@ -14622,6 +14630,9 @@ pub(crate) proof fn ordinary_lookup_compare_path(
         assert(turns[i] == visit[i-j]);
         assert(i == j || i == j+1 || i == j+2 || i == j+3 || i == j+4);
     }
+    assert(v[j+1].active.vm == loaded.vm && v[j+2].active.vm == compared.vm);
+    assert(extended.seg[j+1] == a.segment && extended.seg[j+2] == a.segment);
+    assert(extended.seg[j+3] == next && extended.seg.last() == next);
     ordinary_parse_count_history(fs, bytes, v, j, j+1);
     let p = v[j+1];
     let q = v[j+2];
@@ -14635,6 +14646,7 @@ pub(crate) proof fn ordinary_lookup_compare_path(
         &p.heaps.last(), &post, p.active.vm.stack, ready.stack, p.active.vm.fuel, ready.fuel, r, Ok(()));
     assert(buffer_effect(Kind::Op(20), bytes, &p.heaps.last(), &post, args, read));
     assert(post == p.heaps.last());
+    assert(q.heaps == p.heaps.push(p.heaps.last()));
     ordinary_parse_count_history(fs, bytes, v, j+2, end);
     (turns, answers, extended)
 }
