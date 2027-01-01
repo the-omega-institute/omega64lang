@@ -15818,6 +15818,71 @@ fn ordinary_row_operand_head_model(
 }
 
 
+// Keep the actual handle produced by Text in the original operand message slot.
+#[verifier::spinoff_prover]
+fn ordinary_operand_message_text_model(
+    h: &mut H, compiler: &[u8], start: usize, end: usize,
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(row): Ghost<usize>, Ghost(p): Ghost<render::Positions>, Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: (u64, Ghost<OrdinaryLineTrace>))
+    requires crate::front_guard::ordinary_operand_message_site(fs, compiler@, row, start, end),
+        procedure::valid_program(fs, procedure::PRIMITIVES@), start <= end <= compiler.len(),
+        p.located(fs, compiler@, row, files) && p.at[43].live,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == row && a.vm.frame.pc == 43 && a.vm.frame.base == 0
+            &&& a.vm.stack.len() == 0 && a.slots.len() == 24
+            &&& a.vm.fuel == old(h).fuel && a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.heap.balanced() && a.heap.size() <= crate::buffer_rules::HANDLE_LIMIT
+            &&& a.heap.active()+16 <= 32_000_000 && path.v.last().heaps.last().used()+16 <= crate::mode_transfer::quota()
+        }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0 && old(h).stack@.len() == 0,
+        old(h).memory >= 128 && 2 <= old(h).fuel <= usize::MAX,
+    ensures final(h).fault == 0 && final(h).mode == 0 && final(h).table == 0 && final(h).stack@.len() == 0,
+        final(h).fuel+2 == old(h).fuel && final(h).memory+128 == old(h).memory && p.at[45].live,
+        final(h).files == old(h).files && final(h).name == old(h).name && final(h).budget == old(h).budget
+            && final(h).pending == old(h).pending && final(h).bytes == old(h).bytes,
+        ({
+            let (handle, view) = out;
+            let (w, o, path) = view@;
+            let a = trace.0.last();
+            let b = w.last();
+            let literal = compiler@.subrange(start as int, end as int);
+            &&& ordinary_line_extends(trace, view@)
+            &&& w.len() == trace.0.len()+2 && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& b == (ModeMachine { vm: b.vm, heap: b.heap, slots: a.slots.update(12, expansion::lit(handle)), ..a })
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: 45, ..a.vm.frame })
+            &&& b.vm.stack.len() == 0 && b.vm.fuel == final(h).fuel && b.segment == a.segment
+            &&& handle == a.heap.size() && b.heap.valid() && b.heap.balanced()
+            &&& b.heap.words() == final(h).heap@ && b.heap.free() == final(h).memory
+            &&& a.heap.text_effect(&b.heap, literal, Ok(handle as usize))
+            &&& path.v.last().heaps.last().used() <= trace.2.v.last().heaps.last().used()+16
+            &&& path.seg.last() == a.segment
+        }),
+{
+    let ghost (w, o, path) = trace;
+    let ghost a = w.last();
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+        assert(a == w[path.v.len()-1] && a.heap.valid() && a.heap.kind() == 0);
+    }
+    let (handle, Ghost(heap)) = binary::ordinary_operand_message_text_read(
+        h, compiler, start, end, Ghost((fs, files, row, p)), Ghost(a.heap));
+    let ghost next = crate::front_guard::ordinary_operand_message_text_path(
+        fs, compiler@, row, start, end, w, o, path, heap, h.fuel as usize);
+    proof {
+        assert(ordinary_line_extends(trace, next));
+    }
+    (handle, Ghost(next))
+}
+
+
 // Finish a short lookup and use its original zero as the parent's condition.
 #[verifier::spinoff_prover]
 fn ordinary_operation_lookup_short_case(

@@ -4521,6 +4521,67 @@ pub(super) fn ordinary_row_operand_head_read(
 }
 
 
+// Materialize the original invalid-operand prefix and save its actual handle.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_operand_message_text_read(
+    h: &mut H, compiler: &[u8], start: usize, end: usize,
+    Ghost(site): Ghost<(Seq<Function>, Output, usize, Positions)>,
+    Ghost(heap): Ghost<crate::mode_heap::ModeHeap>,
+) -> (out: (u64, Ghost<crate::mode_heap::ModeHeap>))
+    requires ({
+        let (fs, files, row, p) = site;
+        &&& crate::front_guard::ordinary_operand_message_site(fs, compiler@, row, start, end)
+        &&& procedure::valid_program(fs, PRIMITIVES@)
+        &&& p.located(fs, compiler@, row, files) && p.at[43].live
+    }),
+        start <= end <= compiler.len(),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0 && old(h).stack@.len() == 0,
+        old(h).memory >= 128 && old(h).fuel >= 2,
+        heap.valid() && heap.balanced() && heap.kind() == 0 && heap.size() <= crate::buffer_rules::HANDLE_LIMIT,
+        heap.active()+16 <= 32_000_000 && heap.words() == old(h).heap@ && heap.free() == old(h).memory,
+    ensures out.0 == heap.size() && final(h).fault == 0 && final(h).stack@.len() == 0,
+        final(h).fuel+2 == old(h).fuel && final(h).memory+128 == old(h).memory,
+        final(h).mode == 0 && final(h).table == 0 && final(h).files == old(h).files
+            && final(h).name == old(h).name && final(h).budget == old(h).budget
+            && final(h).bytes == old(h).bytes && final(h).pending == old(h).pending,
+        site.3.at[45].live,
+        ({
+            let next = out.1@;
+            let literal = compiler@.subrange(start as int, end as int);
+            &&& next.valid() && next.balanced() && next.kind() == 0
+            &&& next.words() == final(h).heap@ && next.free() == final(h).memory
+            &&& heap.text_effect(&next, literal, Ok(heap.size() as usize))
+        }),
+{
+    proof {
+        let (fs, files, row, p) = site;
+        reveal(procedure::valid_program);
+        render::flow::follow(p, fs, compiler@, files, row, 43, 44);
+        render::flow::follow(p, fs, compiler@, files, row, 44, 45);
+        render::flow::emitted(p, fs, compiler@, files, row, 43);
+        render::flow::emitted(p, fs, compiler@, files, row, 44);
+        ordinary_guard_statement(p, fs, compiler@, files, row, 43);
+        ordinary_guard_statement(p, fs, compiler@, files, row, 44);
+        crate::buffer_rules::byte_units();
+        assert(h.heap@.len() == heap.size());
+        assert(1 <= h.heap@.len() <= 2_000_000);
+        assert(h.admissible());
+    }
+    let _ = h.text(&compiler[start..end]);
+    let ghost opened = *h;
+    let ghost next = {
+        let literal = compiler@.subrange(start as int, end as int);
+        assert(opened.heap@[heap.size() as int]@ =~= Seq::new(literal.len(), |i: int| literal[i] as u64));
+        heap.ordinary_text_heap(opened.heap, opened.memory as usize, literal)
+    };
+    let handle = h.take();
+    proof {
+        relay::stack_fuel_only(&opened, h);
+    }
+    (handle, Ghost(next))
+}
+
+
 // Save and reload the word returned by the original lookup call.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_row_name_result_read(
