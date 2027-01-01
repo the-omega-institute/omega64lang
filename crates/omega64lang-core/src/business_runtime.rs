@@ -345,6 +345,93 @@ spec fn contains_run_field(line: Seq<u8>, rule: int) -> bool {
     exists |at: int| #[trigger] marker_at(line, RUN_FIELDS@[rule].0.spec_bytes(), at, line.len() as int)
 }
 
+spec fn first_run_field(line: Seq<u8>, rule: int) -> bool {
+    &&& 0 <= rule < RUN_FIELDS@.len()
+    &&& contains_run_field(line, rule)
+    &&& forall |i: int| 0 <= i < rule ==> !#[trigger] contains_run_field(line, i)
+}
+
+spec fn run_line_bytes(line: Seq<u8>) -> Seq<u8> {
+    if exists |rule: int| #[trigger] first_run_field(line, rule) {
+        let rule = choose |rule: int| #[trigger] first_run_field(line, rule);
+        RUN_FIELDS@[rule].1.spec_bytes()
+    } else {
+        line.push(b'\n')
+    }
+}
+
+#[verifier::opaque]
+spec fn projected_run_body(body: Seq<u8>, cursor: int) -> Seq<u8>
+    decreases (body.len() - cursor) as nat,
+{
+    let (end, next) = choose |end: int, next: int| #[trigger] physical_line(body, cursor, end, next);
+    if 0 <= cursor < next <= body.len() {
+        run_line_bytes(body.subrange(cursor, end)) + projected_run_body(body, next)
+    } else {
+        Seq::empty()
+    }
+}
+
+/// The complete normalized constructor, including scalar lines copied verbatim.
+pub closed spec fn projected_run_bytes(body: Seq<u8>) -> Seq<u8> {
+    RUN_HEAD.spec_bytes() + projected_run_body(body, 0) + RUN_TAIL.spec_bytes()
+}
+
+/// Fields of the ordinary machine before host-only fields are substituted.
+pub closed spec fn ordinary_constructor_body() -> Seq<u8> {
+    b"mode: 0,\nfuel: 0,\nmemory: 0,\nbudget: 0,\ntable: 0,\n"@
+    + RUN_FIELDS@[0].0.spec_bytes().push(b'\n')
+    + RUN_FIELDS@[1].0.spec_bytes().push(b'\n')
+    + RUN_FIELDS@[2].0.spec_bytes().push(b'\n')
+    + RUN_FIELDS@[3].0.spec_bytes().push(b'\n')
+    + RUN_FIELDS@[4].0.spec_bytes().push(b'\n')
+    + RUN_FIELDS@[5].0.spec_bytes().push(b'\n')
+}
+
+proof fn physical_line_unique(body: Seq<u8>, from: int, end: int, next: int, e: int, n: int)
+    requires physical_line(body, from, end, next), physical_line(body, from, e, n),
+    ensures end == e && next == n,
+{
+    if next < n {
+        assert(next != end);
+        assert(body[next - 1] == b'\n' && body[next - 1] != b'\n');
+    }
+    if n < next {
+        assert(n != e);
+        assert(body[n - 1] == b'\n' && body[n - 1] != b'\n');
+    }
+    assert(next == n);
+    if next == end && n != e {
+        assert(body[n - 1] == b'\n' && body[n - 1] != b'\n');
+    }
+    if next != end && n == e {
+        assert(body[next - 1] == b'\n' && body[next - 1] != b'\n');
+    }
+}
+
+proof fn projected_run_body_step(body: Seq<u8>, from: int, end: int, next: int)
+    requires physical_line(body, from, end, next),
+    ensures projected_run_body(body, from) ==
+        run_line_bytes(body.subrange(from, end)) + projected_run_body(body, next),
+{
+    reveal_with_fuel(projected_run_body, 1);
+    let (e, n) = choose |e: int, n: int| #[trigger] physical_line(body, from, e, n);
+    physical_line_unique(body, from, end, next, e, n);
+}
+
+proof fn run_line_replaces(line: Seq<u8>, rule: int)
+    requires first_run_field(line, rule),
+    ensures run_line_bytes(line) == RUN_FIELDS@[rule].1.spec_bytes(),
+{
+    let other = choose |other: int| #[trigger] first_run_field(line, other);
+    if other < rule {
+        assert(!contains_run_field(line, other));
+    }
+    if rule < other {
+        assert(!contains_run_field(line, rule));
+    }
+}
+
 struct RunFieldSpan {
     from: usize,
     end: usize,
@@ -378,6 +465,7 @@ spec fn run_fields_written(
 
 pub closed spec fn run_fields_projected(body: Seq<u8>, out: Seq<u8>) -> bool {
     let end = out.len() - RUN_TAIL.spec_bytes().len();
+    &&& out == projected_run_bytes(body)
     &&& RUN_HEAD.spec_bytes().len() <= end
     &&& out.take(RUN_HEAD.spec_bytes().len() as int) == RUN_HEAD.spec_bytes()
     &&& out.skip(end) == RUN_TAIL.spec_bytes()
@@ -492,8 +580,7 @@ proof fn advance_run_fields(
 #[cfg_attr(verus_keep_ghost, verus_spec(found =>
     ensures
         match found {
-            Some(i) => i < RUN_FIELDS.len() && contains_run_field(line@, i as int)
-                && forall |j: int| 0 <= j < i ==> !#[trigger] contains_run_field(line@, j),
+            Some(i) => first_run_field(line@, i as int),
             None => forall |j: int| 0 <= j < RUN_FIELDS@.len() ==> !#[trigger] contains_run_field(line@, j),
         },
 ))]
@@ -538,6 +625,7 @@ fn run_field_index(line: &[u8]) -> Option<usize> {
 /// Project the constructor fields and write the same run that the host compares.
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     ensures result.is_ok() ==> run_fields_projected(body@, result.unwrap()@),
+        result.is_ok() ==> result.unwrap()@ == projected_run_bytes(body@),
         result.is_err() ==> result.unwrap_err() == INVALID_RUN_FIELDS,
 ))]
 pub fn project_run_fields(body: &[u8]) -> Result<Vec<u8>, &'static str> {
@@ -555,6 +643,8 @@ pub fn project_run_fields(body: &[u8]) -> Result<Vec<u8>, &'static str> {
             out@.take(RUN_HEAD.spec_bytes().len() as int) == RUN_HEAD.spec_bytes(),
             RUN_HEAD.spec_bytes().len() <= out.len(),
             run_fields_written(body@, out@, spans, cursor as int),
+            out@ + projected_run_body(body@, cursor as int)
+                == RUN_HEAD.spec_bytes() + projected_run_body(body@, 0),
         decreases body.len() - cursor,
     ))]
     while cursor < body.len() {
@@ -582,6 +672,8 @@ pub fn project_run_fields(body: &[u8]) -> Result<Vec<u8>, &'static str> {
                 assert(model_bytes@ == RUN_FIELDS@[i as int].0.spec_bytes());
                 assert(replacement == expected_replacement
                     && replacement.spec_bytes() == RUN_FIELDS@[i as int].1.spec_bytes());
+                run_line_replaces(input, i as int);
+                assert(out@ =~= previous + run_line_bytes(input));
                 assert forall |j: int| 0 <= j < i implies
                     !#[trigger] contains_run_field(input, j) by {
                     assert(!contains_run_field(line@, j));
@@ -600,12 +692,20 @@ pub fn project_run_fields(body: &[u8]) -> Result<Vec<u8>, &'static str> {
             out.push(b'\n');
             #[cfg(verus_keep_ghost)]
             proof! {
+                assert(run_line_bytes(line@) == line@.push(b'\n'));
+                assert(out@ =~= previous + run_line_bytes(line@));
                 assert(out@.take(previous.len() as int) == previous);
                 advance_run_fields(body@, previous, out@, spans, cursor as int, after as int, None);
             }
         }
         #[cfg(verus_keep_ghost)]
-        proof! { assert(out@.take(RUN_HEAD.spec_bytes().len() as int) == previous.take(RUN_HEAD.spec_bytes().len() as int)); }
+        proof! {
+            let input = body@.subrange(cursor as int, end as int);
+            projected_run_body_step(body@, cursor as int, end as int, after as int);
+            assert((previous + run_line_bytes(input)) + projected_run_body(body@, after as int)
+                =~= previous + (run_line_bytes(input) + projected_run_body(body@, after as int)));
+            assert(out@.take(RUN_HEAD.spec_bytes().len() as int) == previous.take(RUN_HEAD.spec_bytes().len() as int));
+        }
         cursor = after;
     }
     if next_rule != RUN_FIELDS.len() {
@@ -616,6 +716,10 @@ pub fn project_run_fields(body: &[u8]) -> Result<Vec<u8>, &'static str> {
     append(&mut out, RUN_TAIL.as_bytes());
     #[cfg(verus_keep_ghost)]
     proof! {
+        assert(projected_run_body(body@, body@.len() as int) == Seq::<u8>::empty()) by {
+            reveal_with_fuel(projected_run_body, 1);
+        }
+        assert(out@ =~= projected_run_bytes(body@));
         assert(out@.take(body_out.len() as int) == body_out);
         assert(out@.skip(body_out.len() as int) == RUN_TAIL.spec_bytes());
         assert(out@.take(RUN_HEAD.spec_bytes().len() as int) == RUN_HEAD.spec_bytes());
@@ -638,6 +742,8 @@ pub fn project_run_fields(body: &[u8]) -> Result<Vec<u8>, &'static str> {
         result.is_some() && result.unwrap().is_ok() ==>
             run_files_projected_from_source(source@, begin as int, end as int,
                 body@, result.unwrap().unwrap()@),
+        result.is_some() && result.unwrap().is_ok() ==>
+            result.unwrap().unwrap()@ == projected_run_bytes(body@),
 ))]
 pub fn project_run_from_source(
     source: &[u8], begin: usize, end: usize, body: &[u8],

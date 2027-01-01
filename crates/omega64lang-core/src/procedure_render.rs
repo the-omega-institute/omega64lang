@@ -2627,10 +2627,7 @@ where
 // The scalar fields are copied by the constructor projection. Require
 // their actual initialization as well as the already checked run shape.
 pub open spec fn ordinary_native_run_bytes() -> Seq<u8> {
-    use vstd::string::StringSliceAdditionalSpecFns;
-    crate::business_runtime::RUN_HEAD.spec_bytes()
-        + b"mode: 0,\nfuel: 0,\nmemory: 0,\nbudget: 0,\ntable: 0,\nstack: vec![],\nheap: vec![vec![]],\nbytes: [vec![],vec![]],\nargs: vec![],\ninput: String::new(),\npending: vec![],\nname: String::new(),\nkeys: vec![],\nfiles: Default::default(),\ndest: Default::default(),\nstage: Default::default(),\nio: Ok(()),\n"@
-        + crate::business_runtime::RUN_TAIL.spec_bytes()
+    crate::business_runtime::projected_run_bytes(crate::business_runtime::ordinary_constructor_body())
 }
 
 pub open spec fn ordinary_native_initial() -> HStateProjection {
