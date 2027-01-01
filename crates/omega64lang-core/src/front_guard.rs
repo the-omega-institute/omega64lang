@@ -36519,6 +36519,24 @@ pub open spec fn op_names_table(z:ReplayHeap,n:int) -> bool {
     &&& forall |i:int| 0 <= i < 33 ==> (#[trigger] z.words()[n]@[i]) == n+1+i
         && token_bytes(&z,(n+1+i) as u64,crate::business_verdict::names()[i])
 }
+// A later allocation may change the heap counters while leaving the actual
+// table and all 33 name handles in the original words prefix.
+#[verifier::spinoff_prover]
+pub(crate) proof fn op_names_table_preserved(before: ReplayHeap, after: ReplayHeap, names: int)
+    requires op_names_table(before, names), after.valid(), before.words().len() <= after.words().len(),
+        after.words().take(names+34) == before.words().take(names+34),
+    ensures op_names_table(after, names),
+{
+    let old_words = before.words();
+    let words = after.words();
+    let limit = names+34;
+    crate::buffer_rules::replay_limits();
+    assert forall |i: int| names <= i < limit implies #[trigger] words[i] == old_words[i] by {
+        assert(words.take(limit)[i] == words[i] && old_words.take(limit)[i] == old_words[i]);
+    }
+    main_names_preserve(before, after, names);
+}
+
 
 impl RowTrace {
     // Positions are trace indices. The actual PCs, arguments, table
