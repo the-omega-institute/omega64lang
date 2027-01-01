@@ -8061,6 +8061,7 @@ fn ordinary_line_fields_model(
 }
 
 struct OrdinaryLfFields {
+    completed: crate::front_guard::DrivePath,
     calls: crate::front_guard::ParseLineCalls,
     run: crate::front_guard::FieldTrace,
     scan: crate::front_guard::FieldScan,
@@ -8086,11 +8087,13 @@ spec fn ordinary_lf_fields_receipt(
     input: Seq<u8>, source: ReplayWord, cursor: int, receipt: OrdinaryLfFields,
 ) -> bool {
     let calls = receipt.calls;
-    let v = path.v.take(calls.fields_back+1);
+    let completed = receipt.completed;
+    let v = completed.v;
     let start = v[calls.line-2];
     let returned = v[calls.fields_back];
     let table = returned.active.vm.stack.last().value;
-    &&& 120 <= calls.line && calls.fields_back < path.v.len()
+    &&& v.len() == calls.fields_back+1 && completed.seg.len() == v.len()
+    &&& 120 <= calls.line < v.len() && path.follows(completed)
     &&& calls == crate::front_guard::ParseLineCalls::at(v, calls.line)
     &&& calls.actual(fs, v, sites.line, sites.fields, calls.fields_back)
     &&& start.active.slots[0] == source
@@ -8108,12 +8111,11 @@ proof fn ordinary_lf_fields_prefix(
     sites: OrdinaryParseSites, input: Seq<u8>, source: ReplayWord, cursor: int, receipt: OrdinaryLfFields,
 )
     requires ordinary_lf_fields_receipt(fs, path, sites, input, source, cursor, receipt),
-        path.v.len() <= next.v.len() && next.v.take(path.v.len() as int) == path.v,
+        next.follows(path),
     ensures ordinary_lf_fields_receipt(fs, next, sites, input, source, cursor, receipt),
 {
     reveal(ordinary_lf_fields_receipt);
-    let end = receipt.calls.fields_back+1;
-    assert(next.v.take(end) =~= path.v.take(end));
+    next.transitive(path, receipt.completed);
 }
 
 // Use the completed native prefix as the sole input to the field certificate.
@@ -8140,14 +8142,17 @@ proof fn ordinary_lf_fields_at_return(
             &&& RowTrace::ordinary_shallower(v, j+1).index_of_first(true) == Some(10)
             &&& v[j+11].callers.len() <= v[j].callers.len()
         }),
-    ensures ordinary_lf_fields_receipt(fs, path, sites, input, source, cursor.value as int, receipt),
+    ensures receipt.completed == path,
+        ordinary_lf_fields_receipt(fs, path, sites, input, source, cursor.value as int, receipt),
 {
     let (run, scan) = crate::front_guard::ordinary_zero_fields_scan_at(fs, bytes, w, path,
         sites.line, sites.fields, sites.row, input, cursor.value as int, call, line_back);
     let calls = crate::front_guard::ParseLineCalls::at(path.v, call);
-    let fields = OrdinaryLfFields { calls, run, scan };
+    let fields = OrdinaryLfFields { completed: path, calls, run, scan };
     reveal(ordinary_lf_fields_receipt);
-    assert(path.v.take(calls.fields_back+1) =~= path.v);
+    crate::front_guard::ordinary_parse_path_heap(fs, bytes, w, path);
+    assert(path.v.take(path.v.len() as int) =~= path.v);
+    assert(path.seg.take(path.seg.len() as int) =~= path.seg);
     fields
 }
 
@@ -8181,8 +8186,9 @@ proof fn ordinary_lf_fields_from_calls(
             &&& v.len() == prepared.2.v.len()+11 && v[field_call+11].callers == v[field_call].callers
             &&& RowTrace::ordinary_shallower(v, field_call+1).index_of_first(true) == Some(10)
         }),
-    ensures ordinary_lf_fields_receipt(fs, finished.2, sites, input, trace.0.last().slots[0],
-        start.value as int, receipt),
+    ensures receipt.completed == finished.2,
+        ordinary_lf_fields_receipt(fs, finished.2, sites, input, trace.0.last().slots[0],
+            start.value as int, receipt),
 {
     let path = finished.2;
     let call = trace.0.len()-1;
@@ -8256,6 +8262,7 @@ fn ordinary_line_zero_fields_model(
             &&& b.heap.words() == final(h).heap@ && b.heap.free() == final(h).memory
             &&& p.at[26].live && b.vm.fuel == final(h).fuel && final(h).fuel + 47 == old(h).fuel
             &&& final(h).stack@ == seq![table] && old(h).empty_added(final(h))
+            &&& fields.completed == extended
             &&& ordinary_lf_fields_receipt(fs, extended, sites, input, a.slots[0], start.value as int, fields)
         }),
 {

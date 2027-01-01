@@ -7253,7 +7253,7 @@ impl DrivePath {
         vm_trace(fs, self.v, (self.v.len()-1) as nat).edge_limit(fs)
     }
 
-    spec fn follows(self, old_path: Self) -> bool {
+    pub(crate) open spec fn follows(self, old_path: Self) -> bool {
         &&& self.start == old_path.start && self.budget == old_path.budget
         &&& self.v.len() >= old_path.v.len()
         &&& self.seg.len() >= old_path.seg.len()
@@ -7312,7 +7312,7 @@ impl DrivePath {
         assert(ext_equal(self.seg.take(self.seg.len() as int), self.seg));
     }
 
-    proof fn transitive(self, middle: Self, first: Self)
+    pub(crate) proof fn transitive(self, middle: Self, first: Self)
         requires self.follows(middle), middle.follows(first),
         ensures self.follows(first),
     {
