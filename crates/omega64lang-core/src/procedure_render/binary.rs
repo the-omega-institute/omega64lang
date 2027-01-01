@@ -3959,6 +3959,109 @@ pub(super) fn ordinary_width_zero_if_read(
     h.take() != 0
 }
 
+// Read one comparison in the first width guard with its original stack prefix.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_width_first_choice_compare(
+    h: &mut H, operation: u64, low: bool,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+)
+    requires ({
+        let (fs, bytes, files, width, p) = site;
+        &&& crate::front_guard::ordinary_width_first_choice_site(fs, width)
+        &&& procedure::valid_program(fs, PRIMITIVES@)
+        &&& p.located(fs, bytes, width, files) && p.at[if low { 7int } else { 10int }].live
+    }),
+        old(h).fault == 0 && old(h).stack@.len() == (if low { 0nat } else { 1nat }),
+        old(h).fuel >= 6,
+    ensures final(h).fault == 0 && old(h).env(final(h)) && final(h).heap@ == old(h).heap@,
+        final(h).fuel+6 == old(h).fuel,
+        final(h).stack@ == old(h).stack@.push((if low { operation < 5 } else { operation == 6 }) as u64),
+        site.4.at[if low { 10int } else { 13int }].live,
+{
+    proof {
+        let (fs, bytes, files, width, p) = site;
+        let pc = if low { 7int } else { 10int };
+        reveal(procedure::valid_program);
+        render::flow::follow(p, fs, bytes, files, width, pc, pc+1);
+        render::flow::follow(p, fs, bytes, files, width, pc+1, pc+2);
+        render::flow::follow(p, fs, bytes, files, width, pc+2, pc+3);
+        assert forall |i: int| pc <= i < pc+3 implies #[trigger] p.emit[i] by {
+            assert(i == pc || i == pc+1 || i == pc+2);
+            render::flow::emitted(p, fs, bytes, files, width, i);
+            ordinary_guard_statement(p, fs, bytes, files, width, i);
+        }
+    }
+    let _ = h.p(operation);
+    let _ = h.p(if low { 5 } else { 6 });
+    let _ = h.op(if low { 11 } else { 10 });
+}
+
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_width_first_choice_or(
+    h: &mut H, Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+)
+    requires ({
+        let (fs, bytes, files, width, p) = site;
+        &&& crate::front_guard::ordinary_width_first_choice_site(fs, width)
+        &&& procedure::valid_program(fs, PRIMITIVES@)
+        &&& p.located(fs, bytes, width, files) && p.at[13].live
+    }),
+        old(h).fault == 0 && old(h).stack@.len() == 2 && old(h).fuel >= 4,
+    ensures final(h).fault == 0 && old(h).env(final(h)) && final(h).heap@ == old(h).heap@,
+        final(h).fuel+4 == old(h).fuel,
+        final(h).stack@ == seq![old(h).stack@[0] | old(h).stack@[1]], site.4.at[14].live,
+{
+    proof {
+        let (fs, bytes, files, width, p) = site;
+        reveal(procedure::valid_program);
+        render::flow::follow(p, fs, bytes, files, width, 13, 14);
+        render::flow::emitted(p, fs, bytes, files, width, 13);
+        ordinary_guard_statement(p, fs, bytes, files, width, 13);
+    }
+    let _ = h.op(8);
+}
+
+// Push the original three between arguments without consuming the width flag.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_width_between_args_read(
+    h: &mut H, operation: u64, first: bool,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions)>,
+)
+    requires ({
+        let (fs, bytes, files, width, between, p) = site;
+        &&& crate::front_guard::ordinary_width_between_args_site(fs, width, between, first)
+        &&& procedure::valid_program(fs, PRIMITIVES@)
+        &&& p.located(fs, bytes, width, files) && p.at[if first { 14int } else { 31int }].live
+    }),
+        old(h).fault == 0 && old(h).stack@.len() == (if first { 1nat } else { 0nat }),
+        old(h).fuel >= 3,
+    ensures final(h).fault == 0 && old(h).env(final(h)) && final(h).heap == old(h).heap,
+        final(h).fuel+3 == old(h).fuel,
+        final(h).stack@ == old(h).stack@ + seq![operation, if first { 17u64 } else { 7 }, if first { 18u64 } else { 8 }],
+        site.5.at[if first { 17int } else { 34int }].live,
+{
+    proof {
+        let (fs, bytes, files, width, _, p) = site;
+        let pc = if first { 14int } else { 31int };
+        reveal(procedure::valid_program);
+        render::flow::follow(p, fs, bytes, files, width, pc, pc+1);
+        render::flow::follow(p, fs, bytes, files, width, pc+1, pc+2);
+        render::flow::follow(p, fs, bytes, files, width, pc+2, pc+3);
+        assert forall |i: int| pc <= i < pc+3 implies #[trigger] p.emit[i] by {
+            assert(i == pc || i == pc+1 || i == pc+2);
+            render::flow::emitted(p, fs, bytes, files, width, i);
+            ordinary_guard_statement(p, fs, bytes, files, width, i);
+        }
+    }
+    let _ = h.p(operation);
+    let _ = h.p(if first { 17 } else { 7 });
+    let _ = h.p(if first { 18 } else { 8 });
+    proof {
+        assert(h.stack@ =~= old(h).stack@ + seq![
+            operation, if first { 17u64 } else { 7 }, if first { 18u64 } else { 8 }]);
+    }
+}
+
 // Save and reload the word returned by the original lookup call.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_row_name_result_read(
