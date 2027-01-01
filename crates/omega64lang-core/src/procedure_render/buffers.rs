@@ -11982,6 +11982,7 @@ fn ordinary_lookup_compare_model(
             &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
             &&& crate::front_guard::ordinary_lookup_compare_start(a, lookup)
             &&& a.slots[2].value == word
+            &&& expansion::sourced(old(segment), a.slots[5])
             &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
             &&& old(h).stack@ == values(a.vm.stack)
             &&& a.vm.fuel == old(h).fuel && a.segment == *old(segment)
@@ -12008,12 +12009,18 @@ fn ordinary_lookup_compare_model(
             &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, path)
             &&& path.v[j+1].active.vm.stack == seq![a.vm.stack[0], a.slots[2]]
             &&& path.v[j+2].active.vm.stack == seq![expansion::lit(same as u64)]
+            &&& turns[j+2].vm.stack == seq![expansion::lit(same as u64)]
+            &&& turns[j+2] == (ModeMachine { vm: turns[j+2].vm, ..a })
+            &&& turns[j+2].vm.frame == (crate::control::ReplayFrame { pc: 43, ..a.vm.frame })
+            &&& turns[j+2].vm.fuel == b.vm.fuel+1
             &&& path.v[j+1].moved(fs, compiler@, path.v[j+2],
                 path.v[j+1].dispatch_input(fs, path.v[j+2]))
             &&& (exists |r: expansion::Receipt| #[trigger] expansion::transition(
                 &path.seg[j+2], &path.seg[j+3], expansion::Expansion::Condition(comparison), r)
                 && r.is_ok() && r.unwrap().1.is_some())
             &&& turns[j+3].vm.frame.pc == (if same { 44usize } else { 47usize })
+            &&& turns[j+3] == (ModeMachine { vm: turns[j+3].vm, ..b })
+            &&& turns[j+3].vm.stack.len() == 0 && turns[j+3].vm.fuel == b.vm.fuel
             &&& b == (ModeMachine { vm: b.vm, segment: *final(segment), ..a })
             &&& b.vm.frame == (crate::control::ReplayFrame { pc: if same { 44 } else { 48 }, ..a.vm.frame })
             &&& b.vm.fuel == final(h).fuel && b.vm.stack.len() == 0
@@ -12021,6 +12028,7 @@ fn ordinary_lookup_compare_model(
             &&& path.v.last().heaps == trace.2.v.last().heaps.push(trace.2.v.last().heaps.last())
             &&& path.seg[j+2] == *old(segment) && path.seg[j+3] == *final(segment)
             &&& path.seg.last() == *final(segment)
+            &&& expansion::sourced(final(segment), b.slots[5])
         }),
 {
     let ghost (w, o, path) = trace;
@@ -12052,6 +12060,7 @@ fn ordinary_lookup_compare_model(
     proof {
         let j = w.len()-1;
         assert(ordinary_line_extends(trace, next));
+        assert(expansion::sourced(old(segment), a.slots[5]));
         assert(next.2.v[j+2].active.vm.stack[0] == bit);
         assert(exists |r: expansion::Receipt| #[trigger] expansion::transition(
             &next.2.seg[j+2], &next.2.seg[j+3], expansion::Expansion::Condition(bit), r)
@@ -12061,6 +12070,80 @@ fn ordinary_lookup_compare_model(
         }
     }
     Ok((same, Ghost(next)))
+}
+
+// The return uses the original candidate on a hit and the original
+// literal zero on a comparison miss. Only the local load charges H.
+#[verifier::spinoff_prover]
+fn ordinary_lookup_compare_return_model(
+    h: &mut H, segment: &crate::scalar_closure::ReplaySegment, compiler: &[u8],
+    matched: bool, hit: u64,
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(child): Ghost<render::Positions>,
+    Ghost(row): Ghost<usize>, Ghost(lookup): Ghost<usize>, Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Ghost<OrdinaryLineTrace>)
+    requires lookup < row < fs.len(), crate::front_guard::lookup_body(fs, row),
+        crate::front_guard::operation_site(fs[row as int].code@),
+        18 < fs[row as int].code@.len() <= usize::MAX,
+        fs[row as int].code@[17].kind == Kind::Call(lookup),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        p.located(fs, compiler@, row, files) && p.at[17].live,
+        child.located(fs, compiler@, lookup, files) && child.at[if matched { 44 } else { 48 }].live, ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& crate::front_guard::ordinary_lookup_compare_return_start(w, row, lookup, matched)
+            &&& a.slots[5].value == hit
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.vm.fuel == old(h).fuel && a.segment == *segment
+        }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@.len() == 0 && old(h).fuel > 0,
+    ensures old(h).env(final(h)) && final(h).heap == old(h).heap && final(h).fault == 0,
+        final(h).stack@ == seq![if matched { hit } else { 0u64 }] && final(h).fuel+1 == old(h).fuel, ({
+            let (turns, answers, path) = out@;
+            let j = trace.0.len()-1;
+            let call = j-(if matched { 42int } else { 43int });
+            let a = trace.0.last();
+            let caller = trace.0[call];
+            let back = turns.last();
+            let word = if matched { a.slots[5] } else { expansion::lit(0) };
+            &&& ordinary_line_extends(trace, out@)
+            &&& turns.len() == trace.0.len()+2 && answers.len() == trace.1.len()+2
+            &&& path.v.len() == turns.len() && path.seg.len() == turns.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, path)
+            &&& turns[j+1].id == lookup && turns[j+1].vm.frame.pc == (if matched { 45usize } else { 49usize })
+            &&& child.at[if matched { 45 } else { 49 }].live
+            &&& back == (ModeMachine { id: row, vm: back.vm, slots: caller.slots, callers: caller.callers, ..a })
+            &&& back.vm.frame == (crate::control::ReplayFrame { pc: 18, ..caller.vm.frame }) && p.at[18].live
+            &&& back.vm.stack == seq![word] && back.vm.fuel == final(h).fuel
+            &&& expansion::sourced(segment, word)
+            &&& back.vm.fuel+89 == caller.vm.fuel
+            &&& path.v[call].call(fs, path.v[call+1]) && path.v[j+1].resume(fs, path.v[j+2])
+            &&& path.v[j+1].callers == path.v[call].callers.push(path.v[call].active)
+            &&& crate::front_guard::RowTrace::ordinary_shallower(path.v, call+1).index_of_first(true)
+                == Some(if matched { 43int } else { 44int })
+            &&& path.v.last().heaps == trace.2.v.last().heaps && path.seg.last() == *segment
+        }),
+{
+    let ghost site = (fs, compiler@, files, row, lookup, p, child);
+    if matched {
+        binary::ordinary_lookup_match_return_read(h, hit, Ghost(site));
+    } else {
+        binary::ordinary_lookup_zero_return_read(h, Ghost(site));
+    }
+    let ghost (w, o, path) = trace;
+    let ghost next = crate::front_guard::ordinary_lookup_compare_return_path(
+        fs, compiler@, row, lookup, w, o, path, matched, h.fuel as usize);
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+        assert(path.seg.len() == w.len());
+        assert(ordinary_line_extends(trace, next));
+    }
+    Ghost(next)
 }
 
 // An empty field table follows the original Len/If branch and Add/End backedge.
