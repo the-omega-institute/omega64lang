@@ -14112,7 +14112,9 @@ pub(crate) proof fn ordinary_row_width_call_path(
         &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
         &&& extended.v.take(path.v.len() as int) == path.v
         &&& extended.seg.take(path.seg.len() as int) == path.seg
-        &&& saved.id == parser.row && saved.vm.frame.pc == 28
+        &&& saved == (ModeMachine { vm: saved.vm, ..a })
+        &&& saved.vm.frame == (crate::control::ReplayFrame { pc: 28, ..a.vm.frame })
+        &&& saved.vm.fuel == fuel+1
         &&& saved.slots == a.slots && saved.vm.stack == seq![a.slots[6]]
         &&& b.id == parser.width && b.vm.frame.pc == 0 && b.vm.frame.base == 0
         &&& b.vm.frame.depth == a.vm.frame.depth+1

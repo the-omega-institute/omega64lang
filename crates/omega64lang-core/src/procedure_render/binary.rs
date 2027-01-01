@@ -4116,7 +4116,7 @@ pub(super) fn ordinary_row_width_call_read(
     ensures out == operation && final(h).stack@.len() == 0,
         final(h).fuel+2 == old(h).fuel && final(h).fault == 0,
         old(h).env(final(h)) && final(h).heap == old(h).heap,
-        site.5.at[0].live,
+        site.4.at[28].live && site.5.at[0].live,
 {
     proof {
         let (fs, bytes, files, parser, p, _) = site;
