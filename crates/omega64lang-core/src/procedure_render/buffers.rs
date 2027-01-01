@@ -14438,6 +14438,355 @@ fn ordinary_width_first_between_model(
     Ok(((flag, in_range), Ghost(next)))
 }
 
+// Fold an original Eq/Or pair into the current tagged width flag.
+#[verifier::spinoff_prover]
+fn ordinary_width_fold_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, operation: ReplayWord,
+    previous: ReplayWord, literal: u64, compiler: &[u8], Ghost(fs): Ghost<Seq<procedure::Function>>,
+    Ghost(files): Ghost<render::Output>, Ghost(width): Ghost<usize>, Ghost(p): Ghost<render::Positions>,
+    Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<(ReplayWord, Ghost<OrdinaryLineTrace>), crate::scalar_closure::SealFault>)
+    requires procedure::valid_program(fs, procedure::PRIMITIVES@),
+        p.located(fs, compiler@, width, files),
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            let pc = a.vm.frame.pc as int;
+            &&& crate::front_guard::ordinary_width_fold_site(fs, width, pc, literal) && p.at[pc].live
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == width && a.vm.frame.base == 0 && a.vm.stack == seq![previous] && a.slots == seq![operation]
+            &&& a.vm.fuel == old(h).fuel && a.segment == *old(segment) && a.segment.shaped()
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+        }),
+        old(h).fault == 0 && old(h).stack@ == seq![previous.value] && 10 <= old(h).fuel <= usize::MAX,
+    ensures final(h).fault == 0 && final(h).heap@ == old(h).heap@,
+        old(h).env(final(h)) && final(segment).shaped(),
+        out.is_err() ==> final(h).fuel+6 == old(h).fuel || final(h).fuel+10 == old(h).fuel,
+        out.is_ok() ==> ({
+            let (word, view) = out.unwrap();
+            let (w, o, path) = view@;
+            let a = trace.0.last();
+            let b = w.last();
+            &&& ordinary_line_extends(trace, view@)
+            &&& w.len() == trace.0.len()+4 && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: (a.vm.frame.pc+4) as usize, ..a.vm.frame })
+            &&& b == (ModeMachine { vm: b.vm, segment: *final(segment), ..a })
+            &&& b.vm.stack == seq![word] && final(h).stack@ == seq![word.value]
+            &&& word.value == (previous.value | ((operation.value == literal) as u64))
+            &&& expansion::sourced(final(segment), word) && p.at[b.vm.frame.pc as int].live
+            &&& b.vm.fuel == final(h).fuel && final(h).fuel+10 == old(h).fuel
+            &&& path.v.last().heaps == trace.2.v.last().heaps && path.seg.last() == *final(segment)
+        }),
+{
+    let ghost (w, o, path) = trace;
+    let ghost pc = w.last().vm.frame.pc as int;
+    let Ghost(measured) = binary::ordinary_width_fold_eq_read(
+        h, operation.value, literal, Ghost((fs, compiler@, files, width, p, pc)));
+    let (eq_seal, eq) = ordinary_field_space_record(segment, 10, operation, crate::control::literal(literal))?;
+    let ghost equal = *segment;
+    binary::ordinary_width_guard_or_read(h, Ghost((fs, compiler@, files, width, p, pc+3)));
+    let (or_seal, or) = ordinary_field_space_record(segment, 8, previous, eq.0)?;
+    let ghost steps = measured.push((h.stack@, h.fuel));
+    proof {
+        let same = (operation.value == literal) as u64;
+        let initial = values(w.last().vm.stack);
+        assert(initial =~= seq![previous.value]);
+        assert(measured[0].0 =~= initial.push(operation.value));
+        assert(measured[1].0 =~= initial.push(operation.value).push(literal));
+        assert(measured[2].0 =~= seq![previous.value, same]);
+        assert(h.stack@ =~= seq![previous.value | same]);
+        assert(crate::front_guard::ordinary_space_measured(values(w.last().vm.stack), w.last().vm.fuel as int,
+            operation.value, literal, true, steps));
+    }
+    let ghost next = crate::front_guard::ordinary_width_fold_path(fs, compiler@, width, literal, w, o,
+        path, steps, (eq_seal, eq, equal), (or_seal, or, *segment));
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+        assert(ordinary_line_extends(trace, next));
+    }
+    Ok((or.0, Ghost(next)))
+}
+
+// Consume the retained first-between words and form the original width-one condition.
+#[verifier::spinoff_prover]
+fn ordinary_width_first_tail_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment,
+    operation: ReplayWord, low: ReplayWord, between: ReplayWord,
+    compiler: &[u8], Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(width): Ghost<usize>, Ghost(p): Ghost<render::Positions>, Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<(ReplayWord, Ghost<OrdinaryLineTrace>), crate::scalar_closure::SealFault>)
+    requires procedure::valid_program(fs, procedure::PRIMITIVES@),
+        crate::front_guard::ordinary_width_fold_site(fs, width, 19, 20),
+        crate::front_guard::ordinary_width_fold_site(fs, width, 23, 32),
+        fs[width as int].code@[18].kind == Kind::Op(8) && fs[width as int].code@[18].depth == 2,
+        p.located(fs, compiler@, width, files) && p.at[18].live,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == width && a.vm.frame.pc == 18 && a.vm.frame.base == 0
+            &&& a.vm.stack == seq![low, between] && a.slots == seq![operation]
+            &&& a.vm.fuel == old(h).fuel && a.segment == *old(segment) && a.segment.shaped()
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+        }),
+        old(h).fault == 0 && old(h).stack@ == seq![low.value, between.value] && 24 <= old(h).fuel <= usize::MAX,
+    ensures final(h).fault == 0 && final(h).heap@ == old(h).heap@,
+        old(h).env(final(h)) && final(segment).shaped(),
+        out.is_err() ==> ({
+            let paid = old(h).fuel-final(h).fuel;
+            paid == 4 || paid == 10 || paid == 14 || paid == 20 || paid == 24
+        }),
+        out.is_ok() ==> ({
+            let (word, view) = out.unwrap();
+            let (w, o, path) = view@;
+            let a = trace.0.last();
+            let b = w.last();
+            &&& ordinary_line_extends(trace, view@)
+            &&& w.len() == trace.0.len()+9 && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: 27, ..a.vm.frame })
+            &&& b == (ModeMachine { vm: b.vm, segment: *final(segment), ..a })
+            &&& b.vm.stack == seq![word] && final(h).stack@ == seq![word.value]
+            &&& word.value == (low.value | between.value | ((operation.value == 20) as u64) | ((operation.value == 32) as u64))
+            &&& expansion::sourced(final(segment), word) && p.at[27].live
+            &&& b.vm.fuel == final(h).fuel && final(h).fuel+24 == old(h).fuel
+            &&& path.v.last().heaps == trace.2.v.last().heaps && path.seg.last() == *final(segment)
+        }),
+{
+    binary::ordinary_width_guard_or_read(h, Ghost((fs, compiler@, files, width, p, 18int)));
+    let (seal, initial) = ordinary_field_space_record(segment, 8, low, between)?;
+    let ghost (w, o, path) = trace;
+    let ghost joined = crate::front_guard::ordinary_width_guard_or_path(
+        fs, compiler@, width, w, o, path, (h.stack@, h.fuel), (seal, initial, *segment));
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+        assert(ordinary_line_extends(trace, joined));
+        assert(h.stack@ =~= seq![initial.0.value]);
+    }
+    let (twenty, Ghost(first)) = ordinary_width_fold_model(h, segment, operation, initial.0, 20, compiler,
+        Ghost(fs), Ghost(files), Ghost(width), Ghost(p), Ghost(joined))?;
+    let (word, Ghost(next)) = ordinary_width_fold_model(h, segment, operation, twenty, 32, compiler,
+        Ghost(fs), Ghost(files), Ghost(width), Ghost(p), Ghost(first))?;
+    proof {
+        ordinary_line_chain(trace, joined, first);
+        ordinary_line_chain(trace, first, next);
+    }
+    Ok((word, Ghost(next)))
+}
+
+
+#[verifier::spinoff_prover]
+fn ordinary_width_branch_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, word: ReplayWord, first: bool,
+    compiler: &[u8], Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(width): Ghost<usize>, Ghost(p): Ghost<render::Positions>, Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<(bool, Ghost<OrdinaryLineTrace>), crate::scalar_closure::SealFault>)
+    requires crate::front_guard::ordinary_width_branch_site(fs, width, first),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        p.located(fs, compiler@, width, files) && p.at[if first { 27int } else { 47int }].live,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == width && a.vm.frame.pc == (if first { 27usize } else { 47usize })
+            &&& a.vm.frame.base == 0 && a.vm.stack == seq![word]
+            &&& a.vm.fuel == old(h).fuel && a.segment == *old(segment) && a.segment.shaped()
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+        }),
+        old(h).fault == 0 && old(h).stack@ == seq![word.value] && 1 <= old(h).fuel <= usize::MAX,
+    ensures final(h).fault == 0 && old(h).env(final(h)) && final(h).heap == old(h).heap,
+        final(h).fuel+1 == old(h).fuel && final(h).stack@.len() == 0 && final(segment).shaped(),
+        out.is_ok() ==> ({
+            let (taken, view) = out.unwrap();
+            let (w, o, path) = view@;
+            let a = trace.0.last();
+            let b = w.last();
+            &&& ordinary_line_extends(trace, view@)
+            &&& w.len() == trace.0.len()+1 && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& taken == (word.value != 0)
+            &&& b.vm.frame == (crate::control::ReplayFrame {
+                pc: if first { if taken { 28 } else { 31 } } else { if taken { 48 } else { 51 } },
+                ..a.vm.frame })
+            &&& b == (ModeMachine { vm: b.vm, segment: *final(segment), ..a })
+            &&& b.vm.stack.len() == 0 && b.vm.fuel == final(h).fuel && p.at[b.vm.frame.pc as int].live
+            &&& path.v.last().heaps == trace.2.v.last().heaps && path.seg.last() == *final(segment)
+        }),
+{
+    let taken = binary::ordinary_width_branch_read(h, first, Ghost((fs, compiler@, files, width, p)));
+    let (seal, condition) = segment.expand(expansion::Expansion::Condition(word))?;
+    let condition = condition.unwrap();
+    let ghost (w, o, path) = trace;
+    let ghost next = crate::front_guard::ordinary_width_branch_path(fs, compiler@, width, first,
+        w, o, path, h.fuel as usize, (seal, condition, *segment));
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+        assert(ordinary_line_extends(trace, next));
+    }
+    Ok((taken, Ghost(next)))
+}
+
+// Follow the first width condition to the actual return arm or the second guard.
+#[verifier::spinoff_prover]
+fn ordinary_width_first_decision_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment,
+    operation: ReplayWord, low: ReplayWord, between: ReplayWord, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(width): Ghost<usize>, Ghost(p): Ghost<render::Positions>, Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<(bool, Ghost<OrdinaryLineTrace>), crate::scalar_closure::SealFault>)
+    requires procedure::valid_program(fs, procedure::PRIMITIVES@),
+        crate::front_guard::ordinary_width_fold_site(fs, width, 19, 20),
+        crate::front_guard::ordinary_width_fold_site(fs, width, 23, 32),
+        crate::front_guard::ordinary_width_branch_site(fs, width, true),
+        fs[width as int].code@[18].kind == Kind::Op(8) && fs[width as int].code@[18].depth == 2,
+        p.located(fs, compiler@, width, files) && p.at[18].live,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == width && a.vm.frame.pc == 18 && a.vm.frame.base == 0
+            &&& a.vm.stack == seq![low, between] && a.slots == seq![operation]
+            &&& a.vm.fuel == old(h).fuel && a.segment == *old(segment) && a.segment.shaped()
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+        }),
+        old(h).fault == 0 && old(h).stack@ == seq![low.value, between.value] && 25 <= old(h).fuel <= usize::MAX,
+    ensures final(h).fault == 0 && final(h).heap@ == old(h).heap@,
+        old(h).env(final(h)) && final(segment).shaped(),
+        out.is_err() ==> ({
+            let paid = old(h).fuel-final(h).fuel;
+            paid == 4 || paid == 10 || paid == 14 || paid == 20 || paid == 24 || paid == 25
+        }),
+        out.is_ok() ==> ({
+            let (taken, view) = out.unwrap();
+            let (w, o, path) = view@;
+            let a = trace.0.last();
+            let b = w.last();
+            &&& ordinary_line_extends(trace, view@)
+            &&& w.len() == trace.0.len()+10 && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& taken == ((low.value | between.value | ((operation.value == 20) as u64) | ((operation.value == 32) as u64)) != 0)
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: if taken { 28 } else { 31 }, ..a.vm.frame })
+            &&& b == (ModeMachine { vm: b.vm, segment: *final(segment), ..a })
+            &&& b.vm.stack.len() == 0 && final(h).stack@.len() == 0 && p.at[b.vm.frame.pc as int].live
+            &&& b.vm.fuel == final(h).fuel && final(h).fuel+25 == old(h).fuel
+            &&& path.v.last().heaps == trace.2.v.last().heaps && path.seg.last() == *final(segment)
+        }),
+{
+    let (word, Ghost(before_if)) = ordinary_width_first_tail_model(
+        h, segment, operation, low, between, compiler, Ghost(fs), Ghost(files), Ghost(width), Ghost(p), Ghost(trace))?;
+    let (taken, Ghost(next)) = ordinary_width_branch_model(h, segment, word, true, compiler,
+        Ghost(fs), Ghost(files), Ghost(width), Ghost(p), Ghost(before_if))?;
+    proof {
+        ordinary_line_chain(trace, before_if, next);
+    }
+    Ok((taken, Ghost(next)))
+}
+
+// Run the second width guard with its original between result and three Eq/Or folds.
+#[verifier::spinoff_prover]
+fn ordinary_width_second_decision_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, operation: ReplayWord,
+    compiler: &[u8], Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(parser): Ghost<crate::front_guard::Parser>, Ghost(p): Ghost<render::Positions>,
+    Ghost(between): Ghost<render::Positions>, Ghost(neg): Ghost<render::Positions>,
+    Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<(bool, Ghost<OrdinaryLineTrace>), crate::scalar_closure::SealFault>)
+    requires crate::front_guard::parser_code(fs, compiler@, parser), procedure::valid_program(fs, procedure::PRIMITIVES@),
+        crate::front_guard::ordinary_width_between_args_site(fs, parser.width, parser.between, false),
+        crate::front_guard::ordinary_width_fold_site(fs, parser.width, 35, 10),
+        crate::front_guard::ordinary_width_fold_site(fs, parser.width, 39, 13),
+        crate::front_guard::ordinary_width_fold_site(fs, parser.width, 43, 33),
+        crate::front_guard::ordinary_width_branch_site(fs, parser.width, false),
+        p.located(fs, compiler@, parser.width, files) && p.at[31].live,
+        between.located(fs, compiler@, parser.between, files),
+        neg.located(fs, compiler@, parser.neg, files) && neg.at[0].live,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == parser.width && a.vm.frame.pc == 31 && a.vm.frame.base == 0 && a.vm.frame.depth == 5
+            &&& a.vm.stack.len() == 0 && a.slots == seq![operation] && values(a.vm.stack) == old(h).stack@
+            &&& a.vm.fuel == old(h).fuel && a.segment == *old(segment) && a.segment.shaped()
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+        }),
+        old(h).fault == 0 && old(h).mode == 0 && old(h).table == 0
+            && old(h).stack@.len() == 0 && 67 <= old(h).fuel <= usize::MAX,
+    ensures final(h).fault == 0 && final(h).heap@ == old(h).heap@ && old(h).env(final(h)) && final(segment).shaped(),
+        out.is_err() ==> ({
+            let paid = old(h).fuel-final(h).fuel;
+            paid == 12 || paid == 19 || paid == 25 || paid == 32 || paid == 36
+                || paid == 42 || paid == 46 || paid == 52 || paid == 56 || paid == 62 || paid == 66 || paid == 67
+        }),
+        out.is_ok() ==> ({
+            let (taken, view) = out.unwrap();
+            let (w, o, path) = view@;
+            let a = trace.0.last();
+            let b = w.last();
+            &&& ordinary_line_extends(trace, view@)
+            &&& w.len() == trace.0.len()+35 && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& taken == (7 <= operation.value && operation.value <= 8 || operation.value == 10
+                || operation.value == 13 || operation.value == 33)
+            &&& b == (ModeMachine { vm: b.vm, segment: *final(segment), ..a })
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: if taken { 48 } else { 51 }, ..a.vm.frame })
+            &&& b.vm.stack.len() == 0 && final(h).stack@.len() == 0 && p.at[b.vm.frame.pc as int].live
+            &&& b.vm.fuel == final(h).fuel && final(h).fuel+67 == old(h).fuel
+            &&& path.v.last().heaps == trace.2.v.last().heaps && path.seg.last() == *final(segment)
+        }),
+{
+    let (arguments, Ghost(prepared)) = ordinary_width_between_args_model(
+        h, segment, operation, false, compiler, Ghost(fs), Ghost(files), Ghost(parser.width), Ghost(parser.between),
+        Ghost(p), Ghost(trace));
+    proof {
+        assert(prepared.0.last().vm.stack =~= arguments@);
+        assert(prepared.0.last().vm.stack.skip(0) =~= arguments@);
+    }
+    let (range, Ghost(returned)) = ordinary_width_between_call_model(
+        h, segment, &arguments, compiler, Ghost(fs), Ghost(files), Ghost(parser), Ghost(p), Ghost(between),
+        Ghost(neg), Ghost(prepared))?;
+    proof {
+        assert(returned.0.last().vm.stack =~= seq![range]);
+        assert(h.stack@ =~= seq![range.value]);
+    }
+    let (ten, Ghost(at39)) = ordinary_width_fold_model(h, segment, operation, range, 10, compiler,
+        Ghost(fs), Ghost(files), Ghost(parser.width), Ghost(p), Ghost(returned))?;
+    let (thirteen, Ghost(at43)) = ordinary_width_fold_model(h, segment, operation, ten, 13, compiler,
+        Ghost(fs), Ghost(files), Ghost(parser.width), Ghost(p), Ghost(at39))?;
+    let (word, Ghost(at47)) = ordinary_width_fold_model(h, segment, operation, thirteen, 33, compiler,
+        Ghost(fs), Ghost(files), Ghost(parser.width), Ghost(p), Ghost(at43))?;
+    let (taken, Ghost(next)) = ordinary_width_branch_model(h, segment, word, false, compiler,
+        Ghost(fs), Ghost(files), Ghost(parser.width), Ghost(p), Ghost(at47))?;
+    proof {
+        ordinary_line_chain(trace, prepared, returned);
+        ordinary_line_chain(trace, returned, at39);
+        ordinary_line_chain(trace, at39, at43);
+        ordinary_line_chain(trace, at43, at47);
+        ordinary_line_chain(trace, at47, next);
+        let a = range.value;
+        let b = (operation.value == 10) as u64;
+        let c = (operation.value == 13) as u64;
+        let d = (operation.value == 33) as u64;
+        assert((((a | b) | c) | d) != 0 <==> a != 0 || b != 0 || c != 0 || d != 0) by(bit_vector);
+    }
+    Ok((taken, Ghost(next)))
+}
+
 // Finish a short lookup and use its original zero as the parent's condition.
 #[verifier::spinoff_prover]
 fn ordinary_operation_lookup_short_case(
