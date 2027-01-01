@@ -11647,6 +11647,72 @@ fn ordinary_lookup_slot_store_model(
     Ok((slot.0, Ghost(next)))
 }
 
+// Preserve the sourced slot through the read. PC31 still holds the raw cell.
+#[verifier::spinoff_prover]
+fn ordinary_lookup_index_read_model(
+    h: &mut H, segment: &crate::scalar_closure::ReplaySegment, table: u64, slot: ReplayWord, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(child): Ghost<render::Positions>, Ghost(row): Ghost<usize>, Ghost(lookup): Ghost<usize>,
+    Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: (u64, Ghost<OrdinaryLineTrace>))
+    requires lookup < row < fs.len(), crate::front_guard::lookup_body(fs, row),
+        17 < fs[row as int].code@.len() && fs[row as int].code@[17].kind == Kind::Call(lookup),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        child.located(fs, compiler@, lookup, files) && child.at[28].live, ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& crate::front_guard::ordinary_lookup_index_read_start(a, lookup)
+            &&& a.slots[1].value == table && a.slots[4] == slot
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.vm.fuel == old(h).fuel && a.segment == *segment
+        }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@.len() == 0 && old(h).fuel >= 6,
+    ensures old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0,
+        final(h).stack@ == seq![out.0] && final(h).fuel+6 == old(h).fuel, ({
+            let (candidate, receipt) = out;
+            let (turns, answers, path) = receipt@;
+            let a = trace.0.last();
+            let b = turns.last();
+            &&& candidate == old(h).heap@[table as int]@[slot.value as int]
+            &&& ordinary_line_extends(trace, receipt@)
+            &&& turns.len() == trace.0.len()+3 && answers.len() == trace.1.len()+3
+            &&& path.v.len() == turns.len() && path.seg.len() == turns.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, path)
+            &&& b == (ModeMachine { vm: b.vm, ..a })
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: 31, ..a.vm.frame }) && child.at[31].live
+            &&& b.vm.stack == seq![expansion::lit(candidate)] && b.vm.fuel == final(h).fuel
+            &&& path.v.last().heaps == trace.2.v.last().heaps.push(trace.2.v.last().heaps.last())
+            &&& path.seg.last() == *segment && expansion::sourced(segment, slot)
+            &&& turns[trace.0.len()].vm.stack == seq![a.slots[1]]
+            &&& turns[trace.0.len()+1].vm.stack == seq![a.slots[1], slot]
+            &&& path.v[trace.0.len()+1].active.vm.stack == seq![a.slots[1], slot]
+        }),
+{
+    let ghost (w, o, path) = trace;
+    let ghost a = w.last();
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+        crate::buffer_rules::replay_limits();
+        assert(0 < table < a.heap.size() <= crate::buffer_rules::HANDLE_LIMIT+1 <= usize::MAX);
+        crate::buffer_rules::buffer_bound(a.heap.words(), table as int, a.heap.size());
+        assert(h.view_cells(table) == h.heap@[table as int]@);
+        assert(h.view_cells(table).len() <= a.heap.active());
+        assert(h.valid(table));
+    }
+    let (candidate, Ghost(measures)) = binary::ordinary_lookup_index_read(
+        h, table, slot.value, Ghost((fs, compiler@, files, row, lookup, child)));
+    proof { assert(crate::front_guard::ordinary_lookup_index_read_measured(a, measures)); }
+    let ghost next = crate::front_guard::ordinary_lookup_index_read_path(
+        fs, compiler@, row, lookup, w, o, path, measures);
+    proof { assert(ordinary_line_extends(trace, next)); }
+    (candidate, Ghost(next))
+}
+
 // An empty field table follows the original Len/If branch and Add/End backedge.
 #[verifier::spinoff_prover]
 fn ordinary_empty_backedge_model(

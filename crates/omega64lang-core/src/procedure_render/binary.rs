@@ -3783,6 +3783,61 @@ pub(super) fn ordinary_lookup_slot_store_run(
     (slot, Ghost(steps))
 }
 
+// Read the encoded candidate using the table and slot from this invocation.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_lookup_index_read(
+    h: &mut H, table: u64, slot: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions)>,
+) -> (out: (u64, Ghost<Seq<(Seq<u64>, u64)>>))
+    requires ({
+        let (fs, bytes, files, row, lookup, p) = site;
+        &&& lookup < row < fs.len() && 17 < fs[row as int].code@.len()
+        &&& fs[row as int].code@[17].kind == Kind::Call(lookup)
+        &&& crate::front_guard::lookup_body(fs, row) && procedure::valid_program(fs, PRIMITIVES@)
+        &&& p.located(fs, bytes, lookup, files) && p.at[28].live
+    }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@.len() == 0 && old(h).fuel >= 6,
+        old(h).valid(table) && !crate::buffer_rules::is_stream_spec(0, table),
+        old(h).heap@[table as int]@.len() == 64, slot < 64,
+    ensures ({
+        let (candidate, receipts) = out;
+        let steps = receipts@;
+        &&& candidate == old(h).heap@[table as int]@[slot as int]
+        &&& steps.len() == 3 && steps[0].0 == seq![table] && steps[0].1+1 == old(h).fuel
+        &&& steps[1].0 == seq![table, slot] && steps[1].1+2 == old(h).fuel
+        &&& steps[2] == (final(h).stack@, final(h).fuel)
+        &&& final(h).stack@ == seq![candidate] && final(h).fuel+6 == old(h).fuel
+        &&& final(h).fault == 0 && old(h).env(final(h)) && final(h).heap@ == old(h).heap@
+        &&& site.5.at[31].live
+    }),
+{
+    proof {
+        let (fs, bytes, files, row, lookup, p) = site;
+        crate::front_guard::ordinary_lookup_index_read_code(fs, row, lookup);
+        render::flow::follow(p, fs, bytes, files, lookup, 28, 29);
+        render::flow::follow(p, fs, bytes, files, lookup, 29, 30);
+        render::flow::follow(p, fs, bytes, files, lookup, 30, 31);
+        assert forall |pc: int| 28 <= pc < 31 implies #[trigger] p.emit[pc] by {
+            assert(pc == 28 || pc == 29 || pc == 30);
+            render::flow::emitted(p, fs, bytes, files, lookup, pc);
+            ordinary_guard_statement(p, fs, bytes, files, lookup, pc);
+        }
+    }
+    let _ = h.p(table);
+    let ghost loaded = (h.stack@, h.fuel);
+    let _ = h.p(slot);
+    let ghost at = (h.stack@, h.fuel);
+    proof {
+        assert(h.view_cells(table) == old(h).heap@[table as int]@);
+        assert(h.ordinary_at_input());
+    }
+    let _ = h.op(14);
+    let candidate = h.stack[0];
+    let ghost steps = seq![loaded, at, (h.stack@, h.fuel)];
+    (candidate, Ghost(steps))
+}
+
 // The four emitted statements update the cursor on the current receiver.
 // The closing brace has no H operation, including no tick.
 #[verifier::spinoff_prover]
