@@ -4998,7 +4998,7 @@ pub(crate) proof fn ordinary_field_slice_edge(
     (b, projected, answer)
 }
 
-// Extend the verified trace with the actual Append or Slice operation.
+// Extend the verified trace with the actual Text, Append or Slice operation.
 #[verifier::spinoff_prover]
 pub(crate) proof fn ordinary_field_buffer_project(
     fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath,
@@ -5011,7 +5011,10 @@ pub(crate) proof fn ordinary_field_buffer_project(
             let pc = a.vm.frame.pc;
             let kind = fs[a.id as int].code@[pc as int].kind;
             &&& a.id < fs.len() && pc+1 < fs[a.id as int].code@.len()
-            &&& matches!(kind, Kind::Op(16 | 19))
+            &&& (matches!(kind, Kind::Op(16 | 19)) || match kind {
+                Kind::Text { start, end } => start <= end <= bytes.len(),
+                _ => false,
+            })
             &&& path.v.last().heaps.last().used() + projected_buffer_growth(kind, a.vm.stack) <= quota()
             &&& ordinary_after_second_mode(fs, bytes, seq![a, next], seq![answer], 0, 1)
         }),
@@ -5267,6 +5270,7 @@ pub(crate) proof fn ordinary_row_workspace_path(
         &&& b == (ModeMachine { vm: b.vm, heap, slots: a.slots.update(20, expansion::lit(a.heap.size() as u64)), ..a })
         &&& b.vm.frame == (crate::control::ReplayFrame { pc: 38, ..a.vm.frame })
         &&& b.vm.stack.len() == 0 && b.vm.fuel == fuel && ext.seg.last() == a.segment
+        &&& ext.v.last().heaps.last().used() <= path.v.last().heaps.last().used()
     }),
 {
     ordinary_parse_path_heap(fs, bytes, w, path);
@@ -5380,6 +5384,119 @@ pub(crate) proof fn ordinary_row_operand_head_path(
     reveal(mode_zero_parse_prefix);
     assert(ext.v.last() == ext.v[i+5]);
     ordinary_parse_count_history(fs, bytes, ext.v, i, i+5);
+    (turns, answers, ext)
+}
+
+
+pub(crate) open spec fn ordinary_operand_message_site(
+    fs: Seq<Function>, bytes: Seq<u8>, row: usize, start: usize, end: usize,
+) -> bool {
+    let code = fs[row as int].code@;
+    &&& row < fs.len() && 45 < code.len() <= usize::MAX
+    &&& code[43].kind == (Kind::Text { start, end }) && code[43].depth == 0
+    &&& code[44].kind == Kind::Local(Local::Set(12)) && code[44].depth == 1
+    &&& start+16 == end && end <= bytes.len()
+    &&& bytes.subrange(start as int, end as int) == row_code::BAD_OPERAND@
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_operand_message_range(fs: Seq<Function>, bytes: Seq<u8>, parser: Parser)
+    -> (range: (usize, usize))
+    requires parser_code(fs, bytes, parser), valid_program(fs, PRIMITIVES@),
+        fs[parser.row as int].code@.len() <= usize::MAX,
+    ensures ordinary_operand_message_site(fs, bytes, parser.row, range.0, range.1),
+{
+    row_code::parser_facts(fs, bytes, parser);
+    ordinary_row_operand_head_code(fs, bytes, parser);
+    let row = parser.row as int;
+    let code = fs[row].code@;
+    assert(row_code::slot_open(code, bytes, parser));
+    assert(45 < code.len());
+    assert(column_text(code[43].kind, bytes, row_code::BAD_OPERAND@));
+    crate::procedure::next_depth(fs, PRIMITIVES@, row, 42, false, 1, 0);
+    crate::procedure::next_depth(fs, PRIMITIVES@, row, 43, false, 0, 1);
+    match code[43].kind {
+        Kind::Text { start, end } => {
+            assert(start <= end <= bytes.len());
+            assert(bytes.subrange(start as int, end as int) == row_code::BAD_OPERAND@);
+            assert(row_code::BAD_OPERAND@.len() == 16);
+            assert(start+16 == end);
+            (start, end)
+        },
+        _ => arbitrary(),
+    }
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_operand_message_text_path(
+    fs: Seq<Function>, bytes: Seq<u8>, row: usize, start: usize, end: usize,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, heap: ModeHeap, fuel: usize,
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires ordinary_operand_message_site(fs, bytes, row, start, end), valid_program(fs, PRIMITIVES@),
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
+        mode_zero_parse_prefix(fs, bytes, w, path), ({
+            let a = w.last();
+            &&& a.id == row && a.vm.frame.pc == 43 && a.vm.frame.base == 0 && a.vm.stack.len() == 0
+            &&& a.slots.len() == 24 && fuel+2 == a.vm.fuel
+            &&& a.heap.size() <= crate::buffer_rules::HANDLE_LIMIT
+            &&& a.heap.text_effect(&heap, bytes.subrange(start as int, end as int), Ok(a.heap.size() as usize))
+            &&& path.v.last().heaps.last().used()+16 <= quota()
+        }),
+    ensures ({
+        let (turns, answers, ext) = out;
+        let a = w.last();
+        let b = turns.last();
+        &&& turns.len() == w.len()+2 && answers.len()+1 == turns.len()
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& mode_zero_parse_prefix(fs, bytes, turns, ext)
+        &&& ext.start == path.start && ext.budget == path.budget
+        &&& ext.v.len() == turns.len() && ext.seg.len() == turns.len()
+        &&& ext.v.take(path.v.len() as int) == path.v && ext.seg.take(path.seg.len() as int) == path.seg
+        &&& b == (ModeMachine { vm: b.vm, heap, slots: a.slots.update(12, expansion::lit(a.heap.size() as u64)), ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 45, ..a.vm.frame })
+        &&& b.vm.stack.len() == 0 && b.vm.fuel == fuel && ext.seg.last() == a.segment
+        &&& ext.v.last().heaps.last().used() <= path.v.last().heaps.last().used()+16
+    }),
+{
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    let a = w.last();
+    let kind = Kind::Text { start, end };
+    let word = expansion::lit(a.heap.size() as u64);
+    let vm = ReplayState {
+        frame: crate::control::ReplayFrame { pc: 44, ..a.vm.frame },
+        stack: seq![word], fuel: (fuel+1) as usize,
+    };
+    let opened = ModeMachine { vm, heap, ..a };
+    let result: crate::mode_heap::ModeResult = Ok(Some(word));
+    crate::buffer_rules::replay_limits();
+    crate::procedure::value_limit();
+    crate::procedure::buffer_arity(kind);
+    assert(mode_completion(kind, bytes, a, opened, result, Ok(()))) by {
+        assert(a.vm.stack.subrange(0, 0) =~= Seq::<ReplayWord>::empty());
+        assert(a.vm.stack.take(0) =~= Seq::<ReplayWord>::empty());
+    }
+    let (_, answer) = ordinary_buffer_finish(fs, bytes, a, opened, path.v.last().heaps, result);
+    reveal(ordinary_after_second_mode);
+    assert(ordinary_after_second_mode(fs, bytes, seq![a, opened], seq![answer], 0, 1)) by {
+        assert(turned(fs, bytes, seq![a, opened], seq![answer], 0));
+    }
+    let (turns, answers, copied) = ordinary_field_buffer_project(fs, bytes, w, o, path, opened, answer);
+    ordinary_parse_path_heap(fs, bytes, turns, copied);
+    let (stored, _) = ordinary_parse_init_store(fs, bytes, opened, copied.v.last().heaps, 12, fuel);
+    let visit = seq![opened, stored];
+    assert(mode_turn(fs, bytes, visit[0], visit[1], moved()));
+    assert(projected_parse_kind(fs, bytes, opened));
+    let (turns, answers, ext) = ordinary_line_project_visit(fs, bytes, turns, answers, copied, visit);
+    let i = w.len() as int;
+    assert(turns.last() == stored && turns[i+1] == stored);
+    ordinary_line_project_record_at(fs, bytes, turns, ext, i+1);
+    reveal(mode_zero_parse_prefix);
+    assert(ext.v.last() == ext.v[i+1]);
+    ordinary_parse_count_history(fs, bytes, ext.v, i, i+1);
+    assert(turns.take(w.len() as int) =~= w && answers.take(o.len() as int) =~= o);
+    assert(ext.v.take(path.v.len() as int) =~= path.v && ext.seg.take(path.seg.len() as int) =~= path.seg);
     (turns, answers, ext)
 }
 
@@ -10256,6 +10373,7 @@ proof fn ordinary_line_project_visit(
         &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
         &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
         &&& extended.follows(path) && extended.v.len() == turns.len() && extended.seg.len() == turns.len()
+        &&& extended.v.last().heaps.last().used() <= path.v.last().heaps.last().used()
     }),
 {
     let j = w.len()-1;
