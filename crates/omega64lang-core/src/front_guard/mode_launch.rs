@@ -5217,6 +5217,80 @@ pub(crate) proof fn ordinary_row_header_arguments_path(
 }
 
 
+pub(crate) open spec fn ordinary_row_workspace_site(fs: Seq<Function>, row: usize) -> bool {
+    let code = fs[row as int].code@;
+    &&& row < fs.len() && 38 < code.len() <= usize::MAX
+    &&& code[36].kind == Kind::Op(12) && code[36].depth == 0
+    &&& code[37].kind == Kind::Local(Local::Set(20)) && code[37].depth == 1
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_row_workspace_code(fs: Seq<Function>, bytes: Seq<u8>, parser: Parser)
+    requires parser_code(fs, bytes, parser), valid_program(fs, PRIMITIVES@),
+        fs[parser.row as int].code@.len() <= usize::MAX,
+    ensures ordinary_row_workspace_site(fs, parser.row),
+{
+    row_code::parser_facts(fs, bytes, parser);
+    ordinary_row_header_code(fs, bytes, parser);
+    let row = parser.row;
+    crate::audit_rules::buffer_rows();
+    crate::procedure::next_depth(fs, PRIMITIVES@, row as int, 35, false, 2, 0);
+    crate::procedure::next_depth(fs, PRIMITIVES@, row as int, 36, false, 0, 1);
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_row_workspace_path(
+    fs: Seq<Function>, bytes: Seq<u8>, row: usize, w: Seq<ModeMachine>, o: Seq<ModeAnswer>,
+    path: DrivePath, heap: ModeHeap, fuel: usize,
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires ordinary_row_workspace_site(fs, row), valid_program(fs, PRIMITIVES@),
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
+        mode_zero_parse_prefix(fs, bytes, w, path), ({
+            let a = w.last();
+            &&& a.id == row && a.vm.frame.pc == 36 && a.vm.frame.base == 0 && a.vm.stack.len() == 0
+            &&& a.slots.len() == 24 && fuel+3 == a.vm.fuel
+            &&& a.heap.size() <= crate::buffer_rules::HANDLE_LIMIT
+            &&& a.heap.text_effect(&heap, Seq::empty(), Ok(a.heap.size() as usize))
+        }),
+    ensures ({
+        let (turns, answers, ext) = out;
+        let a = w.last();
+        let b = turns.last();
+        &&& turns.len() == w.len()+2 && answers.len()+1 == turns.len()
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& mode_zero_parse_prefix(fs, bytes, turns, ext)
+        &&& ext.start == path.start && ext.budget == path.budget
+        &&& ext.v.len() == turns.len() && ext.seg.len() == turns.len()
+        &&& ext.v.take(path.v.len() as int) == path.v && ext.seg.take(path.seg.len() as int) == path.seg
+        &&& b == (ModeMachine { vm: b.vm, heap, slots: a.slots.update(20, expansion::lit(a.heap.size() as u64)), ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 38, ..a.vm.frame })
+        &&& b.vm.stack.len() == 0 && b.vm.fuel == fuel && ext.seg.last() == a.segment
+    }),
+{
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    let a = w.last();
+    let (opened, point) = ordinary_launch_tail_open(fs, bytes, a, path.v.last().heaps, heap, (fuel+1) as usize);
+    let (stored, _) = ordinary_parse_init_store(fs, bytes, opened, point.heaps, 20, fuel);
+    let visit = seq![a, opened, stored];
+    assert forall |k: int| 0 <= k < 2 implies ({
+        let state = #[trigger] visit[k];
+        &&& mode_turn(fs, bytes, state, visit[k+1], moved())
+        &&& state.callers == a.callers
+        &&& state.id < fs.len() && state.vm.frame.pc < fs[state.id as int].code@.len()
+        &&& projected_parse_kind(fs, bytes, state)
+        &&& projected_buffer_growth(fs[state.id as int].code@[state.vm.frame.pc as int].kind, state.vm.stack) == 0
+    }) by { assert(k == 0 || k == 1); }
+    let (turns, answers, ext) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
+    let i = w.len()-1;
+    assert(turns.last() == stored && turns[i+2] == stored);
+    ordinary_line_project_record_at(fs, bytes, turns, ext, i+2);
+    assert(ext.seg.last() == a.segment);
+    (turns, answers, ext)
+}
+
+
 pub(crate) open spec fn ordinary_field_count_site(fs: Seq<Function>, fields: usize) -> bool {
     let c = fs[fields as int].code@;
     &&& fields < fs.len() && c.len() == 85

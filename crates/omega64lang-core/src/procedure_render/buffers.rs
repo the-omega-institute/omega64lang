@@ -15493,6 +15493,69 @@ fn ordinary_row_header_model(
 }
 
 
+// Keep the empty temporary buffer in the row's original slot 20.
+#[verifier::spinoff_prover]
+fn ordinary_row_workspace_model(
+    h: &mut H, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(parser): Ghost<crate::front_guard::Parser>, Ghost(p): Ghost<render::Positions>,
+    Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: (u64, Ghost<OrdinaryLineTrace>))
+    requires crate::front_guard::parser_code(fs, compiler@, parser), procedure::valid_program(fs, procedure::PRIMITIVES@),
+        fs[parser.row as int].code@.len() <= usize::MAX,
+        p.located(fs, compiler@, parser.row, files) && p.at[36].live,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == parser.row && a.vm.frame.pc == 36 && a.vm.frame.base == 0
+            &&& a.vm.stack.len() == 0 && a.slots.len() == 24
+            &&& a.vm.fuel == old(h).fuel && a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.heap.balanced() && a.heap.size() <= crate::buffer_rules::HANDLE_LIMIT
+            &&& a.heap.active() <= 32_000_000
+        }),
+        old(h).fault == 0 && old(h).mode == 0 && old(h).table == 0
+            && old(h).stack@.len() == 0 && 3 <= old(h).fuel <= usize::MAX,
+    ensures final(h).fault == 0 && final(h).stack@.len() == 0 && old(h).env(final(h)),
+        final(h).fuel+3 == old(h).fuel && old(h).empty_added(final(h)), p.at[38].live,
+        ({
+            let (handle, view) = out;
+            let (w, o, path) = view@;
+            let a = trace.0.last();
+            let b = w.last();
+            &&& ordinary_line_extends(trace, view@)
+            &&& w.len() == trace.0.len()+2 && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& handle == a.heap.size() && b.slots[20] == expansion::lit(handle)
+            &&& b == (ModeMachine { vm: b.vm, heap: b.heap, slots: a.slots.update(20, expansion::lit(handle)), ..a })
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: 38, ..a.vm.frame })
+            &&& b.vm.stack.len() == 0 && b.vm.fuel == final(h).fuel
+            &&& b.heap.valid() && b.heap.balanced() && b.heap.kind() == 0 && b.heap.active() == a.heap.active()
+            &&& b.heap.words() == final(h).heap@ && b.heap.free() == final(h).memory
+            &&& path.seg.last() == a.segment
+        }),
+{
+    let ghost (w, o, path) = trace;
+    let ghost a = w.last();
+    proof {
+        crate::front_guard::ordinary_row_workspace_code(fs, compiler@, parser);
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+        assert(a == w[path.v.len()-1] && a.heap.valid() && a.heap.kind() == 0);
+    }
+    let (handle, Ghost(heap)) = binary::ordinary_row_workspace_read(
+        h, Ghost((fs, compiler@, files, parser.row, p)), Ghost(a.heap));
+    let ghost next = crate::front_guard::ordinary_row_workspace_path(
+        fs, compiler@, parser.row, w, o, path, heap, h.fuel as usize);
+    proof {
+        assert(ordinary_line_extends(trace, next));
+    }
+    (handle, Ghost(next))
+}
+
+
 // Finish a short lookup and use its original zero as the parent's condition.
 #[verifier::spinoff_prover]
 fn ordinary_operation_lookup_short_case(

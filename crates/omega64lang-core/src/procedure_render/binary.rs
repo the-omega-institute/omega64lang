@@ -4414,6 +4414,65 @@ pub(super) fn ordinary_row_header_arguments_read(
 }
 
 
+// Allocate the empty buffer selected by the row's original Op(12) and save its handle.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_row_workspace_read(
+    h: &mut H,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+    Ghost(heap): Ghost<crate::mode_heap::ModeHeap>,
+) -> (out: (u64, Ghost<crate::mode_heap::ModeHeap>))
+    requires ({
+        let (fs, bytes, files, row, p) = site;
+        &&& crate::front_guard::ordinary_row_workspace_site(fs, row)
+        &&& procedure::valid_program(fs, PRIMITIVES@)
+        &&& p.located(fs, bytes, row, files) && p.at[36].live
+    }),
+        old(h).fault == 0 && old(h).mode == 0 && old(h).table == 0
+            && old(h).stack@.len() == 0 && old(h).fuel >= 3,
+        heap.valid() && heap.balanced() && heap.kind() == 0 && heap.size() <= crate::buffer_rules::HANDLE_LIMIT,
+        heap.active() <= 32_000_000,
+        heap.words() == old(h).heap@ && heap.free() == old(h).memory,
+    ensures out.0 == heap.size() && final(h).fault == 0 && final(h).stack@.len() == 0,
+        final(h).fuel+3 == old(h).fuel && old(h).empty_added(final(h)) && old(h).env(final(h)),
+        site.4.at[38].live,
+        ({
+            let next = out.1@;
+            &&& next.valid() && next.balanced() && next.kind() == 0 && next.active() == heap.active()
+            &&& next.words() == final(h).heap@ && next.free() == final(h).memory
+            &&& heap.text_effect(&next, Seq::empty(), Ok(heap.size() as usize))
+        }),
+{
+    let ghost before = *h;
+    proof {
+        let (fs, bytes, files, row, p) = site;
+        reveal(procedure::valid_program);
+        render::flow::follow(p, fs, bytes, files, row, 36, 37);
+        render::flow::follow(p, fs, bytes, files, row, 37, 38);
+        render::flow::emitted(p, fs, bytes, files, row, 36);
+        render::flow::emitted(p, fs, bytes, files, row, 37);
+        ordinary_guard_statement(p, fs, bytes, files, row, 36);
+        ordinary_guard_statement(p, fs, bytes, files, row, 37);
+        crate::buffer_rules::replay_limits();
+        assert(h.heap@.len() == heap.size());
+        assert(1 <= h.heap@.len() <= 2_000_000);
+        assert(h.admissible());
+    }
+    let _ = h.op(12);
+    let ghost opened = *h;
+    let ghost next = {
+        let bytes = Seq::<u8>::empty();
+        assert(before.empty_added(&opened));
+        assert(opened.heap@[heap.size() as int]@ =~= Seq::new(bytes.len(), |i: int| bytes[i] as u64));
+        heap.ordinary_text_heap(opened.heap, opened.memory as usize, bytes)
+    };
+    let handle = h.take();
+    proof {
+        relay::stack_fuel_only(&opened, h);
+    }
+    (handle, Ghost(next))
+}
+
+
 // Save and reload the word returned by the original lookup call.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_row_name_result_read(
