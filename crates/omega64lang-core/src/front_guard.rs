@@ -38,6 +38,8 @@ mod row_code;
 pub use fence::{check_names_fence, check_plan, fence_plan, Marks, Plan};
 pub use row_code::{check_parser, Parser};
 #[cfg(verus_keep_ghost)]
+pub(crate) use row_code::NO_ROWS;
+#[cfg(verus_keep_ghost)]
 use crate::business_graph::{accepts_slot, machine_arity};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -88659,6 +88661,8 @@ pub(crate) use mode_launch::{
     ordinary_row_length_code, ordinary_row_length_path,
     ordinary_parse_exit_site, ordinary_parse_exit_site_checked, ordinary_empty_rows_start,
     ordinary_empty_rows_measured, ordinary_parse_empty_rows_guard_path, ordinary_empty_rows_guard_receipts,
+    ordinary_rows_diagnostic_site, ordinary_rows_rejection_start, ordinary_rows_diagnostic_receipt,
+    ordinary_rows_rejection_boundary, ordinary_finish_rows_rejection, ordinary_rows_rejection_budget,
     ordinary_row_first_field_code, ordinary_row_first_field_start,
     ordinary_row_first_field_measurement, ordinary_row_first_field_path,
     ordinary_operation_call_path,

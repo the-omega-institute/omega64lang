@@ -14625,42 +14625,33 @@ proof fn mode_zero_parse_table_finish(fs: Seq<Function>, bytes: Seq<u8>,
     end
 }
 
-/// Reject the empty table on the original PC48 fault. Only successful
-/// moves precede the fault in the projected drive.
+/// Consume the same PC47 path and the two terminal answers. The failed
+/// answer belongs to the last point and supplies no further drive edge.
 #[verifier::spinoff_prover]
 pub(super) proof fn mode_zero_parse_table_rejected(fs: Seq<Function>, bytes: Seq<u8>,
-    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, scan: ParseLines,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, test: DrivePath, scan: ParseLines,
     render: usize, parse: usize, row: usize, source: Seq<u8>) -> (out: DrivePath)
-    requires mode_zero_parse_prefix(fs, bytes, w, path),
-        RowTrace::ordinary_walk_entry(path.v, path.v.take(121), parse),
-        scan.ordinary_parse_at(path.v.take(121)), scan.render_input(fs, render, parse, source),
-        field_sites(fs, parse, scan.line, scan.fields, row),
+    requires ordinary_rows_rejection_start(fs, path, scan, render, parse, row, source),
+        mode_zero_parse_prefix(fs, bytes, w, test), test.follows(path),
+        121 <= path.v.len() && test.v.len() == path.v.len()+8,
+        ordinary_rows_rejection_boundary(path, test),
         column_text(fs[parse as int].code@[47].kind, bytes, row_code::NO_ROWS@),
-        fs[parse as int].code@[48].kind == Kind::Op(23), ({
-            let v = path.v;
-            let a = v.last();
-            let t = v[120].active.vm.stack.last().value;
-            let h = a.heaps.last();
-            let i = v.len()-1;
-            &&& 0 < t < h.words().len() && h.words()[t as int]@.len() == 0
-            &&& a.active.id == parse && a.active.vm.frame.pc == 43 && a.callers == v[119].callers
-            &&& a.active.vm.stack.len() == a.active.vm.frame.base
-            &&& a.active.slots.len() == 8 && a.active.slots[2].value == t
-            &&& guard_turns(fs, bytes, w, o, i, 8)
-            &&& v.len()+10 <= w.len() && v.len()+9 <= o.len()
-            &&& turned(fs, bytes, w, o, i+8) && o[i+8] == moved()
-            &&& turned(fs, bytes, w, o, i+9)
-            &&& a.active.vm.fuel >= 15 && h.used()+row_code::NO_ROWS@.len() <= quota()
+        parse < fs.len() && fs[parse as int].code@.len() == 52
+            && fs[parse as int].code@[48].kind == Kind::Op(23),
+        ({
+            let i = test.v.len()-1;
+            &&& i+2 < w.len() && i+1 < o.len()
+            &&& turned(fs, bytes, w, o, i) && o[i] == moved()
+            &&& turned(fs, bytes, w, o, i+1)
         }),
-    ensures out.follows(path), mode_zero_parse_prefix(fs, bytes, w, out), ({
+    ensures out.follows(path), out.follows(test), mode_zero_parse_prefix(fs, bytes, w, out), ({
         let v = out.v;
-        let i = path.v.len()-1;
         let a = path.v.last();
         let t = a.active.slots[2].value as int;
         let b = v.last();
         let word = b.active.vm.stack.last();
         let last = v.len()-1;
-        &&& v.len() == path.v.len()+9 && v[i+8].active.vm.frame.pc == 47
+        &&& v.len() == path.v.len()+9 && v[test.v.len()-1] == test.v.last()
         &&& b.active.id == parse && b.active.vm.frame.pc == 48 && b.callers == a.callers
         &&& b.heaps.last().words()[t] == a.heaps.last().words()[t]
         &&& token_bytes(&b.heaps.last(), word.value, row_code::NO_ROWS@)
@@ -14670,13 +14661,284 @@ pub(super) proof fn mode_zero_parse_table_rejected(fs: Seq<Function>, bytes: Seq
         &&& forall |next: RowPoint| !(#[trigger] b.vm_step(fs, bytes, next))
     }),
 {
-    let (test, _) = mode_zero_parse_exit(fs, bytes, w, o, path, scan, render, parse, row, source);
+    reveal(ordinary_rows_rejection_start);
+    let a = path.v.last();
+    let b = test.v.last();
+    assert(test.v.take(121) =~= path.v.take(121));
+    assert(test.v[119] == path.v[119] && test.v[120] == path.v[120]);
+    assert(b.heaps.last() == a.heaps.last());
     let end = mode_zero_parse_empty(fs, bytes, w, o, test);
+    assert(end.v[test.v.len()-1] == b);
     assert(end.follows(path)) by {
         assert(end.v.take(path.v.len() as int) =~= path.v);
         assert(end.seg.take(path.seg.len() as int) =~= path.seg);
     }
     end
+}
+
+// The consumed literal is the original Text instruction of the caller.
+pub(crate) open spec fn ordinary_rows_diagnostic_site(
+    fs: Seq<Function>, bytes: Seq<u8>, parse: usize, start: usize, end: usize,
+) -> bool {
+    let code = fs[parse as int].code@;
+    &&& parse < fs.len() && code.len() == 52
+    &&& code[46].kind == Kind::If(50)
+    &&& code[47].kind == (Kind::Text { start, end }) && code[48].kind == Kind::Op(23)
+    &&& start + 13 == end && end <= bytes.len()
+    &&& bytes.subrange(start as int, end as int) == row_code::NO_ROWS@
+}
+
+#[verifier::opaque]
+pub(crate) open spec fn ordinary_rows_rejection_start(
+    fs: Seq<Function>, origin: DrivePath, scan: ParseLines,
+    render: usize, parse: usize, row: usize, source: Seq<u8>,
+) -> bool {
+    let v = origin.v;
+    let a = v.last();
+    let t = v[120].active.vm.stack.last().value;
+    let h = a.heaps.last();
+    &&& RowTrace::ordinary_walk_entry(v, v.take(121), parse)
+    &&& scan.ordinary_parse_at(v.take(121)) && scan.render_input(fs, render, parse, source)
+    &&& field_sites(fs, parse, scan.line, scan.fields, row)
+    &&& a.active.id == parse && a.active.vm.frame.pc == 43 && a.callers == v[119].callers
+    &&& a.active.vm.stack.len() == a.active.vm.frame.base
+    &&& a.active.slots.len() == 8 && a.active.slots[2].value == t
+    &&& 0 < t < h.words().len() && h.words()[t as int]@.len() == 0
+    &&& a.active.vm.fuel >= 15 && h.used()+13 <= quota()
+}
+
+// The eight receipts have already established this boundary on the same
+// drive. Keeping it explicit lets the terminal consumer retain that drive.
+pub(crate) open spec fn ordinary_rows_rejection_boundary(origin: DrivePath, guard: DrivePath) -> bool {
+    let a = origin.v.last();
+    let b = guard.v.last();
+    &&& b.active.id == a.active.id && b.active.slots == a.active.slots && b.callers == a.callers
+    &&& b.active.vm.frame == (crate::control::ReplayFrame { pc: 47, ..a.active.vm.frame })
+    &&& b.active.vm.stack == a.active.vm.stack && b.active.vm.fuel+12 == a.active.vm.fuel
+    &&& b.heaps == a.heaps.push(a.heaps.last())
+}
+
+pub(crate) proof fn ordinary_rows_rejection_budget(
+    fs: Seq<Function>, origin: DrivePath, guard: DrivePath, scan: ParseLines,
+    render: usize, parse: usize, row: usize, source: Seq<u8>,
+)
+    requires ordinary_rows_rejection_start(fs, origin, scan, render, parse, row, source),
+        ordinary_rows_rejection_boundary(origin, guard),
+    ensures guard.v.last().heaps.last().used()+13 <= quota(),
+{
+    reveal(ordinary_rows_rejection_start);
+}
+
+// Describe the native success and terminal observation without treating Fail
+// as a successful VM move or advancing its PC.
+pub(crate) open spec fn ordinary_rows_diagnostic_receipt(
+    fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, o: Seq<ModeAnswer>, guard: DrivePath,
+    result: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath), handle: u64,
+    opened: u64, stopped: u64, heap: ModeHeap,
+) -> bool {
+    let (turns, answers, out) = result;
+    let a = w.last();
+    let i = guard.v.len()-1;
+    let b = turns[i+1];
+    let c = turns[i+2];
+    let word = expansion::lit(handle);
+    &&& turns.len() == w.len()+2 && answers.len() == o.len()+2
+    &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+    &&& answers[i] == (ModeAnswer { told: Answer::Moved, fault: None })
+    &&& answers[i+1] == (ModeAnswer { told: Answer::Failed(word), fault: None })
+    &&& out.start == guard.start && out.budget == guard.budget
+    &&& out.v.len() == guard.v.len()+1 && out.seg.len() == out.v.len()
+    &&& out.v.take(guard.v.len() as int) == guard.v
+    &&& out.seg.take(guard.seg.len() as int) == guard.seg
+    &&& mode_zero_parse_prefix(fs, bytes, turns, out)
+    &&& b == (ModeMachine { vm: b.vm, heap, ..a })
+    &&& b.vm.frame == (crate::control::ReplayFrame { pc: 48, ..a.vm.frame })
+    &&& b.vm.stack == seq![word] && b.vm.fuel == opened
+    &&& c == (ModeMachine { vm: ReplayState { stack: Seq::empty(), fuel: stopped as usize, ..b.vm }, ..b })
+    &&& opened+1 == a.vm.fuel && stopped+2 == opened
+    &&& out.v.last().active.vm == b.vm && out.seg.last() == a.segment
+    &&& token_bytes(&out.v.last().heaps.last(), handle, row_code::NO_ROWS@)
+    &&& forall |next: RowPoint| !(#[trigger] out.v.last().vm_step(fs, bytes, next))
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_rows_diagnostic_turn_text(
+    fs: Seq<Function>, bytes: Seq<u8>, a: ModeMachine, heaps: Seq<ReplayHeap>,
+    start: usize, end: usize, heap: ModeHeap, value: u64, opened: usize,
+) -> (out: ModeMachine)
+    requires ordinary_rows_diagnostic_site(fs, bytes, a.id, start, end),
+        valid_program(fs, PRIMITIVES@),
+        a.vm.frame.pc == 47 && a.vm.frame.base == 0 && a.vm.stack.len() == 0,
+        a.heap.valid() && a.heap.kind() == 0 && a.segment.shaped(),
+        heaps.len() > 0 && heaps.last().valid() && heaps.last().words() == a.heap.words()
+            && crate::mode_heap::covered(&heaps.last(), &a.heap) && heaps.last().used()+13 <= quota(),
+        value == a.heap.size() && opened+1 == a.vm.fuel,
+        a.heap.text_effect(&heap, bytes.subrange(start as int, end as int), Ok(value as usize)),
+    ensures out == (ModeMachine { vm: out.vm, heap, ..a }),
+        out.vm.frame == (crate::control::ReplayFrame { pc: 48, ..a.vm.frame }),
+        out.vm.stack == seq![arg(value)] && out.vm.fuel == opened,
+        mode_turn(fs, bytes, a, out, moved()),
+{
+    let kind = Kind::Text { start, end };
+    let vm = ReplayState {
+        frame: crate::control::ReplayFrame { pc: 48, ..a.vm.frame },
+        stack: seq![arg(value)], fuel: opened,
+    };
+    let b = ModeMachine { vm, heap, ..a };
+    let result: crate::mode_heap::ModeResult = Ok(Some(arg(value)));
+    crate::procedure::next_depth(fs, PRIMITIVES@, a.id as int, 46, true, 1, 0);
+    crate::buffer_rules::replay_limits();
+    crate::procedure::value_limit();
+    assert(mode_completion(kind, bytes, a, b, result, Ok(()))) by {
+        assert(a.vm.stack.subrange(0, 0) =~= Seq::<ReplayWord>::empty());
+        assert(a.vm.stack.take(0) =~= Seq::<ReplayWord>::empty());
+    }
+    let (_, r) = ordinary_buffer_finish(fs, bytes, a, b, heaps, result);
+    b
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_rows_diagnostic_turn_fail(
+    fs: Seq<Function>, bytes: Seq<u8>, a: ModeMachine, value: u64, stopped: usize,
+) -> (out: (ModeMachine, ModeAnswer))
+    requires a.id < fs.len(), fs[a.id as int].code@.len() == 52,
+        valid_program(fs, PRIMITIVES@), fs[a.id as int].code@[46].kind == Kind::If(50) && fs[a.id as int].code@[47].kind is Text,
+        fs[a.id as int].code@[48].kind == Kind::Op(23),
+        a.vm.frame.pc == 48 && a.vm.frame.base == 0 && a.vm.stack == seq![arg(value)],
+        a.heap.valid() && a.heap.active() <= quota() && a.segment.shaped(),
+        stopped+2 == a.vm.fuel,
+    ensures ({
+        let (b, r) = out;
+        &&& b == (ModeMachine { vm: ReplayState { stack: Seq::empty(), fuel: stopped, ..a.vm }, ..a })
+        &&& r == (ModeAnswer { told: Answer::Failed(arg(value)), fault: None })
+        &&& mode_turn(fs, bytes, a, b, r)
+    }),
+{
+    let id = a.id as int;
+    let kind = Kind::Op(23);
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 46, true, 1, 0);
+    crate::procedure::next_depth(fs, PRIMITIVES@, id, 47, false, 0, 1);
+    let b = ModeMachine { vm: ReplayState { stack: Seq::empty(), fuel: stopped, ..a.vm }, ..a };
+    let fault = crate::procedure::DataFault::Host(arg(value));
+    let op = Operation::Fail(fault);
+    let answer = ModeAnswer { told: failure(op), fault: None };
+    rebase(&a.heap);
+    let h = rebased(&a.heap);
+    let m = a.on(h);
+    let n = b.on(h);
+    assert(a.vm.stack.take(0) =~= b.vm.stack);
+    assert(crate::procedure::fail_transition(0, a.vm.stack, a.vm.fuel, b.vm.stack, stopped, fault));
+    assert(m.b.applied(kind, REPLAY_MODE, bytes, n.b, op));
+    assert(m.b.control(kind, 52, n.b, op, None));
+    assert(fs[a.id as int].code@[48].depth == 1);
+    assert(exists |r: Operation, d: Option<DispatchStatus>|
+        m.b.applied(kind, REPLAY_MODE, bytes, n.b, r)
+        && #[trigger] m.b.control(kind, 52, n.b, r, d)
+        && answer.told == match d { Some(s) => super::replay_link::answer(s, n.b.vm), None => failure(r) }) by {
+        assert(m.b.applied(kind, REPLAY_MODE, bytes, n.b, op)
+            && m.b.control(kind, 52, n.b, op, None) && answer.told == failure(op));
+    }
+    assert(host(fs, bytes, m, n, answer.told));
+    assert(mode_host(fs, bytes, a, b, answer));
+    (b, answer)
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_rows_rejection_append(
+    fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, o: Seq<ModeAnswer>, guard: DrivePath,
+    parse: usize, start: usize, end: usize, heap: ModeHeap, handle: u64, opened: u64, stopped: u64,
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>))
+    requires valid_program(fs, PRIMITIVES@), ordinary_rows_diagnostic_site(fs, bytes, parse, start, end),
+        mode_zero_parse_prefix(fs, bytes, w, guard), 121 <= guard.v.len() == w.len() == o.len()+1,
+        ({
+            let a = w.last();
+            &&& a.id == parse && a.vm.frame.pc == 47 && a.vm.frame.base == 0 && a.vm.stack.len() == 0
+            &&& guard.v.last().heaps.last().used()+13 <= quota()
+            &&& heap.valid() && heap.kind() == 0 && heap.active() <= quota()
+            &&& handle == a.heap.size() && opened+1 == a.vm.fuel && stopped+2 == opened
+            &&& a.heap.text_effect(&heap, bytes.subrange(start as int, end as int), Ok(handle as usize))
+        }),
+    ensures ({
+        let (turns, answers) = out;
+        let i = guard.v.len()-1;
+        let a = w.last();
+        let b = turns[i+1];
+        let c = turns[i+2];
+        &&& turns.len() == w.len()+2 && answers.len() == o.len()+2
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& answers[i] == moved() && answers[i+1] == (ModeAnswer { told: Answer::Failed(arg(handle)), fault: None })
+        &&& b == (ModeMachine { vm: b.vm, heap, ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 48, ..a.vm.frame })
+        &&& b.vm.stack == seq![arg(handle)] && b.vm.fuel == opened
+        &&& c == (ModeMachine { vm: ReplayState { stack: Seq::empty(), fuel: stopped as usize, ..b.vm }, ..b })
+        &&& turned(fs, bytes, turns, answers, i) && turned(fs, bytes, turns, answers, i+1)
+        &&& mode_zero_parse_prefix(fs, bytes, turns, guard)
+    }),
+{
+    ordinary_parse_path_heap(fs, bytes, w, guard);
+    let a = w.last();
+    let b = ordinary_rows_diagnostic_turn_text(fs, bytes, a, guard.v.last().heaps, start, end, heap,
+        handle, opened as usize);
+    let (c, failed) = ordinary_rows_diagnostic_turn_fail(fs, bytes, b, handle, stopped as usize);
+    let turns = w.push(b).push(c);
+    let answers = o.push(moved()).push(failed);
+    assert(turns.take(w.len() as int) =~= w && answers.take(o.len() as int) =~= o);
+    ordinary_parse_keep_prefix(fs, bytes, turns, guard);
+    let i = guard.v.len()-1;
+    assert(turns[i] == a && turns[i+1] == b && turns[i+2] == c);
+    assert(answers[i] == moved() && answers[i+1] == failed);
+    (turns, answers)
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_finish_rows_rejection(
+    fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, o: Seq<ModeAnswer>,
+    origin: DrivePath, guard: DrivePath, scan: ParseLines,
+    render: usize, parse: usize, row: usize, source: Seq<u8>, start: usize, end: usize,
+    heap: ModeHeap, handle: u64, opened: u64, stopped: u64,
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires valid_program(fs, PRIMITIVES@), ordinary_rows_diagnostic_site(fs, bytes, parse, start, end),
+        ordinary_rows_rejection_start(fs, origin, scan, render, parse, row, source),
+        origin.start == guard.start && origin.budget == guard.budget,
+        guard.v.take(origin.v.len() as int) == origin.v && guard.seg.take(origin.seg.len() as int) == origin.seg,
+        ordinary_rows_rejection_boundary(origin, guard),
+        mode_zero_parse_prefix(fs, bytes, w, guard),
+        121 <= origin.v.len() && origin.seg.len() == origin.v.len() && origin.v.len()+8 == guard.v.len()
+            && guard.v.len() == w.len() && w.len() == o.len()+1,
+        ordinary_empty_rows_guard_receipts(fs, bytes, w, o, origin.v.len()-1),
+        ({
+            let a = w.last();
+            &&& a.id == parse && a.vm.frame.pc == 47 && a.vm.frame.base == 0 && a.vm.stack.len() == 0
+            &&& guard.v.last().heaps.last().used()+13 <= quota()
+            &&& heap.valid() && heap.kind() == 0 && heap.active() <= quota()
+            &&& handle == a.heap.size() && opened+1 == a.vm.fuel && stopped+2 == opened
+            &&& a.heap.text_effect(&heap, bytes.subrange(start as int, end as int), Ok(handle as usize))
+        }),
+    ensures ordinary_rows_diagnostic_receipt(fs, bytes, w, o, guard, out, handle, opened, stopped, heap),
+        out.0.last().vm.fuel+15 == origin.v.last().active.vm.fuel,
+        out.2.v.take(origin.v.len() as int) == origin.v && out.2.seg.take(origin.seg.len() as int) == origin.seg,
+{
+    let (turns, answers) = ordinary_rows_rejection_append(fs, bytes, w, o, guard, parse, start, end,
+        heap, handle, opened, stopped);
+    assert(guard.follows(origin)) by {
+        ordinary_parse_path_heap(fs, bytes, w, guard);
+        assert(guard.seg.len() == guard.v.len());
+    }
+    assert(column_text(fs[parse as int].code@[47].kind, bytes, row_code::NO_ROWS@)) by {
+        assert(fs[parse as int].code@[47].kind == (Kind::Text { start, end }));
+        assert(bytes.subrange(start as int, end as int) == row_code::NO_ROWS@);
+    }
+    let out = mode_zero_parse_table_rejected(fs, bytes, turns, answers, origin, guard, scan, render, parse, row, source);
+    ordinary_parse_path_heap(fs, bytes, turns, out);
+    let i = guard.v.len()-1;
+    let b = turns[i+1];
+    assert(out.v.len() == i+2 && turns.last() == turns[i+2]);
+    assert(out.v.last() == b.launch_point(out.v.last().heaps));
+    assert(out.v.last().active.vm == b.vm) by { reveal(ModeMachine::launch_point); }
+    assert(out.seg.last() == b.segment);
+    assert(b.vm.stack.last() == arg(handle));
+    assert(token_bytes(&out.v.last().heaps.last(), handle, row_code::NO_ROWS@));
+    (turns, answers, out)
 }
 
 /// Return the nonempty table to the original render instance and store

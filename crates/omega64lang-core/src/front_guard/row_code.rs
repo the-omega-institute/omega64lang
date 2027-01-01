@@ -20,7 +20,7 @@ pub(super) const OPERANDS: &[u8; 14] = b" operands 1..3";
 pub(super) const ON_LINE: &[u8; 9] = b" on line ";
 pub(super) const BAD_VIEW: &[u8; 31] = b"incompatible layout at operand ";
 pub(super) const BAD_PAIR: &[u8; 32] = b"incompatible layout at operand 2";
-pub(super) const NO_ROWS: &[u8; 13] = b"empty program";
+pub(crate) const NO_ROWS: &[u8; 13] = b"empty program";
 pub(super) const NAME_INDEX: &[u8; 64] = &[
     b'G', b'0', b'0', b':', b'0', b'I', b'<', b'=', b'9', b'0', b'0', b'D', b'8', b'Q', b'C', b'0',
     b'3', b'O', b'0', b'@', b'0', b'0', b'0', b'L', b'0', b'0', b'5', b'0', b'?', b'E', b'0', b'4',
