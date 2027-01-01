@@ -2403,6 +2403,64 @@ where
 }
 
 
+// Use the renderer's first live instruction interval rather than a
+// second spelling of the generated Op27 line.
+pub open spec fn native_first_op27_source(
+    fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, split: usize, nodes: Seq<u8>, id: usize,
+) -> bool {
+    let files = Output { rust: rust.skip(split as int), nodes };
+    let f = fs[id as int];
+    &&& id < fs.len() && split <= rust.len()
+    &&& exists |p: Positions| {
+        &&& #[trigger] p.located(fs, bytes, id, files)
+        &&& f.args == 0 && f.code@.len() > 0 && f.code@[0].kind == Kind::Op(27) ==> {
+            let head = split as int + p.before.rust.len();
+            let pc0 = split as int + p.at[0].out.rust.len();
+            let pc1 = split as int + p.at[1].out.rust.len();
+            &&& split <= head < pc0 < pc1 <= rust.len()
+            &&& p.at[0].live && p.emit[0]
+            &&& rust.subrange(head, pc0) == header(id, f)
+            &&& rust.subrange(pc0, pc1) == statement::rust_line(f.code@[0], bytes, true)
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn prove_native_first_op27_source(
+    fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, split: usize, nodes: Seq<u8>, id: usize,
+)
+    requires id < fs.len(), split <= rust.len(),
+        has_positions(fs, bytes, Output { rust: rust.skip(split as int), nodes }, id),
+    ensures native_first_op27_source(fs, bytes, rust, split, nodes, id),
+{
+    let files = Output { rust: rust.skip(split as int), nodes };
+    let p = choose |p: Positions| #[trigger] p.located(fs, bytes, id, files);
+    let f = fs[id as int];
+    if f.args == 0 && f.code@.len() > 0 && f.code@[0].kind == Kind::Op(27) {
+        let first = p.at[0];
+        let next = p.at[1];
+        let head = p.before.rust.len() as int;
+        let pc0 = first.out.rust.len() as int;
+        let pc1 = next.out.rust.len() as int;
+        let op = f.code@[0];
+        assert(pops(0, 0) == Seq::<u8>::empty());
+        assert(first.out.rust == p.before.rust + header(id, f));
+        assert(first.live);
+        assert(interval(first, op, bytes, p.emit[0], next, files));
+        assert(flow::step(first.blocks, first.live, op.kind, next.blocks, p.emit[0], next.live));
+        assert(p.emit[0]);
+        let text = statement::rust_line(op, bytes, true);
+        assert(next.out.rust == first.out.rust + text);
+        assert(header(id, f).len() > 0 && text.len() > 0);
+        assert(0 <= head < pc0 < pc1 <= files.rust.len());
+        assert(files.rust.subrange(head, pc0) == header(id, f));
+        assert(files.rust.subrange(pc0, pc1) == text);
+        assert_seqs_equal!(rust.subrange(split + head, split + pc0), files.rust.subrange(head, pc0));
+        assert_seqs_equal!(rust.subrange(split + pc0, split + pc1), files.rust.subrange(pc0, pc1));
+    }
+    assert(native_first_op27_source(fs, bytes, rust, split, nodes, id));
+}
+
 /// The original run projection, its two call lines in the audited Rust
 /// artifact, and the indexed root named by that artifact's main.
 #[verifier::prophetic]
@@ -2423,7 +2481,7 @@ where
     let main = entry((id + 1) as nat);
     &&& run.start <= split <= rust.len()
     &&& rust.subrange(run.start as int, split as int) == run.bytes@
-    &&& id + 1 == fs.len() && has_positions(fs, bytes, files, id)
+    &&& id + 1 == fs.len() && native_first_op27_source(fs, bytes, rust, split, nodes, id)
     &&& main.len() <= files.rust.len() && rust.skip(rust.len() - main.len()) == main
     &&& exists |input: &'a [u8], reference: (usize, usize), marks: &[RuntimeMark],
         methods: [String; 14], startup: (String, String), calls: (usize, usize)| {
@@ -2500,6 +2558,7 @@ where
     use vstd::string::StringSliceAdditionalSpecFns;
 
     native_entry_indexed_tail(fs, bytes, rust, split, nodes, budget, root, seal);
+    prove_native_first_op27_source(fs, bytes, rust, split, nodes, root.id);
     let prefix = rust.take(split as int);
     let (input, reference, marks, methods, startup) = choose |
         input: &'a [u8], reference: (usize, usize), marks: &[RuntimeMark],
