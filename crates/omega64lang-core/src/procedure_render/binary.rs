@@ -3978,6 +3978,44 @@ pub(super) fn ordinary_operation_call_enter(
     out
 }
 
+// Execute the generated Get(6) and the width function's single parameter take.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_row_width_call_read(
+    h: &mut H, operation: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, crate::front_guard::Parser, Positions, Positions)>,
+) -> (out: u64)
+    requires ({
+        let (fs, bytes, files, parser, p, child) = site;
+        &&& crate::front_guard::parser_code(fs, bytes, parser)
+        &&& procedure::valid_program(fs, PRIMITIVES@)
+        &&& fs[parser.row as int].code@.len() <= usize::MAX
+        &&& p.located(fs, bytes, parser.row, files) && p.at[27].live
+        &&& child.located(fs, bytes, parser.width, files)
+    }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@.len() == 0 && 2 <= old(h).fuel <= usize::MAX,
+    ensures out == operation && final(h).stack@.len() == 0,
+        final(h).fuel+2 == old(h).fuel && final(h).fault == 0,
+        old(h).env(final(h)) && final(h).heap == old(h).heap,
+        site.5.at[0].live,
+{
+    proof {
+        let (fs, bytes, files, parser, p, _) = site;
+        crate::front_guard::ordinary_row_width_code(fs, bytes, parser);
+        render::flow::follow(p, fs, bytes, files, parser.row, 27, 28);
+        render::flow::emitted(p, fs, bytes, files, parser.row, 27);
+        ordinary_guard_statement(p, fs, bytes, files, parser.row, 27);
+    }
+    h.p(operation);
+    proof {
+        let (fs, bytes, files, parser, p, child) = site;
+        render::flow::emitted(p, fs, bytes, files, parser.row, 28);
+        ordinary_guard_statement(p, fs, bytes, files, parser.row, 28);
+        render::entry_step(child, fs, bytes, files, parser.width, h.stack@, h.fuel as usize, 0);
+    }
+    h.take()
+}
+
 // Measure the original lookup's first branch on the active child receiver.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_lookup_first_branch_read(

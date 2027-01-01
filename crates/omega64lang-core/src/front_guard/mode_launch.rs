@@ -13866,6 +13866,110 @@ pub(crate) proof fn ordinary_row_name_guard_code(fs: Seq<Function>, row: usize, 
     crate::procedure::next_depth(fs, PRIMITIVES@, neg as int, 2, false, 2, 1);
 }
 
+// Decode the original width call and its saved continuation.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_row_width_code(
+    fs: Seq<Function>, bytes: Seq<u8>, parser: Parser,
+)
+    requires parser_code(fs, bytes, parser), valid_program(fs, PRIMITIVES@),
+        fs[parser.row as int].code@.len() <= usize::MAX,
+    ensures ({
+        let row = parser.row;
+        let width = parser.width;
+        let code = fs[row as int].code@;
+        &&& width < row < fs.len()
+        &&& fs[width as int].args == 1 && fs[width as int].slots == 1
+        &&& 29 < code.len() <= usize::MAX
+        &&& code[27].kind == Kind::Local(Local::Get(6)) && code[27].depth == 0
+        &&& code[28].kind == Kind::Call(width) && code[28].depth == 1
+        &&& code[29].kind == Kind::Local(Local::Set(7)) && code[29].depth == 1
+    }),
+{
+    row_code::parser_facts(fs, bytes, parser);
+    let row = parser.row;
+    let code = fs[row as int].code@;
+    assert(crate::procedure::valid_function(fs, PRIMITIVES@, row as int));
+    assert(code[21].kind == Kind::If(27));
+    crate::procedure::next_depth(fs, PRIMITIVES@, row as int, 21, false, 1, 0);
+    crate::procedure::next_depth(fs, PRIMITIVES@, row as int, 27, false, 0, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, row as int, 28, false, 1, 1);
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_row_width_call_path(
+    fs: Seq<Function>, bytes: Seq<u8>, parser: Parser,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, fuel: usize, operation: u64,
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires parser_code(fs, bytes, parser), valid_program(fs, PRIMITIVES@),
+        fs[parser.row as int].code@.len() <= usize::MAX,
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
+        mode_zero_parse_prefix(fs, bytes, w, path),
+        ({
+            let a = w.last();
+            &&& a.id == parser.row && a.vm.frame.pc == 27 && a.vm.frame.base == 0
+            &&& 1 <= a.vm.frame.depth <= 4 && a.vm.stack.len() == 0
+            &&& a.slots.len() == 24 && a.slots[6].value == operation
+            &&& a.vm.fuel == fuel+2
+        }),
+    ensures ({
+        let (turns, answers, extended) = out;
+        let a = w.last();
+        let saved = turns[w.len() as int];
+        let b = turns.last();
+        &&& turns.len() == w.len()+2 && answers.len()+1 == turns.len()
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
+        &&& extended.start == path.start && extended.budget == path.budget
+        &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
+        &&& extended.v.take(path.v.len() as int) == path.v
+        &&& extended.seg.take(path.seg.len() as int) == path.seg
+        &&& saved.id == parser.row && saved.vm.frame.pc == 28
+        &&& saved.slots == a.slots && saved.vm.stack == seq![a.slots[6]]
+        &&& b.id == parser.width && b.vm.frame.pc == 0 && b.vm.frame.base == 0
+        &&& b.vm.frame.depth == a.vm.frame.depth+1
+        &&& b.vm.stack.len() == 0 && b.vm.fuel == fuel && b.slots == seq![a.slots[6]]
+        &&& b.callers == a.callers.push(Waiting { id: parser.row, vm: saved.vm, slots: a.slots })
+        &&& b.heap == a.heap && b.files == a.files && b.segment == a.segment
+        &&& extended.v[w.len() as int].call(fs, extended.v.last())
+        &&& extended.v.last().heaps == path.v.last().heaps && extended.seg.last() == path.seg.last()
+    }),
+{
+    ordinary_row_width_code(fs, bytes, parser);
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    let a = w.last();
+    let heaps = path.v.last().heaps;
+    let (pushed, _) = ordinary_launch_tail_get(fs, bytes, a, heaps, 6, (fuel+1) as usize);
+    assert(values(pushed.vm.stack) =~= seq![operation]);
+    assert(crate::procedure_render::entry_slots(fs[parser.width as int],
+        values(pushed.vm.stack), 1) =~= seq![operation]);
+    let (b, _) = ordinary_launch_tail_call(fs, bytes, pushed, heaps, parser.width, fuel, seq![operation]);
+    assert(b.slots =~= seq![a.slots[6]]);
+    assert(projected_parse_kind(fs, bytes, a));
+    assert(projected_parse_kind(fs, bytes, pushed));
+    assert(projected_buffer_growth(Kind::Local(Local::Get(6)), a.vm.stack) == 0);
+    assert(projected_buffer_growth(Kind::Call(parser.width), pushed.vm.stack) == 0);
+    let visit = seq![a, pushed, b];
+    assert(mode_turn(fs, bytes, visit[0], visit[1], moved()));
+    assert(mode_turn(fs, bytes, visit[1], visit[2], moved()));
+    let (turns, answers, extended) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
+    let j = w.len() as int;
+    let v = extended.v;
+    assert(turns[j] == pushed && turns[j+1] == b && turns.last() == b);
+    ordinary_line_project_record_at(fs, bytes, turns, extended, j);
+    ordinary_line_project_record_at(fs, bytes, turns, extended, j+1);
+    reveal(mode_zero_parse_prefix);
+    assert(v[j-1] == path.v.last() && v[j+1] == v.last());
+    RowTrace::launch_vm_step(fs, bytes, v, j-1);
+    RowTrace::launch_vm_step(fs, bytes, v, j);
+    ordinary_parse_guard_heap_step(fs, bytes, v[j-1], v[j]);
+    ordinary_parse_guard_heap_step(fs, bytes, v[j], v[j+1]);
+    assert(v[j].call(fs, v.last()));
+    assert(v.last().heaps == path.v.last().heaps && extended.seg.last() == path.seg.last());
+    (turns, answers, extended)
+}
+
 #[verifier::spinoff_prover]
 pub(crate) proof fn ordinary_row_name_guard_path(
     fs: Seq<Function>, bytes: Seq<u8>, row: usize, neg: usize,

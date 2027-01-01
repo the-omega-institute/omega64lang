@@ -2704,7 +2704,10 @@ where
                     Ghost(files), Ghost(initial), Ghost(sites), Ghost(native_read_bytes(source)), Ghost(parser));
                 NativeOrdinaryFirstVisit::UnknownTerminal(terminal)
             } else {
-                NativeOrdinaryFirstVisit::Operation(operation)
+                let width = ordinary_native_width_enter(h, operation, compiler,
+                    Ghost(program@), Ghost(files), Ghost(initial), Ghost(sites),
+                    Ghost(native_read_bytes(source)), Ghost(parser));
+                NativeOrdinaryFirstVisit::WidthEntry(width)
             }
         },
         other => other,
@@ -11093,6 +11096,7 @@ enum NativeOrdinaryFirstVisit {
     Lf(NativeOrdinaryFirstLf),
     NoFields(NativeOrdinaryNoFields),
     Operation(NativeOrdinaryFirstOperation),
+    WidthEntry(NativeOrdinaryWidthEntry),
     UnknownArguments(NativeOrdinaryUnknownPrefix),
     UnknownCall(NativeOrdinaryUnknownCall),
     UnknownTerminal(NativeOrdinaryUnknownTerminal),
@@ -11106,6 +11110,9 @@ type NativeOrdinaryNoFields = (crate::scalar_closure::ReplaySegment, bool, Repla
 
 type NativeOrdinaryFirstOperation = (crate::scalar_closure::ReplaySegment, u64, u64, ReplayWord,
     Option<(u64, bool)>, ReplayWord, Ghost<(OrdinaryLineTrace, render::Positions)>);
+
+type NativeOrdinaryWidthEntry = (crate::scalar_closure::ReplaySegment, ReplayWord,
+    Ghost<(OrdinaryLineTrace, OrdinaryLineTrace, render::Positions)>);
 
 spec fn ordinary_index_cells(fs: Seq<procedure::Function>, bytes: Seq<u8>, parse: usize) -> Seq<u64> {
     let payload = crate::front_guard::lookup_index_payload(fs, bytes, parse);
@@ -11262,6 +11269,35 @@ spec fn ordinary_native_first_visit(
             &&& o.last().told == crate::front_guard::Answer::Failed(expansion::lit(handle))
             &&& forall |next: RowPoint| !(#[trigger] actual.vm_step(fs, bytes, next))
         },
+        NativeOrdinaryFirstVisit::WidthEntry((segment, operation, view)) => {
+            let (origin, next, child) = view@;
+            let (w, o, path) = next;
+            let a = origin.0.last();
+            let saved = w[origin.0.len() as int];
+            let b = w.last();
+            &&& 1 <= operation.value <= 33 && expansion::sourced(&segment, operation)
+            &&& origin.2.start == root && path.start == root && path.budget == 500_000_000
+            &&& ordinary_line_extends(origin, next)
+            &&& w.len() == origin.0.len()+2 && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, bytes, w, path)
+            &&& a.id == sites.row && a.vm.frame.pc == 27 && a.slots[6] == operation
+            &&& saved.slots == a.slots && saved.vm.frame.pc == 28 && saved.vm.stack == seq![operation]
+            &&& fs[sites.row as int].code@[28].kind == Kind::Call(b.id)
+            &&& fs[sites.row as int].code@[29].kind == Kind::Local(crate::control::Local::Set(7))
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: 0, base: 0, depth: 5 })
+            &&& b.vm.stack.len() == 0 && b.slots == seq![operation]
+            &&& b.callers == a.callers.push(crate::front_guard::Waiting {
+                id: sites.row, vm: saved.vm, slots: a.slots })
+            &&& b.vm.fuel == h.fuel && b.vm.fuel+2 == a.vm.fuel
+            &&& child.located(fs, bytes, b.id, files) && child.at[0].live
+            &&& path.v[origin.0.len() as int].call(fs, path.v.last())
+            &&& path.v.last().heaps == origin.2.v.last().heaps
+            &&& b.heap == a.heap && b.files == a.files && b.segment == segment && segment.shaped()
+            &&& path.seg.last() == segment
+            &&& b.heap.words() == h.heap@ && b.heap.free() == h.memory
+            &&& h.mode == 0 && h.table == 0 && h.fault == 0 && h.stack@.len() == 0
+        },
         NativeOrdinaryFirstVisit::Operation((segment, field, length, operation, comparison, counted, view)) => {
             let ((w, o, path), row_at) = view@;
             let a = w.last();
@@ -11291,8 +11327,9 @@ spec fn ordinary_native_first_visit(
                 + ticks == 499999768
             &&& a.id == sites.row && a.vm.frame.pc == next_pc && row_at.at[next_pc as int].live
             &&& a.slots[4] == counted && a.slots[6] == operation && a.vm.stack.len() == 0
+            &&& a.vm.frame.base == 0 && a.vm.frame.depth == 4 && a.slots.len() == 24
+            &&& h.fuel >= 439181239
             &&& (operation.value == 0 ==> ({
-                &&& a.vm.frame.base == 0 && a.vm.frame.depth == 4 && a.slots.len() == 24
                 &&& a.heap.balanced() && a.heap.size() <= 50
                 &&& path.v.last().heaps.last().used()+36 <= crate::mode_transfer::quota()
                 &&& h.memory >= 288 && h.fuel >= 17
@@ -11444,6 +11481,10 @@ fn ordinary_first_scanned_operation(
         let last = resumed.0.last();
         assert(last.heap.words() == h.heap@ && last.heap.free() == h.memory);
         assert(last.slots[4] == counted);
+        let limit = crate::front_guard::line_limit(input, 0);
+        crate::front_guard::FieldTrace::ordinary_remaining_nonnegative(input, 0, limit, 0);
+        assert(ordinary_line_fields_cost(input, expansion::lit(0)) <= 30*limit+31);
+        assert(h.fuel >= 439181239);
         if length >= 2 {
             let indexed = if comparison.is_none() { resumed.0[resumed.0.len()-11] } else {
                 resumed.0[resumed.0.len()-(if comparison.unwrap().1 { 19nat } else { 20nat })]
@@ -11461,6 +11502,38 @@ fn ordinary_first_scanned_operation(
     }
     Ok(NativeOrdinaryFirstVisit::Operation((
         segment, field, length, operation, comparison, counted, Ghost((resumed, row_at)))))
+}
+
+// Enter width on the accepted row's original receiver.
+#[verifier::spinoff_prover]
+fn ordinary_native_width_enter(
+    h: &mut H, visit: NativeOrdinaryFirstOperation, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(root): Ghost<crate::procedure::ReplayStart>, Ghost(sites): Ghost<OrdinaryParseSites>,
+    Ghost(input): Ghost<Seq<u8>>, Ghost(parser): Ghost<crate::front_guard::Parser>,
+) -> (out: NativeOrdinaryWidthEntry)
+    requires sites.row == parser.row,
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        crate::front_guard::parser_code(fs, compiler@, parser),
+        fs[parser.row as int].code@.len() <= usize::MAX,
+        render::indexed(fs, compiler@, files),
+        ordinary_native_first_visit(fs, compiler@, files, root, sites, input, old(h),
+            NativeOrdinaryFirstVisit::Operation(visit)),
+        visit.3.value != 0,
+    ensures ordinary_native_first_visit(fs, compiler@, files, root, sites, input, final(h),
+        NativeOrdinaryFirstVisit::WidthEntry(out)),
+{
+    reveal(ordinary_native_first_visit);
+    let (segment, _, _, operation, _, _, Ghost(observed)) = visit;
+    let ghost (origin, parent) = observed;
+    proof {
+        crate::front_guard::ordinary_row_width_code(fs, compiler@, parser);
+        assert(render::has_positions(fs, compiler@, files, parser.width));
+    }
+    let ghost child = choose |p: render::Positions| #[trigger] p.located(fs, compiler@, parser.width, files);
+    let (_, Ghost(next)) = ordinary_row_width_call_model(h, &segment, operation, compiler,
+        Ghost(fs), Ghost(files), Ghost(parser), Ghost(parent), Ghost(child), Ghost(origin));
+    (segment, operation, Ghost((origin, next, child)))
 }
 
 // The admitted empty source reaches the original terminal on its own receiver.
@@ -13571,6 +13644,69 @@ fn ordinary_row_finish_lookup(
         Ghost(fs), Ghost(files), Ghost(row), Ghost(neg), Ghost(p), Ghost(reloaded))?;
     proof { ordinary_line_chain(trace, reloaded, tested); }
     Ok(Ghost(tested))
+}
+
+// Carry the accepted operation's original word into the same width call.
+#[verifier::spinoff_prover]
+fn ordinary_row_width_call_model(
+    h: &mut H, segment: &crate::scalar_closure::ReplaySegment, operation: ReplayWord, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(parser): Ghost<crate::front_guard::Parser>,
+    Ghost(p): Ghost<render::Positions>, Ghost(child): Ghost<render::Positions>, Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: (u64, Ghost<OrdinaryLineTrace>))
+    requires crate::front_guard::parser_code(fs, compiler@, parser), procedure::valid_program(fs, procedure::PRIMITIVES@),
+        fs[parser.row as int].code@.len() <= usize::MAX,
+        p.located(fs, compiler@, parser.row, files) && p.at[27].live,
+        child.located(fs, compiler@, parser.width, files),
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == parser.row && a.vm.frame.pc == 27 && a.vm.frame.base == 0
+            &&& 1 <= a.vm.frame.depth <= 4 && a.slots.len() == 24 && a.slots[6] == operation
+            &&& a.vm.stack.len() == 0 && a.segment == *segment && a.vm.fuel == old(h).fuel
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+        }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@.len() == 0 && 2 <= old(h).fuel <= usize::MAX,
+    ensures old(h).env(final(h)) && final(h).heap == old(h).heap,
+        final(h).fault == 0 && final(h).stack@.len() == 0 && final(h).fuel+2 == old(h).fuel,
+        out.0 == operation.value && child.at[0].live,
+        ({
+            let (w, o, path) = out.1@;
+            let a = trace.0.last();
+            let saved = w[trace.0.len() as int];
+            let b = w.last();
+            &&& ordinary_line_extends(trace, out.1@)
+            &&& w.len() == trace.0.len()+2 && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& b.id == parser.width && b.vm.frame.pc == 0 && b.vm.frame.base == 0
+            &&& b.vm.frame.depth == a.vm.frame.depth+1
+            &&& b.vm.fuel == final(h).fuel && b.vm.stack.len() == 0 && b.slots == seq![operation]
+            &&& saved.vm.frame.pc == 28 && saved.vm.stack == seq![operation] && saved.slots == a.slots
+            &&& b.callers == a.callers.push(crate::front_guard::Waiting {
+                id: parser.row, vm: saved.vm, slots: a.slots })
+            &&& path.v[trace.0.len() as int].call(fs, path.v.last())
+            &&& b.heap == a.heap && b.files == a.files && b.segment == *segment
+            &&& path.v.last().heaps == trace.2.v.last().heaps && path.seg.last() == *segment
+        }),
+{
+    let value = binary::ordinary_row_width_call_read(h, operation.value,
+        Ghost((fs, compiler@, files, parser, p, child)));
+    let ghost (w, o, path) = trace;
+    let ghost next = crate::front_guard::ordinary_row_width_call_path(
+        fs, compiler@, parser, w, o, path, h.fuel as usize, value);
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+        let (turns, answers, extended) = next;
+        assert(path.seg.last() == w.last().segment && extended.seg.last() == *segment);
+        assert(ordinary_line_extends(trace, next));
+        assert(turns.len() == answers.len()+1 && extended.v.len() == turns.len());
+    }
+    (value, Ghost(next))
 }
 
 // Finish a short lookup and use its original zero as the parent's condition.
