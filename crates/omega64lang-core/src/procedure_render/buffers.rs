@@ -11676,6 +11676,7 @@ fn ordinary_lookup_index_read_model(
             let (candidate, receipt) = out;
             let (turns, answers, path) = receipt@;
             let a = trace.0.last();
+            let j = trace.0.len() as int - 1;
             let b = turns.last();
             &&& candidate == old(h).heap@[table as int]@[slot.value as int]
             &&& ordinary_line_extends(trace, receipt@)
@@ -11688,9 +11689,9 @@ fn ordinary_lookup_index_read_model(
             &&& b.vm.stack == seq![expansion::lit(candidate)] && b.vm.fuel == final(h).fuel
             &&& path.v.last().heaps == trace.2.v.last().heaps.push(trace.2.v.last().heaps.last())
             &&& path.seg.last() == *segment && expansion::sourced(segment, slot)
-            &&& turns[trace.0.len()].vm.stack == seq![a.slots[1]]
-            &&& turns[trace.0.len()+1].vm.stack == seq![a.slots[1], slot]
-            &&& path.v[trace.0.len()+1].active.vm.stack == seq![a.slots[1], slot]
+            &&& turns[j+1].vm.stack == seq![a.slots[1]]
+            &&& turns[j+2].vm.stack == seq![a.slots[1], slot]
+            &&& path.v[j+2].active.vm.stack == seq![a.slots[1], slot]
         }),
 {
     let ghost (w, o, path) = trace;
