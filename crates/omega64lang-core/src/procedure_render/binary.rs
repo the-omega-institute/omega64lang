@@ -1566,7 +1566,7 @@ pub(super) fn ordinary_parse_guard_len(
 
 // Execute the emitted not once and leave its result above the caller's prefix.
 #[verifier::spinoff_prover]
-fn ordinary_not_read(
+pub(super) fn ordinary_not_read(
     h: &mut H,
     Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions)>,
     Ghost(call): Ghost<usize>,
@@ -1674,6 +1674,86 @@ pub(super) fn ordinary_not_if_read(
         assert(eq.stack@ =~= seq![(word == 0) as u64]);
     }
     (branch, Ghost(states))
+}
+
+// Stop each comparison at its result so the caller can record before continuing.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_width_between_compare_read(
+    h: &mut H, words: &[u64; 3], low: bool,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, crate::front_guard::Parser, Positions)>,
+) -> (out: Ghost<(H, H, H)>)
+    requires ({
+        let (fs, bytes, files, parser, p) = site;
+        &&& crate::front_guard::parser_code(fs, bytes, parser) && procedure::valid_program(fs, PRIMITIVES@)
+        &&& p.located(fs, bytes, parser.between, files) && p.at[if low { 0int } else { 4int }].live
+    }),
+        old(h).fault == 0 && old(h).fuel >= 6 && old(h).stack@.len() <= 16382,
+    ensures ({
+        let (a, b, end) = out@;
+        let lhs = if low { words@[0] } else { words@[2] };
+        let rhs = if low { words@[1] } else { words@[0] };
+        let before = old(h).stack@;
+        &&& a.stack@ == before.push(lhs) && a.fuel+1 == old(h).fuel
+        &&& b.stack@ == before.push(lhs).push(rhs) && b.fuel+2 == old(h).fuel
+        &&& end == *final(h) && final(h).fuel+6 == old(h).fuel
+        &&& final(h).stack@ == before.push((lhs < rhs) as u64)
+        &&& site.4.at[if low { 3int } else { 7int }].live
+        &&& final(h).fault == 0 && final(h).heap@ == old(h).heap@ && old(h).env(final(h))
+    }),
+{
+    let ghost (fs, bytes, files, parser, p) = site;
+    let ghost j = if low { 0int } else { 4int };
+    proof {
+        crate::front_guard::ordinary_width_between_code(fs, bytes, parser);
+        let id = parser.between;
+        render::flow::follow(p, fs, bytes, files, id, j, j+1);
+        render::flow::follow(p, fs, bytes, files, id, j+1, j+2);
+        render::flow::follow(p, fs, bytes, files, id, j+2, j+3);
+        assert forall |pc: int| j <= pc < j+3 implies #[trigger] p.emit[pc] by {
+            assert(pc == j || pc == j+1 || pc == j+2);
+            render::flow::emitted(p, fs, bytes, files, id, pc);
+            ordinary_guard_statement(p, fs, bytes, files, id, pc);
+        }
+    }
+    let (lhs, rhs) = if low { (words[0], words[1]) } else { (words[2], words[0]) };
+    let _ = h.p(lhs);
+    let ghost a = *h;
+    let _ = h.p(rhs);
+    let ghost b = *h;
+    let _ = h.op(11);
+    proof { assert(h.stack@ =~= old(h).stack@.push((lhs < rhs) as u64)); }
+    Ghost((a, b, *h))
+}
+
+// Execute the final And and leave its result for the original Finish.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_width_between_and_read(
+    h: &mut H,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, crate::front_guard::Parser, Positions)>,
+)
+    requires ({
+        let (fs, bytes, files, parser, p) = site;
+        &&& crate::front_guard::parser_code(fs, bytes, parser) && procedure::valid_program(fs, PRIMITIVES@)
+        &&& p.located(fs, bytes, parser.between, files) && p.at[8].live
+    }),
+        old(h).fault == 0 && old(h).fuel >= 4 && 2 <= old(h).stack@.len() <= 16384,
+    ensures ({
+        let before = old(h).stack@;
+        let base = before.len()-2;
+        &&& final(h).stack@ == before.take(base).push(before[base] & before.last())
+        &&& final(h).fuel+4 == old(h).fuel && final(h).fault == 0
+        &&& final(h).heap@ == old(h).heap@ && old(h).env(final(h))
+        &&& site.4.at[9].live
+    }),
+{
+    proof {
+        let (fs, bytes, files, parser, p) = site;
+        crate::front_guard::ordinary_width_between_code(fs, bytes, parser);
+        render::flow::follow(p, fs, bytes, files, parser.between, 8, 9);
+        render::flow::emitted(p, fs, bytes, files, parser.between, 8);
+        ordinary_guard_statement(p, fs, bytes, files, parser.between, 8);
+    }
+    let _ = h.op(7);
 }
 
 // Bind the loop guard to the real less-than, not call, and take.

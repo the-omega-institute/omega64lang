@@ -88718,6 +88718,8 @@ pub(crate) use mode_launch::{
     ordinary_message_append_path, ordinary_message_body_range, ordinary_message_text_path,
     ordinary_message_get_path, ordinary_message_resume_path, ordinary_message_fail_path,
     ordinary_row_width_code, ordinary_row_width_call_path,
+    ordinary_width_between_code, ordinary_width_between_compare_path, ordinary_width_between_not_path,
+    ordinary_width_between_and_path,
     ordinary_lookup_long_first_code, ordinary_lookup_long_first_start,
     ordinary_lookup_long_first_measured, ordinary_lookup_long_first_path,
     ordinary_lookup_slot_prefix_code, ordinary_lookup_slot_prefix_start,

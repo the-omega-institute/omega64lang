@@ -13709,6 +13709,300 @@ fn ordinary_row_width_call_model(
     (value, Ghost(next))
 }
 
+// Keep the actual comparison receipt in the current segment before entering not.
+#[verifier::spinoff_prover]
+fn ordinary_width_between_compare_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, arguments: &[ReplayWord; 3],
+    low: bool, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(parser): Ghost<crate::front_guard::Parser>, Ghost(p): Ghost<render::Positions>,
+    Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<(ReplayWord, Ghost<OrdinaryLineTrace>), crate::scalar_closure::SealFault>)
+    requires crate::front_guard::parser_code(fs, compiler@, parser), procedure::valid_program(fs, procedure::PRIMITIVES@),
+        p.located(fs, compiler@, parser.between, files) && p.at[if low { 0int } else { 4int }].live,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == parser.between && a.vm.frame.pc == (if low { 0usize } else { 4usize })
+            &&& a.vm.stack.len() == a.vm.frame.base + (if low { 0int } else { 1int })
+            &&& a.vm.stack.len() <= 16382 && a.slots == arguments@
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.vm.fuel == old(h).fuel && values(a.vm.stack) == old(h).stack@
+            &&& a.segment == *old(segment) && a.segment.shaped()
+        }),
+        old(h).fault == 0 && old(h).fuel >= 6,
+    ensures final(h).fuel+6 == old(h).fuel && final(h).fault == 0,
+        final(h).heap@ == old(h).heap@ && old(h).env(final(h)) && final(segment).shaped(),
+        out.is_ok() ==> ({
+            let (word, view) = out.unwrap();
+            let (turns, answers, path) = view@;
+            let a = trace.0.last();
+            let b = turns.last();
+            &&& ordinary_line_extends(trace, view@)
+            &&& turns.len() == trace.0.len()+3 && turns.len() == answers.len()+1 && path.v.len() == turns.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, path)
+            &&& b.id == a.id && b.vm.frame == (crate::control::ReplayFrame { pc: (a.vm.frame.pc+3) as usize, ..a.vm.frame })
+            &&& b.vm.stack == a.vm.stack.push(word) && b.vm.fuel == final(h).fuel
+            &&& values(b.vm.stack) == final(h).stack@ && expansion::sourced(final(segment), word)
+            &&& word.value == if low { (arguments@[0].value < arguments@[1].value) as u64 }
+                else { (arguments@[2].value < arguments@[0].value) as u64 }
+            &&& p.at[if low { 3int } else { 7int }].live
+            &&& b.heap == a.heap && b.callers == a.callers && b.slots == a.slots && b.files == a.files
+            &&& b.segment == *final(segment) && path.seg.last() == *final(segment)
+            &&& path.v.last().heaps == trace.2.v.last().heaps
+        }),
+{
+    let raw = [arguments[0].value, arguments[1].value, arguments[2].value];
+    let Ghost(states) = binary::ordinary_width_between_compare_read(
+        h, &raw, low, Ghost((fs, compiler@, files, parser, p)));
+    let ghost (a, b, end) = states;
+    let (left, right) = if low { (arguments[0], arguments[1]) } else { (arguments[2], arguments[0]) };
+    let (seal, written) = segment.expand(expansion::Expansion::Numeric(11, left, right))?;
+    let written = written.unwrap();
+    let ghost (w, o, path) = trace;
+    let ghost steps = seq![(a.stack@, a.fuel), (b.stack@, b.fuel), (end.stack@, end.fuel)];
+    let ghost next = crate::front_guard::ordinary_width_between_compare_path(
+        fs, compiler@, parser, low, w, o, path, steps, *segment, (seal, written));
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+        assert(ordinary_line_extends(trace, next));
+        assert(expansion::sourced(segment, written.0));
+        assert(written.0.value == (left.value < right.value) as u64);
+        assert(values(next.0.last().vm.stack) =~= h.stack@);
+    }
+    Ok((written.0, Ghost(next)))
+}
+
+// Use the recorded comparison as not's argument without losing either prefix.
+#[verifier::spinoff_prover]
+fn ordinary_width_between_not_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, flag: ReplayWord,
+    low: bool, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(parser): Ghost<crate::front_guard::Parser>, Ghost(p): Ghost<render::Positions>,
+    Ghost(child): Ghost<render::Positions>, Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<(ReplayWord, Ghost<OrdinaryLineTrace>), crate::scalar_closure::SealFault>)
+    requires crate::front_guard::parser_code(fs, compiler@, parser), procedure::valid_program(fs, procedure::PRIMITIVES@),
+        p.located(fs, compiler@, parser.between, files) && p.at[if low { 3int } else { 7int }].live,
+        child.located(fs, compiler@, parser.neg, files) && child.at[0].live,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == parser.between && a.vm.frame.pc == (if low { 3usize } else { 7usize })
+            &&& a.vm.frame.depth == 6 && a.vm.frame.base <= 1
+            &&& a.vm.stack.len() == a.vm.frame.base + (if low { 1int } else { 2int })
+            &&& a.vm.stack.last() == flag
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.vm.fuel == old(h).fuel && values(a.vm.stack) == old(h).stack@
+            &&& a.segment == *old(segment) && a.segment.shaped()
+        }),
+        old(h).fault == 0 && old(h).fuel >= 7,
+    ensures final(h).fuel+7 == old(h).fuel && final(h).fault == 0,
+        final(h).heap@ == old(h).heap@ && old(h).env(final(h)) && final(segment).shaped(),
+        out.is_ok() ==> ({
+            let (word, view) = out.unwrap();
+            let (turns, answers, path) = view@;
+            let a = trace.0.last();
+            let b = turns.last();
+            &&& ordinary_line_extends(trace, view@)
+            &&& turns.len() == trace.0.len()+5 && turns.len() == answers.len()+1 && path.v.len() == turns.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, path)
+            &&& b.id == a.id && b.vm.frame == (crate::control::ReplayFrame { pc: (a.vm.frame.pc+1) as usize, ..a.vm.frame })
+            &&& b.vm.stack == a.vm.stack.drop_last().push(word) && b.vm.fuel == final(h).fuel
+            &&& values(b.vm.stack) == final(h).stack@ && expansion::sourced(final(segment), word)
+            &&& word.value == (flag.value == 0) as u64
+            &&& p.at[if low { 4int } else { 8int }].live
+            &&& b.heap == a.heap && b.callers == a.callers && b.slots == a.slots && b.files == a.files
+            &&& b.segment == *final(segment) && path.seg.last() == *final(segment)
+            &&& path.v.last().heaps == trace.2.v.last().heaps
+        }),
+{
+    let ghost call = if low { 3usize } else { 7usize };
+    proof {
+        crate::front_guard::ordinary_width_between_code(fs, compiler@, parser);
+        render::flow::follow(p, fs, compiler@, files, parser.between, call as int, call as int+1);
+    }
+    let Ghost(states) = binary::ordinary_not_read(
+        h, Ghost((fs, compiler@, files, parser.between, parser.neg, p, child)), Ghost(call));
+    let ghost (entered, read, zero, eq) = states;
+    let (seal, written) = segment.expand(expansion::Expansion::Numeric(10, flag, crate::control::literal(0)))?;
+    let written = written.unwrap();
+    let ghost (w, o, path) = trace;
+    let ghost steps = seq![(entered.stack@, entered.fuel), (read.stack@, read.fuel),
+        (zero.stack@, zero.fuel), (eq.stack@, eq.fuel)];
+    proof {
+        let before = w.last().vm.stack;
+        assert(old(h).stack@.drop_last() =~= values(before).take(before.len()-1));
+        assert(old(h).stack@ =~= entered.stack@.push(flag.value));
+    }
+    let ghost next = crate::front_guard::ordinary_width_between_not_path(
+        fs, compiler@, parser, low, w, o, path, steps, *segment, (seal, written));
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+        assert(ordinary_line_extends(trace, next));
+        assert(expansion::sourced(segment, written.0));
+        assert(written.0.value == (flag.value == 0) as u64);
+        assert(values(next.0.last().vm.stack) =~= h.stack@);
+    }
+    Ok((written.0, Ghost(next)))
+}
+
+// Record the actual conjunction before the child reaches Finish.
+#[verifier::spinoff_prover]
+fn ordinary_width_between_and_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, left: ReplayWord, right: ReplayWord,
+    compiler: &[u8], Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(parser): Ghost<crate::front_guard::Parser>, Ghost(p): Ghost<render::Positions>,
+    Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<(ReplayWord, Ghost<OrdinaryLineTrace>), crate::scalar_closure::SealFault>)
+    requires crate::front_guard::parser_code(fs, compiler@, parser), procedure::valid_program(fs, procedure::PRIMITIVES@),
+        p.located(fs, compiler@, parser.between, files) && p.at[8].live,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            let base = a.vm.frame.base as int;
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == parser.between && a.vm.frame.pc == 8 && a.vm.frame.base <= 1
+            &&& a.vm.stack.len() == base+2 && a.vm.stack[base] == left && a.vm.stack[base+1] == right
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.vm.fuel == old(h).fuel && values(a.vm.stack) == old(h).stack@
+            &&& a.segment == *old(segment) && a.segment.shaped()
+        }),
+        old(h).fault == 0 && old(h).fuel >= 4,
+    ensures final(h).fuel+4 == old(h).fuel && final(h).fault == 0,
+        final(h).heap@ == old(h).heap@ && old(h).env(final(h)) && final(segment).shaped(),
+        out.is_ok() ==> ({
+            let (word, view) = out.unwrap();
+            let (turns, answers, path) = view@;
+            let a = trace.0.last();
+            let b = turns.last();
+            &&& ordinary_line_extends(trace, view@)
+            &&& turns.len() == trace.0.len()+1 && turns.len() == answers.len()+1 && path.v.len() == turns.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, path)
+            &&& b.id == a.id && b.vm.frame == (crate::control::ReplayFrame { pc: 9, ..a.vm.frame })
+            &&& b.vm.stack == a.vm.stack.take(a.vm.frame.base as int).push(word) && b.vm.fuel == final(h).fuel
+            &&& values(b.vm.stack) == final(h).stack@ && expansion::sourced(final(segment), word)
+            &&& word.value == (left.value & right.value) && p.at[9].live
+            &&& b.heap == a.heap && b.callers == a.callers && b.slots == a.slots && b.files == a.files
+            &&& b.segment == *final(segment) && path.seg.last() == *final(segment)
+            &&& path.v.last().heaps == trace.2.v.last().heaps
+        }),
+{
+    binary::ordinary_width_between_and_read(h, Ghost((fs, compiler@, files, parser, p)));
+    let (seal, written) = segment.expand(expansion::Expansion::Numeric(7, left, right))?;
+    let written = written.unwrap();
+    let ghost (w, o, path) = trace;
+    let ghost a = w.last();
+    proof {
+        assert(old(h).stack@.take(a.vm.frame.base as int) =~=
+            values(a.vm.stack.take(a.vm.frame.base as int)));
+        assert(written.0.value == (left.value & right.value));
+    }
+    let ghost next = crate::front_guard::ordinary_width_between_and_path(
+        fs, compiler@, parser, w, o, path, (h.stack@, h.fuel), *segment, (seal, written));
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+        assert(ordinary_line_extends(trace, next));
+        assert(expansion::sourced(segment, written.0));
+        assert(values(next.0.last().vm.stack) =~= h.stack@);
+    }
+    Ok((written.0, Ghost(next)))
+}
+
+// Run the original child body in the order in which its scalar receipts are written.
+#[verifier::spinoff_prover]
+fn ordinary_width_between_body(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, arguments: &[ReplayWord; 3],
+    compiler: &[u8], Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(parser): Ghost<crate::front_guard::Parser>, Ghost(p): Ghost<render::Positions>,
+    Ghost(child): Ghost<render::Positions>, Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<(ReplayWord, Ghost<OrdinaryLineTrace>), crate::scalar_closure::SealFault>)
+    requires crate::front_guard::parser_code(fs, compiler@, parser), procedure::valid_program(fs, procedure::PRIMITIVES@),
+        p.located(fs, compiler@, parser.between, files) && p.at[0].live,
+        child.located(fs, compiler@, parser.neg, files) && child.at[0].live,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == parser.between && a.vm.frame.pc == 0
+            &&& a.vm.frame.depth == 6 && a.vm.frame.base <= 1 && a.vm.stack.len() == a.vm.frame.base
+            &&& a.slots == arguments@
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.vm.fuel == old(h).fuel && values(a.vm.stack) == old(h).stack@
+            &&& a.segment == *old(segment) && a.segment.shaped()
+        }),
+        old(h).fault == 0 && old(h).fuel >= 30,
+    ensures final(h).fault == 0 && final(h).heap@ == old(h).heap@ && old(h).env(final(h)) && final(segment).shaped(),
+        out.is_err() ==> ({
+            let paid = old(h).fuel - final(h).fuel;
+            paid == 6 || paid == 13 || paid == 19 || paid == 26 || paid == 30
+        }),
+        out.is_ok() ==> ({
+            let (word, view) = out.unwrap();
+            let (turns, answers, path) = view@;
+            let a = trace.0.last();
+            let b = turns.last();
+            &&& ordinary_line_extends(trace, view@)
+            &&& turns.len() == trace.0.len()+17 && turns.len() == answers.len()+1 && path.v.len() == turns.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, path)
+            &&& b.id == a.id && b.vm.frame == (crate::control::ReplayFrame { pc: 9, ..a.vm.frame })
+            &&& b.vm.stack == a.vm.stack.push(word) && b.vm.fuel == final(h).fuel && final(h).fuel+30 == old(h).fuel
+            &&& values(b.vm.stack) == final(h).stack@ && expansion::sourced(final(segment), word)
+            &&& word.value == (arguments@[1].value <= arguments@[0].value &&
+                arguments@[0].value <= arguments@[2].value) as u64
+            &&& p.at[9].live
+            &&& b.heap == a.heap && b.callers == a.callers && b.slots == a.slots && b.files == a.files
+            &&& b.segment == *final(segment) && path.seg.last() == *final(segment)
+            &&& path.v.last().heaps == trace.2.v.last().heaps
+        }),
+{
+    let (less, Ghost(low_compared)) = ordinary_width_between_compare_model(h, segment, arguments, true, compiler,
+        Ghost(fs), Ghost(files), Ghost(parser), Ghost(p), Ghost(trace))?;
+    let (left, Ghost(low_checked)) = ordinary_width_between_not_model(h, segment, less, true, compiler,
+        Ghost(fs), Ghost(files), Ghost(parser), Ghost(p), Ghost(child), Ghost(low_compared))?;
+    let (greater, Ghost(high_compared)) = ordinary_width_between_compare_model(h, segment, arguments, false, compiler,
+        Ghost(fs), Ghost(files), Ghost(parser), Ghost(p), Ghost(low_checked))?;
+    let (right, Ghost(high_checked)) = ordinary_width_between_not_model(h, segment, greater, false, compiler,
+        Ghost(fs), Ghost(files), Ghost(parser), Ghost(p), Ghost(child), Ghost(high_compared))?;
+    proof {
+        assert(high_checked.0.last().vm.stack =~= trace.0.last().vm.stack.push(left).push(right));
+    }
+    let (word, Ghost(next)) = ordinary_width_between_and_model(h, segment, left, right, compiler,
+        Ghost(fs), Ghost(files), Ghost(parser), Ghost(p), Ghost(high_checked))?;
+    proof {
+        ordinary_line_chain(trace, low_compared, low_checked);
+        ordinary_line_chain(trace, low_checked, high_compared);
+        ordinary_line_chain(trace, high_compared, high_checked);
+        ordinary_line_chain(trace, high_checked, next);
+        assert(ordinary_line_extends(trace, next));
+        assert(next.0.last().vm.stack =~= trace.0.last().vm.stack.push(word));
+        assert(next.0.last().vm.frame == (crate::control::ReplayFrame { pc: 9, ..trace.0.last().vm.frame }));
+        let above_low = arguments@[1].value <= arguments@[0].value;
+        let below_high = arguments@[0].value <= arguments@[2].value;
+        let l = left.value;
+        let r = right.value;
+        assert(l == above_low as u64 && r == below_high as u64);
+        assert((l & r) == (above_low && below_high) as u64) by(bit_vector)
+            requires l == above_low as u64, r == below_high as u64;
+        assert(word.value == (above_low && below_high) as u64);
+    }
+    Ok((word, Ghost(next)))
+}
+
 // Finish a short lookup and use its original zero as the parent's condition.
 #[verifier::spinoff_prover]
 fn ordinary_operation_lookup_short_case(
