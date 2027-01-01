@@ -2402,6 +2402,29 @@ where
         && crate::audit_rules::native_entry_projected(encode_utf8(startup.1@), run.bytes@)
 }
 
+/// Identify the original constructor projection on the startup sections
+/// compared in this prefix.
+#[verifier::prophetic]
+#[verifier::opaque]
+pub open spec fn runtime_constructor_projected<E, P, F>(
+    prefix: Seq<u8>, run: RuntimeRun, project: P, make_run: F,
+) -> bool
+where
+    P: FnOnce() -> Result<(String, String), E>,
+    F: FnOnce(usize, &str, &str) -> Result<(usize, Vec<u8>), E>,
+{
+    exists |marks: Seq<RuntimeMark>, startup: (String, String), publication: &str, launch: &str| {
+        let publish_start = crate::audit_rules::runtime_method_boundary(prefix, marks, 14);
+        let launch_start = publish_start + encode_utf8(publication@).len();
+        &&& crate::audit_rules::checked_marks(prefix, marks) && marks.len() == 19
+        &&& #[trigger] project.ensures((), Ok(startup))
+        &&& publication@ == startup.0@ && launch@ == startup.1@
+        &&& 0 <= publish_start <= launch_start <= run.start <= prefix.len()
+        &&& prefix.subrange(publish_start, launch_start) == encode_utf8(publication@)
+        &&& prefix.subrange(launch_start, run.start as int) == encode_utf8(launch@)
+        &&& #[trigger] make_run.ensures((marks[18].line, publication, launch), Ok((run.line, run.bytes)))
+    }
+}
 
 // Use the renderer's first live instruction interval rather than a
 // second spelling of the generated Op27 line.
@@ -2585,21 +2608,17 @@ where
 #[verifier::spinoff_prover]
 proof fn audited_native_entry_witness<'a, E, A, P>(
     fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, split: usize, nodes: Seq<u8>,
-    budget: usize, root: ReplayStart, seal: Option<Seal>, approve: A, project: P,
+    budget: usize, root: ReplayStart, seal: Option<Seal>, run: RuntimeRun, approve: A, project: P,
 )
 where
     A: FnOnce(&'a [u8], (usize, usize), &[RuntimeMark]) -> Result<[String; 14], E>,
     P: FnOnce() -> Result<(String, String), E>,
     requires fs.len() <= usize::MAX, audited(fs, bytes, rust, split, nodes, budget, root, seal),
-        exists |run: RuntimeRun| #[trigger] runtime_prepared(rust.take(split as int), run, approve, project)
-            && run.start <= split && rust.subrange(run.start as int, split as int) == run.bytes@,
-    ensures exists |run: RuntimeRun| #[trigger] runtime_prepared(rust.take(split as int), run, approve, project)
-        && run.start <= split && rust.subrange(run.start as int, split as int) == run.bytes@
-        && audited_native_entry(fs, bytes, rust, split, nodes, root.id, run, approve, project)
-        && audited_native_load_sites(rust, split, run, approve, project),
+        runtime_prepared(rust.take(split as int), run, approve, project),
+        run.start <= split && rust.subrange(run.start as int, split as int) == run.bytes@,
+    ensures audited_native_entry(fs, bytes, rust, split, nodes, root.id, run, approve, project),
+        audited_native_load_sites(rust, split, run, approve, project),
 {
-    let run = choose |run: RuntimeRun| #[trigger] runtime_prepared(rust.take(split as int), run, approve, project)
-        && run.start <= split && rust.subrange(run.start as int, split as int) == run.bytes@;
     prove_audited_native_entry(fs, bytes, rust, split, nodes, budget, root, seal, run, approve, project);
     prove_audited_native_load_sites(fs, bytes, rust, split, nodes, root.id, run, approve, project);
 }
@@ -2866,10 +2885,13 @@ pub fn compare_runtime_run(prefix: &[u8], run: &RuntimeRun) -> Result<(), usize>
         forall |line: usize, publication: &str, launch: &str|
             #[trigger] make_run.requires((line, publication, launch)),
     ensures match out {
-        Ok(run) => exists |text: (String, String)| #[trigger] project.ensures((), Ok(text))
-            && prepared_runtime_sections(prefix@, run, marks@, methods@,
-                encode_utf8(text.0@), encode_utf8(text.1@))
-            && crate::audit_rules::native_entry_projected(encode_utf8(text.1@), run.bytes@),
+        Ok(run) => {
+            &&& exists |text: (String, String)| #[trigger] project.ensures((), Ok(text))
+                && prepared_runtime_sections(prefix@, run, marks@, methods@,
+                    encode_utf8(text.0@), encode_utf8(text.1@))
+                && crate::audit_rules::native_entry_projected(encode_utf8(text.1@), run.bytes@)
+            &&& runtime_constructor_projected(prefix@, run, project, make_run)
+        },
         Err(_) => true,
     },
 ))]
@@ -2904,7 +2926,9 @@ where
         Ok(start) => start,
         Err(error) => return Err(RuntimeSectionFault::Launch { publish, publication, launch, error }),
     };
-    let (line, bytes) = match make_run(marks[18].line, publication.as_str(), launch.as_str()) {
+    let publication_text = publication.as_str();
+    let launch_text = launch.as_str();
+    let (line, bytes) = match make_run(marks[18].line, publication_text, launch_text) {
         Ok(out) => out,
         Err(e) => return Err(RuntimeSectionFault::Projection(e)),
     };
@@ -2925,6 +2949,9 @@ where
         assert(crate::audit_rules::native_entry_shape(
             encode_utf8(launch@), run.bytes@, _entry.0 as int, _entry.1 as int));
         assert(crate::audit_rules::native_entry_projected(encode_utf8(launch@), run.bytes@));
+        assert(make_run.ensures((marks[18].line, publication_text, launch_text), Ok((line, run.bytes))));
+        reveal(runtime_constructor_projected);
+        assert(runtime_constructor_projected(prefix@, run, project, make_run));
     }
     Ok(run)
 }
@@ -2959,7 +2986,8 @@ pub enum RuntimePreparationFault<E> {
         forall |line: usize, publication: &str, launch: &str|
             #[trigger] make_run.requires((line, publication, launch)),
     ensures match out {
-        Ok(run) => runtime_prepared(prefix@, run, approve, project),
+        Ok(run) => runtime_prepared(prefix@, run, approve, project)
+            && runtime_constructor_projected(prefix@, run, project, make_run),
         Err(_) => true,
     },
 ))]
@@ -2998,6 +3026,34 @@ where
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures match out {
+        Ok((root, seal)) => audited(fs@, bytes@, rust@, split, nodes@, budget, root, seal),
+        Err(e) => {
+            &&& rejected(fs@, bytes@, rust@, split, nodes@, budget, e)
+            &&& if let AuditError::Files(saved) = &e {
+                bytes@.len() <= 524288 && budget == 500000000 ==>
+                    saved_replay_erasure(fs@, bytes@, rust@, split, nodes@, budget, saved.view())
+            } else { true }
+        },
+    },
+))]
+fn audit_before_runtime<O: ReplayObserver>(
+    fs: &[Function], bytes: &[u8], limit: usize, rust: &[u8], split: usize, nodes: &[u8],
+    budget: usize, observe: &mut O,
+) -> Result<(ReplayStart, Option<Seal>), AuditError> {
+    let out = audit(fs, bytes, limit, rust, split, nodes, budget, observe);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if bytes@.len() <= 524288 && budget == 500000000 {
+            if let Err(AuditError::Files(saved)) = &out {
+                prove_saved_replay_erasure(fs@, bytes@, rust@, split, nodes@, *saved);
+            }
+        }
+    }
+    out
+}
+
 /// Prepare the runtime and compare its final run on the core audit's split.
 /// A core rejection takes priority over any runtime discrepancy.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -3029,19 +3085,9 @@ pub fn audit_with_runtime<'a, O: ReplayObserver, E, C: FnOnce(&'a [u8]) -> Resul
     fs: &[Function], bytes: &[u8], limit: usize, rust: &'a [u8], split: usize, nodes: &[u8],
     budget: usize, observe: &mut O, check_runtime: C,
 ) -> Result<(ReplayStart, Option<Seal>), RuntimeAuditError<E>> {
-    let (root, seal) = match audit(fs, bytes, limit, rust, split, nodes, budget, observe) {
+    let (root, seal) = match audit_before_runtime(fs, bytes, limit, rust, split, nodes, budget, observe) {
         Ok(result) => result,
-        Err(e) => {
-            #[cfg(verus_keep_ghost)]
-            proof! {
-                if bytes@.len() <= 524288 && budget == 500000000 {
-                    if let AuditError::Files(saved) = &e {
-                        prove_saved_replay_erasure(fs@, bytes@, rust@, split, nodes@, *saved);
-                    }
-                }
-            }
-            return Err(RuntimeAuditError::Core(e));
-        },
+        Err(e) => return Err(RuntimeAuditError::Core(e)),
     };
     let prefix = &rust[..split];
     let checked = check_runtime(prefix);
@@ -3091,6 +3137,7 @@ pub fn audit_with_runtime<'a, O: ReplayObserver, E, C: FnOnce(&'a [u8]) -> Resul
             &&& split <= rust.len()
             &&& exists |run: RuntimeRun| #[trigger]
                 runtime_prepared(rust@.take(split as int), run, approve, project)
+                && runtime_constructor_projected(rust@.take(split as int), run, project, make_run)
                 && run.start <= split
                 && rust@.subrange(run.start as int, split as int) == run.bytes@
                 && audited_native_entry(fs@, bytes@, rust@, split, nodes@, root.id, run, approve, project)
@@ -3119,33 +3166,30 @@ where
     P: FnOnce() -> Result<(String, String), E> + Copy,
     F: FnOnce(usize, &str, &str) -> Result<(usize, Vec<u8>), E>,
 {
-    let check = move |prefix: &'a [u8]| {
-        #[cfg(verus_keep_ghost)]
-        vstd::prelude::ensures(|out: Result<RuntimeRun, RuntimePreparationFault<E>>| [match out {
-            Ok(run) => runtime_prepared(prefix.view(), run, approve, project),
-            Err(_) => true,
-        }]);
-        prepare_runtime(prefix, read_reference, approve, project, make_run)
+    let (root, seal) = match audit_before_runtime(fs, bytes, limit, rust, split, nodes, budget, observe) {
+        Ok(result) => result,
+        Err(e) => return Err(RuntimeAuditError::Core(e)),
     };
-    let out = audit_with_runtime(fs, bytes, limit, rust, split, nodes, budget, observe, check);
+    let prefix = &rust[..split];
+    let run = match prepare_runtime(prefix, read_reference, approve, project, make_run) {
+        Ok(run) => run,
+        Err(RuntimePreparationFault::Sections(RuntimeSectionFault::Run(run, first), _, _)) =>
+            return Err(RuntimeAuditError::Run(run, first)),
+        Err(e) => return Err(RuntimeAuditError::Runtime(e)),
+    };
+    if let Err(first) = compare_runtime_run(prefix, &run) {
+        return Err(RuntimeAuditError::Run(run, first));
+    }
     #[cfg(verus_keep_ghost)]
     vstd::prelude::proof! {
-        if let Ok((root, seal)) = &out {
-            let ghost prepared = |prefix: Seq<u8>, run: RuntimeRun|
-                runtime_prepared(prefix, run, approve, project);
-            assert forall |prefix: &'a [u8], run: RuntimeRun|
-                #[trigger] check.ensures((prefix,), Ok(run)) implies prepared(prefix@, run) by {
-            }
-            assert(runtime_checked_with(rust@, split, check, prepared));
-            assert(fs.len() <= usize::MAX);
-            audited_native_entry_witness(fs@, bytes@, rust@, split, nodes@, budget, *root, *seal, approve, project);
+        assert(prefix@ == rust@.take(split as int));
+        assert(rust@.subrange(run.start as int, split as int)
+            =~= prefix@.subrange(run.start as int, prefix.len() as int));
+        assert(fs.len() <= usize::MAX);
+        audited_native_entry_witness(fs@, bytes@, rust@, split, nodes@, budget, root, seal, run, approve, project);
+        if bytes@.len() <= 524288 && budget == 500000000 {
+            prove_audited_erasure(fs@, bytes@, rust@, split, nodes@, root, seal);
         }
     }
-    match out {
-        Err(RuntimeAuditError::Runtime(RuntimePreparationFault::Sections(
-            RuntimeSectionFault::Run(run, first), _, _,
-        ))) =>
-            Err(RuntimeAuditError::Run(run, first)),
-        other => other,
-    }
+    Ok((root, seal))
 }
