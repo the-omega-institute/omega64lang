@@ -3459,6 +3459,42 @@ pub(super) fn ordinary_row_first_field_read(
     (field, Ghost(steps))
 }
 
+// Save and reload the word returned by the original lookup call.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_row_name_result_read(
+    h: &mut H, Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+) -> (stored: Ghost<u64>)
+    requires ({
+        let (fs, bytes, files, row, p) = site;
+        &&& crate::front_guard::parse_write_code(fs, row) && crate::front_guard::lookup_body(fs, row)
+        &&& crate::front_guard::operation_site(fs[row as int].code@)
+        &&& procedure::valid_program(fs, PRIMITIVES@) && 20 < fs[row as int].code@.len() <= usize::MAX
+        &&& fs[row as int].code@[19].kind == Kind::Local(crate::control::Local::Get(6))
+        &&& p.located(fs, bytes, row, files) && p.at[18].live
+    }),
+    old(h).fault == 0 && old(h).stack@.len() == 1 && old(h).fuel >= 2,
+    ensures stored@+1 == old(h).fuel && final(h).fuel+1 == stored@,
+        final(h).stack@ == old(h).stack@ && final(h).fault == 0,
+        old(h).env(final(h)) && final(h).heap == old(h).heap && final(h).heap@ == old(h).heap@,
+        site.4.at[20].live,
+{
+    proof {
+        let (fs, bytes, files, row, p) = site;
+        crate::front_guard::ordinary_row_name_result_code(fs, row);
+        render::flow::follow(p, fs, bytes, files, row, 18, 19);
+        render::flow::follow(p, fs, bytes, files, row, 19, 20);
+        render::flow::emitted(p, fs, bytes, files, row, 18);
+        ordinary_guard_statement(p, fs, bytes, files, row, 18);
+        render::flow::emitted(p, fs, bytes, files, row, 19);
+        ordinary_guard_statement(p, fs, bytes, files, row, 19);
+    }
+    let word = h.take();
+    let ghost stored = h.fuel;
+    let _ = h.p(word);
+    assert(h.stack@ =~= old(h).stack@);
+    Ghost(stored)
+}
+
 // Consume the arguments at the original lookup entry on the same receiver.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_operation_call_enter(

@@ -12971,6 +12971,95 @@ pub(crate) proof fn ordinary_row_first_field_path(
     (turns, answers, extended)
 }
 
+// Use the original setter and reload before the lookup result is tested.
+pub(crate) proof fn ordinary_row_name_result_code(fs: Seq<Function>, row: usize)
+    requires parse_write_code(fs, row), lookup_body(fs, row), operation_site(fs[row as int].code@),
+        valid_program(fs, PRIMITIVES@), 20 < fs[row as int].code@.len() <= usize::MAX,
+        fs[row as int].code@[19].kind == Kind::Local(Local::Get(6)),
+    ensures ({
+        let c = fs[row as int].code@;
+        &&& row < fs.len() && fs[row as int].slots == 24
+        &&& c[18].kind == Kind::Local(Local::Set(6)) && c[18].depth == 1
+        &&& c[19].kind == Kind::Local(Local::Get(6)) && c[19].depth == 0
+    }),
+{
+    let lookup = ordinary_operation_call_site(fs, row);
+    ordinary_row_first_field_code(fs, row);
+    reveal(parse_write_code);
+    crate::procedure::next_depth(fs, PRIMITIVES@, row as int, 17, false, 3, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, row as int, 18, false, 1, 0);
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_row_name_result_path(
+    fs: Seq<Function>, bytes: Seq<u8>, row: usize,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, stored: usize, loaded: usize,
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires parse_write_code(fs, row), lookup_body(fs, row), operation_site(fs[row as int].code@),
+        valid_program(fs, PRIMITIVES@), 20 < fs[row as int].code@.len() <= usize::MAX,
+        fs[row as int].code@[19].kind == Kind::Local(Local::Get(6)),
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
+        mode_zero_parse_prefix(fs, bytes, w, path),
+        ({
+            let a = w.last();
+            &&& a.id == row && a.vm.frame.pc == 18 && a.vm.frame.base == 0
+            &&& a.vm.stack.len() == 1 && a.slots.len() == 24 && a.segment.shaped()
+            &&& stored+1 == a.vm.fuel && loaded+1 == stored
+        }),
+    ensures ({
+        let (turns, answers, extended) = out;
+        let a = w.last();
+        let b = turns.last();
+        &&& turns.len() == w.len()+2 && answers.len() == o.len()+2
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& extended.start == path.start && extended.budget == path.budget
+        &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
+        &&& extended.v.take(path.v.len() as int) == path.v
+        &&& extended.seg.take(path.seg.len() as int) == path.seg
+        &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& b == (ModeMachine { vm: b.vm, slots: a.slots.update(6, a.vm.stack.last()), ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 20, ..a.vm.frame })
+        &&& b.vm.stack == a.vm.stack && b.vm.fuel == loaded
+        &&& extended.v.last().heaps == path.v.last().heaps && extended.seg.last() == path.seg.last()
+    }),
+{
+    ordinary_row_name_result_code(fs, row);
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    let a = w.last();
+    let heaps = path.v.last().heaps;
+    let (saved, _) = ordinary_parse_init_store(fs, bytes, a, heaps, 6, stored);
+    assert(saved.vm.stack =~= Seq::<ReplayWord>::empty());
+    let (reloaded, _) = ordinary_launch_tail_get(fs, bytes, saved, heaps, 6, loaded);
+    assert(reloaded.vm.stack =~= a.vm.stack);
+    let visit = seq![a, saved, reloaded];
+    assert forall |i: int| 0 <= i < 2 implies #[trigger] mode_turn(fs, bytes, visit[i], visit[i+1], moved()) by {
+        assert(i == 0 || i == 1);
+    }
+    assert forall |i: int| 0 <= i < 2 implies (#[trigger] visit[i]).callers == visit[0].callers by {
+        assert(i == 0 || i == 1);
+    }
+    assert forall |i: int| 0 <= i < 2 implies ({
+        let p = #[trigger] visit[i];
+        &&& p.id < fs.len() && p.vm.frame.pc < fs[p.id as int].code@.len()
+        &&& projected_parse_kind(fs, bytes, p)
+        &&& projected_buffer_growth(fs[p.id as int].code@[p.vm.frame.pc as int].kind, p.vm.stack) == 0
+    }) by { assert(i == 0 || i == 1); }
+    let (turns, answers, extended) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
+    let j = w.len()-1;
+    let v = extended.v;
+    assert(v[j] == path.v.last() && turns.last() == reloaded);
+    reveal(mode_zero_parse_prefix);
+    ordinary_line_project_record_at(fs, bytes, turns, extended, j+1);
+    RowTrace::launch_vm_step(fs, bytes, v, j);
+    ordinary_parse_guard_heap_step(fs, bytes, v[j], v[j+1]);
+    RowTrace::launch_vm_step(fs, bytes, v, j+1);
+    ordinary_parse_guard_heap_step(fs, bytes, v[j+1], v[j+2]);
+    ordinary_line_project_record_at(fs, bytes, turns, extended, j+2);
+    (turns, answers, extended)
+}
+
 // Extend the original PC17 with the measured argument intake.
 #[verifier::spinoff_prover]
 pub(crate) proof fn ordinary_operation_call_path(
