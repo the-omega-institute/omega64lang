@@ -548,10 +548,10 @@ use super::*;
 
 impl H {
 verus! {
-spec fn input_frame(&self, end: &H) -> bool {
+pub(super) open spec fn input_frame(&self, end: &H) -> bool {
     self.same_aux(end) && end.mode == self.mode && end.bytes == self.bytes
 }
-spec fn read_result(&self, end: &H, dst: u64, failed: bool, data: Seq<u8>) -> bool {
+pub(super) open spec fn read_result(&self, end: &H, dst: u64, failed: bool, data: Seq<u8>) -> bool {
     let cost = 8 * data.len();
     &&& self.input_frame(end)
     &&& end.fault == if failed { 15u8 } else if data.len() > 524288 { 16u8 }
@@ -951,9 +951,14 @@ proof fn read_boundaries(h: &H, e: &H, d: u64, failed: bool, data: Seq<u8>)
             e.fault == 0 && e.memory == h.memory && e.heap@[d as int]@ == h.heap@[d as int]@,
         e.fault == 0 ==> forall |i: int| 0 <= i < data.len() ==>
             #[trigger] e.heap@[d as int]@[h.heap@[d as int]@.len()+i] == data[i] as u64,
+        h.fault == 0 && e.fault == 0 ==> crate::procedure_render::native_read_appended(
+            binary::relay::h_projection(h), binary::relay::h_projection(e), d as int, data),
 {
     if !failed && data.len() == 0 {
         assert(ext_equal(e.heap@[d as int]@, h.heap@[d as int]@));
+    }
+    if h.fault == 0 && e.fault == 0 {
+        binary::relay::project_read_append(h, e, d, data);
     }
 }
 }
@@ -1966,6 +1971,7 @@ struct NativeReadReceipt<'a> {
     limit: u64,
     destination: u64,
     result: Result<&'a str, ()>,
+    states: Ghost<Option<(HStateProjection, HStateProjection)>>,
 }
 
 // None means the native control flow never reached that read.
@@ -1982,6 +1988,13 @@ spec fn native_read_bytes(read: NativeRead) -> Seq<u8> {
     }
 }
 
+spec fn native_read_states(read: NativeRead) -> Option<(HStateProjection, HStateProjection)> {
+    match read {
+        Some(receipt) => receipt.states@,
+        None => None,
+    }
+}
+
 spec fn native_read_at(argv: Seq<String>, read: NativeRead, argument: usize) -> bool {
     match read {
         Some(receipt) => {
@@ -1990,6 +2003,12 @@ spec fn native_read_at(argv: Seq<String>, read: NativeRead, argument: usize) -> 
             &&& receipt.path@ == argv[argument as int]@
             &&& receipt.limit == 524289
             &&& receipt.destination == argument as u64
+            &&& receipt.states@.is_some() ==
+                (!native_read_error(read) && native_read_bytes(read).len() <= 524288)
+            &&& if let Some((before, after)) = receipt.states@ {
+                render::native_read_appended(before, after, receipt.destination as int,
+                    native_read_bytes(read))
+            } else { true }
         },
         None => true,
     }
@@ -2003,6 +2022,15 @@ spec fn native_ordinary_reads(argv: Seq<String>, source: NativeRead, table: Nati
         && native_read_bytes(source).len() <= 524288)
     &&& native_read_at(argv, source, 1) && native_read_at(argv, table, 2)
     &&& native_read_bytes(source).len() <= 524289 && native_read_bytes(table).len() <= 524289
+    &&& native_read_states(source).is_some() ==>
+        native_read_states(source).unwrap().0 == render::ordinary_native_source_open()
+    &&& native_read_states(table).is_some() ==> {
+        let source_after = native_read_states(source).unwrap().1;
+        &&& native_read_states(source).is_some()
+        &&& native_read_states(table).unwrap().0 == (HStateProjection {
+            heap: source_after.heap.push(Seq::<u64>::empty()), ..source_after
+        })
+    }
 }
 
 spec fn native_ordinary_status(source: NativeRead, table: NativeRead) -> u8 {
@@ -2072,15 +2100,28 @@ impl NativeEntryObservation {
 
 #[verifier::spinoff_prover]
 proof fn bind_native_entry_observation(
-    function: usize, h: &H, model: HStateProjection, source: Seq<u8>, table: Seq<u8>,
+    function: usize, h: &H, model: HStateProjection,
+    argv: Seq<String>, source: NativeRead, table: NativeRead,
 )
-    requires binary::relay::ordinary_entry_projection(h, source, table, model),
-    ensures NativeEntryObservation::from_reads(function, source, table).agrees(function, model),
-        render::ordinary_native_load_states(source, table).3 == model,
+    requires native_ordinary_reads(argv, source, table), native_ordinary_status(source, table) == 0,
+        binary::relay::ordinary_entry_projection(h, native_read_bytes(source), native_read_bytes(table), model),
+    ensures NativeEntryObservation::from_reads(function, native_read_bytes(source), native_read_bytes(table))
+            .agrees(function, model),
+        render::ordinary_native_load_states(native_read_bytes(source), native_read_bytes(table)).3 == model,
+        native_read_states(table).is_some(),
+        render::ordinary_native_ready_after_reads(native_read_states(table).unwrap().1) == model,
 {
-    render::ordinary_native_load_state_effect(source, table);
-    let entry = render::ordinary_native_load_states(source, table).3;
-    let observed = NativeEntryObservation::from_reads(function, source, table);
+    let source_bytes = native_read_bytes(source);
+    let table_bytes = native_read_bytes(table);
+    let source_after = native_read_states(source).unwrap().1;
+    let table_after = native_read_states(table).unwrap().1;
+    render::ordinary_native_load_state_effect(source_bytes, table_bytes);
+    let (_, model_source, model_table, entry) = render::ordinary_native_load_states(source_bytes, table_bytes);
+    assert(source_after == model_source && table_after == model_table &&
+        entry == render::ordinary_native_ready_after_reads(table_after)) by {
+        reveal(render::ordinary_native_load_states);
+    }
+    let observed = NativeEntryObservation::from_reads(function, source_bytes, table_bytes);
     assert(observed.stack =~= model.stack);
     assert(observed.memory == model.memory);
     assert_seqs_equal!(observed.heap, model.heap, i => {
@@ -2172,6 +2213,7 @@ where
             &&& NativeEntryObservation::from_reads(target, native_read_bytes(source),
                 native_read_bytes(table)).agrees(rows[0].active.id, states[0])
             &&& render::ordinary_native_load_states(native_read_bytes(source), native_read_bytes(table)).3 == states[0]
+            &&& render::ordinary_native_ready_after_reads(native_read_states(table).unwrap().1) == states[0]
             &&& binary::ordinary_guard_eq_take(states[2], states[3], states[4], 0)
             &&& rows[2].record_answer(program@, rows[3], &turns[2].segment, &turns[3].segment)
             &&& rows[3].record_answer(program@, rows[4], &turns[3].segment, &turns[4].segment)
@@ -2222,7 +2264,7 @@ where
     let ghost positions = entry.unwrap().3;
     let ghost entry_h = *h;
     proof {
-        bind_native_entry_observation(target, &entry_h, entry.unwrap().2, args.source@, args.extra@);
+        bind_native_entry_observation(target, &entry_h, entry.unwrap().2, argv@, source, table);
     }
     let (mut segment, Ghost(guard)) = ordinary_indexed_guard::<E, A, P>(program, root, h, Ghost(args.source@), Ghost(args.extra@),
         Ghost(compiler_bytes), Ghost(rust), Ghost(split), Ghost(nodes), Ghost(run), Ghost(approve), Ghost(project),

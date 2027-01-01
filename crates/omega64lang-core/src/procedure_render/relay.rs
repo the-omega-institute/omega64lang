@@ -545,6 +545,27 @@ pub(in super::super) closed spec fn h_projection(h: &H) -> HStateProjection {
     }
 }
 
+#[verifier::spinoff_prover]
+pub(in super::super) proof fn project_read_append(
+    before: &H, after: &H, dst: u64, data: Seq<u8>,
+)
+    requires before.fault == 0, after.fault == 0, 0 < dst < before.heap@.len(),
+        before.read_result(after, dst, false, data),
+    ensures render::native_read_appended(h_projection(before), h_projection(after), dst as int, data),
+{
+    let start = h_projection(before);
+    let end = h_projection(after);
+    let expected = render::native_read_projection(start, dst as int, data);
+    vstd::assert_seqs_equal!(end.heap, expected.heap, i => {
+        if i == dst {
+            assert(end.heap[i] =~= start.heap[i] + Seq::new(data.len(), |j: int| data[j] as u64));
+        } else {
+            assert(after.heap@[i] == before.heap@[i]);
+        }
+    });
+    assert(end == expected);
+}
+
 pub(in super::super) open spec fn ordinary_entry_projection(h: &H,
     source: Seq<u8>, table: Seq<u8>, p: HStateProjection) -> bool {
     &&& p == h_projection(h)

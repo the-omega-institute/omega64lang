@@ -2639,6 +2639,37 @@ pub open spec fn ordinary_native_initial() -> HStateProjection {
     }
 }
 
+pub open spec fn native_read_projection(
+    before: HStateProjection, dst: int, bytes: Seq<u8>,
+) -> HStateProjection {
+    HStateProjection {
+        heap: before.heap.update(dst, before.heap[dst] + Seq::new(bytes.len(), |i: int| bytes[i] as u64)),
+        memory: (before.memory as int - 8 * bytes.len()) as u64,
+        ..before
+    }
+}
+
+pub open spec fn native_read_appended(
+    before: HStateProjection, after: HStateProjection, dst: int, bytes: Seq<u8>,
+) -> bool {
+    &&& before.fault == 0 && bytes.len() <= 524288
+    &&& 0 < dst < before.heap.len() && 8 * bytes.len() <= before.memory
+    &&& after == native_read_projection(before, dst, bytes)
+}
+
+pub open spec fn ordinary_native_source_open() -> HStateProjection {
+    HStateProjection {
+        fuel: 499_999_997, memory: 256_000_000, budget: 50_331_648,
+        heap: seq![Seq::<u64>::empty(), Seq::<u64>::empty()],
+        ..ordinary_native_initial()
+    }
+}
+
+pub open spec fn ordinary_native_ready_after_reads(table_after: HStateProjection) -> HStateProjection {
+    let empty = Seq::<u64>::empty();
+    HStateProjection { heap: table_after.heap.push(empty).push(empty).push(empty), ..table_after }
+}
+
 // The two successful reads preserve the borrow. The source gets the
 // fresh handle 1. The next fresh handle is also the table's destination;
 // only after both reads return does launch make the three empty handles.
@@ -2647,24 +2678,10 @@ pub open spec fn ordinary_native_load_states(source: Seq<u8>, table: Seq<u8>)
     -> (HStateProjection, HStateProjection, HStateProjection, HStateProjection)
 {
     let empty = Seq::<u64>::empty();
-    let source_words = Seq::new(source.len(), |i: int| source[i] as u64);
-    let table_words = Seq::new(table.len(), |i: int| table[i] as u64);
-    let init = ordinary_native_initial();
-    let start = HStateProjection { fuel: 499_999_997, memory: 256_000_000, budget: 50_331_648, ..init };
-    let opening_source = HStateProjection { heap: start.heap.push(empty), ..start };
-    let read_source = HStateProjection {
-        heap: opening_source.heap.update(1, opening_source.heap[1] + source_words),
-        memory: (opening_source.memory as int - 8 * source.len()) as u64,
-        ..opening_source
-    };
+    let read_source = native_read_projection(ordinary_native_source_open(), 1, source);
     let opening_table = HStateProjection { heap: read_source.heap.push(empty), ..read_source };
-    let read_table = HStateProjection {
-        heap: opening_table.heap.update(2, opening_table.heap[2] + table_words),
-        memory: (opening_table.memory as int - 8 * table.len()) as u64,
-        ..opening_table
-    };
-    let entered = HStateProjection { heap: read_table.heap.push(empty).push(empty).push(empty), ..read_table };
-    (init, read_source, read_table, entered)
+    let read_table = native_read_projection(opening_table, 2, table);
+    (ordinary_native_initial(), read_source, read_table, ordinary_native_ready_after_reads(read_table))
 }
 
 // This is the state effect of the already selected mode-zero branch on
