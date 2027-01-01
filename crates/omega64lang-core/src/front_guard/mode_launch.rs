@@ -13933,6 +13933,7 @@ pub(crate) proof fn ordinary_lookup_index_read_code(fs: Seq<Function>, row: usiz
     reveal(lookup_body);
     assert(lookup == called_at(fs, row, 17));
     crate::audit_rules::buffer_rows();
+    crate::procedure::next_depth(fs, PRIMITIVES@, lookup as int, 28, false, 0, 1);
     crate::procedure::next_depth(fs, PRIMITIVES@, lookup as int, 29, false, 0, 1);
     crate::procedure::next_depth(fs, PRIMITIVES@, lookup as int, 30, false, 2, 1);
 }
@@ -14021,11 +14022,14 @@ pub(crate) proof fn ordinary_lookup_index_read_path(
         &&& p.callers == visit[0].callers
     }) by { assert(i == 0 || i == 1 || i == 2); }
     let (turns, answers, extended) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
-    assert(turns[j+2] == positioned && turns[j+3] == read && turns.last() == read);
+    assert(turns[j+1] == got && turns[j+2] == positioned && turns[j+3] == read && turns.last() == read);
     let v = extended.v;
     reveal(mode_zero_parse_prefix);
+    ordinary_line_project_record_at(fs, bytes, turns, extended, j+1);
     ordinary_line_project_record_at(fs, bytes, turns, extended, j+2);
     ordinary_line_project_record_at(fs, bytes, turns, extended, j+3);
+    ordinary_parse_row_frame(fs, bytes, turns, extended, j+2);
+    assert(v[j+2].active.vm.stack == positioned.vm.stack);
     assert(v[j] == path.v.last());
     assert(v[j+2].active.kind(fs) == Kind::Op(14));
     assert forall |i: int| j <= i < j+2 implies !buffer_kind((#[trigger] v[i]).active.kind(fs)) by {
