@@ -25947,6 +25947,7 @@ pub closed spec fn lookup_index(fs:Seq<Function>,bytes:Seq<u8>,parse:usize) -> b
             let index = bytes.subrange(start as int,end as int);
             &&& start <= end <= bytes.len() && index.len() == 64
             &&& crate::business_input::catalogue_index(index,crate::business_verdict::names())
+            &&& forall |slot: int| 0 <= slot < 64 ==> (#[trigger] index[slot] as u64).wrapping_sub(48) <= 33
         },
         _ => false,
     }
@@ -25961,6 +25962,13 @@ pub(crate) open spec fn lookup_index_payload(fs: Seq<Function>, bytes: Seq<u8>, 
         },
         _ => Seq::empty(),
     }
+}
+
+pub(crate) proof fn lookup_index_cell_bound(fs: Seq<Function>, bytes: Seq<u8>, parse: usize, slot: int)
+    requires lookup_index(fs, bytes, parse), 0 <= slot < 64,
+    ensures (lookup_index_payload(fs, bytes, parse)[slot] as u64).wrapping_sub(48) <= 33,
+{
+    reveal(lookup_index);
 }
 }
 
