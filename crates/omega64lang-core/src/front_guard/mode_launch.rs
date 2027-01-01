@@ -14289,6 +14289,143 @@ pub(crate) proof fn ordinary_lookup_index_read_path(
 }
 
 #[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_lookup_hit_branch_code(fs: Seq<Function>, row: usize, lookup: usize)
+    requires lookup < row < fs.len(), lookup_body(fs, row), 17 < fs[row as int].code@.len(),
+        fs[row as int].code@[17].kind == Kind::Call(lookup), valid_program(fs, PRIMITIVES@),
+    ensures crate::procedure::valid_function(fs, PRIMITIVES@, lookup as int),
+        fs[lookup as int].code@.len() == 50, ({
+            let c = fs[lookup as int].code@;
+            &&& c[31].kind == Kind::Local(Local::Push(48)) && c[31].depth == 1
+            &&& c[32].kind == Kind::Op(1) && c[32].depth == 2
+            &&& c[33].kind == Kind::Local(Local::Set(5)) && c[33].depth == 1
+            &&& c[34].kind == Kind::Local(Local::Get(5)) && c[34].depth == 0
+            &&& c[35].kind == Kind::If(48) && c[35].depth == 1
+            &&& c[36].kind == Kind::Local(Local::Get(0)) && c[36].depth == 0
+            &&& c[48].kind == Kind::Local(Local::Push(0)) && c[48].depth == 0
+        }),
+{
+    ordinary_lookup_index_read_code(fs, row, lookup);
+    reveal(lookup_body);
+    assert(lookup == called_at(fs, row, 17));
+    crate::audit_rules::numeric_row(1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, lookup as int, 31, false, 0, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, lookup as int, 32, false, 2, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, lookup as int, 33, false, 1, 0);
+    crate::procedure::next_depth(fs, PRIMITIVES@, lookup as int, 34, false, 0, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, lookup as int, 35, true, 1, 0);
+    crate::procedure::next_depth(fs, PRIMITIVES@, lookup as int, 35, false, 1, 0);
+}
+
+pub(crate) open spec fn ordinary_lookup_hit_branch_start(a: ModeMachine, lookup: usize) -> bool {
+    &&& a.id == lookup && a.vm.frame.pc == 31 && a.vm.frame.base == 0
+    &&& a.vm.stack.len() == 1 && a.slots.len() == 6
+}
+
+pub(crate) open spec fn ordinary_lookup_hit_branch_measured(
+    a: ModeMachine, steps: Seq<(Seq<u64>, u64)>,
+) -> bool {
+    let raw = a.vm.stack[0].value;
+    &&& steps.len() == 5
+    &&& steps[0].0 == seq![raw, 48u64] && steps[0].1+1 == a.vm.fuel
+    &&& steps[1].0.len() == 1 && steps[1].1+5 == a.vm.fuel
+    &&& crate::audit_rules::word_result(1, raw, 48, steps[1].0[0])
+    &&& steps[2].0.len() == 0 && steps[2].1+6 == a.vm.fuel
+    &&& steps[3].0 == steps[1].0 && steps[3].1+7 == a.vm.fuel
+    &&& steps[4].0.len() == 0 && steps[4].1+8 == a.vm.fuel
+}
+
+// Store and reload the same subtraction word before recording the branch.
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_lookup_hit_branch_path(
+    fs: Seq<Function>, bytes: Seq<u8>, row: usize, lookup: usize,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, steps: Seq<(Seq<u64>, u64)>,
+    minus: OrdinarySpaceReceipt, next: ReplaySegment, branch: OrdinaryRecordedWrite,
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires lookup < row < fs.len(), lookup_body(fs, row), 17 < fs[row as int].code@.len(),
+        fs[row as int].code@[17].kind == Kind::Call(lookup), valid_program(fs, PRIMITIVES@),
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int), mode_zero_parse_prefix(fs, bytes, w, path),
+        ordinary_lookup_hit_branch_start(w.last(), lookup), ordinary_lookup_hit_branch_measured(w.last(), steps),
+        ordinary_space_numeric(w.last().segment, 1, w.last().vm.stack[0], expansion::lit(48), minus),
+        next.shaped(), expansion::sourced(&next, minus.1.0),
+        expansion::transition(&minus.2, &next, expansion::Expansion::Condition(minus.1.0), Ok((branch.0, Some(branch.1)))),
+    ensures ({
+        let (turns, answers, extended) = out;
+        let j = w.len()-1;
+        let a = w.last();
+        let b = turns.last();
+        let hit = minus.1.0;
+        let locals = a.slots.update(5, hit);
+        let v = extended.v;
+        let seg = extended.seg;
+        &&& turns.len() == w.len()+5 && answers.len() == o.len()+5
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& extended.start == path.start && extended.budget == path.budget
+        &&& v.len() == turns.len() && seg.len() == turns.len()
+        &&& v.take(path.v.len() as int) == path.v && seg.take(path.seg.len() as int) == path.seg
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
+        &&& turns[j+1].vm.stack == seq![a.vm.stack[0], expansion::lit(48)]
+        &&& turns[j+2].vm.stack == seq![hit]
+        &&& turns[j+3].slots == locals && turns[j+3].vm.stack.len() == 0
+        &&& v[j+4].active.vm.stack == seq![hit] && turns[j+4].slots == locals
+        &&& hit.value == steps[1].0[0] && hit.value == a.vm.stack[0].value.wrapping_sub(48)
+        &&& record_result(Kind::Op(1), v[j+1].active.vm, v[j+2].active.vm, &seg[j+1], &seg[j+2])
+        &&& expansion::transition(&seg[j+4], &seg[j+5], expansion::Expansion::Condition(hit),
+            Ok((branch.0, Some(branch.1))))
+        &&& b == (ModeMachine { vm: b.vm, slots: locals, segment: next, ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: if hit.value == 0 { 48 } else { 36 }, ..a.vm.frame })
+        &&& b.vm.stack.len() == 0 && b.vm.fuel == steps[4].1 && b.vm.fuel+8 == a.vm.fuel
+        &&& v.last().heaps == path.v.last().heaps
+        &&& seg[j+1] == a.segment && seg[j+2] == minus.2 && seg[j+4] == minus.2 && seg.last() == next
+    }),
+{
+    ordinary_lookup_hit_branch_code(fs, row, lookup);
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    let a = w.last();
+    let j = w.len()-1;
+    let heaps = path.v.last().heaps;
+    let args = ordinary_parse_push(fs, bytes, a, heaps, 48, steps[0].1 as usize);
+    assert(args.vm.stack =~= seq![a.vm.stack[0], expansion::lit(48)]);
+    assert(steps[1].0.take(0) =~= values(args.vm.stack.take(0)));
+    let difference = ordinary_parse_recorded_binary(fs, bytes, args, heaps, 1, steps[1], minus.2, (minus.0, minus.1));
+    assert(difference.vm.stack =~= seq![minus.1.0]);
+    let (stored, _) = ordinary_parse_init_store(fs, bytes, difference, heaps, 5, steps[2].1 as usize);
+    let (loaded, _) = ordinary_launch_tail_get(fs, bytes, stored, heaps, 5, steps[3].1 as usize);
+    assert(loaded.vm.stack =~= seq![minus.1.0]);
+    let decided = ordinary_parse_recorded_if(fs, bytes, loaded, heaps, 48, steps[4].1 as usize, next, branch);
+    let visit = seq![a, args, difference, stored, loaded, decided];
+    assert forall |i: int| 0 <= i < 5 implies #[trigger] mode_turn(fs, bytes, visit[i], visit[i+1], moved()) by {
+        assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4);
+    }
+    assert forall |i: int| 0 <= i < 5 implies ({
+        let p = #[trigger] visit[i];
+        &&& p.id < fs.len() && p.vm.frame.pc < fs[p.id as int].code@.len()
+        &&& projected_parse_kind(fs, bytes, p)
+        &&& projected_buffer_growth(fs[p.id as int].code@[p.vm.frame.pc as int].kind, p.vm.stack) == 0
+        &&& p.callers == visit[0].callers
+    }) by { assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4); }
+    let (turns, answers, extended) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
+    let v = extended.v;
+    reveal(mode_zero_parse_prefix);
+    assert forall |i: int| j <= i <= j+5 implies ({
+        let k = (#[trigger] v[i]).active.kind(fs);
+        &&& i < j+5 ==> !buffer_kind(k)
+        &&& v[i].active.id == visit[i-j].id && v[i].active.vm == visit[i-j].vm
+        &&& extended.seg[i] == visit[i-j].segment
+    }) by {
+        ordinary_line_project_record_at(fs, bytes, turns, extended, i);
+        ordinary_parse_row_frame(fs, bytes, turns, extended, i);
+        assert(turns[i] == visit[i-j]);
+        assert(i == j || i == j+1 || i == j+2 || i == j+3 || i == j+4 || i == j+5);
+    }
+    ordinary_parse_count_history(fs, bytes, v, j, j+5);
+    assert(v[j+1].active.kind(fs) == Kind::Op(1));
+    RowTrace::ordinary_operation_on(fs, bytes, v, extended.seg, j+1);
+    (turns, answers, extended)
+}
+
+#[verifier::spinoff_prover]
 proof fn ordinary_row_write_resume_segment(
     fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, seg: Seq<ReplaySegment>, i: int,
 )
