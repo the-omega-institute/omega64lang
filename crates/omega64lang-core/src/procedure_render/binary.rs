@@ -3838,6 +3838,65 @@ pub(super) fn ordinary_lookup_index_read(
     (candidate, Ghost(steps))
 }
 
+// Decode the original cell, store the result and test its reloaded value.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_lookup_hit_branch_run(
+    h: &mut H, raw: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions)>,
+) -> (out: ((u64, bool), Ghost<Seq<(Seq<u64>, u64)>>))
+    requires ({
+        let (fs, bytes, files, row, lookup, p) = site;
+        &&& lookup < row < fs.len() && 17 < fs[row as int].code@.len()
+        &&& fs[row as int].code@[17].kind == Kind::Call(lookup)
+        &&& crate::front_guard::lookup_body(fs, row) && procedure::valid_program(fs, PRIMITIVES@)
+        &&& p.located(fs, bytes, lookup, files) && p.at[31].live
+    }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@ == seq![raw] && old(h).fuel >= 8,
+    ensures ({
+        let ((hit, taken), receipt) = out;
+        let steps = receipt@;
+        &&& hit == raw.wrapping_sub(48) && taken == (hit != 0)
+        &&& steps.len() == 5
+        &&& steps[0].0 == seq![raw, 48u64] && steps[0].1+1 == old(h).fuel
+        &&& steps[1].0 == seq![hit] && steps[1].1+5 == old(h).fuel
+        &&& crate::audit_rules::word_result(1, raw, 48, hit)
+        &&& steps[2].0.len() == 0 && steps[2].1+6 == old(h).fuel
+        &&& steps[3].0 == seq![hit] && steps[3].1+7 == old(h).fuel
+        &&& steps[4] == (final(h).stack@, final(h).fuel)
+        &&& final(h).stack@.len() == 0 && final(h).fuel+8 == old(h).fuel
+        &&& final(h).fault == 0 && old(h).env(final(h)) && final(h).heap@ == old(h).heap@
+        &&& site.5.at[if taken { 36 } else { 48 }].live
+    }),
+{
+    proof {
+        let (fs, bytes, files, row, lookup, p) = site;
+        crate::front_guard::ordinary_lookup_hit_branch_code(fs, row, lookup);
+        render::flow::follow(p, fs, bytes, files, lookup, 31, 32);
+        render::flow::follow(p, fs, bytes, files, lookup, 32, 33);
+        render::flow::follow(p, fs, bytes, files, lookup, 33, 34);
+        render::flow::follow(p, fs, bytes, files, lookup, 34, 35);
+        render::flow::follow(p, fs, bytes, files, lookup, 35, 36);
+        render::flow::follow(p, fs, bytes, files, lookup, 35, 48);
+        assert forall |pc: int| 31 <= pc < 36 implies #[trigger] p.emit[pc] by {
+            assert(pc == 31 || pc == 32 || pc == 33 || pc == 34 || pc == 35);
+            render::flow::emitted(p, fs, bytes, files, lookup, pc);
+            ordinary_guard_statement(p, fs, bytes, files, lookup, pc);
+        }
+    }
+    let _ = h.p(48);
+    let ghost args = (h.stack@, h.fuel);
+    let _ = h.op(1);
+    let ghost difference = (h.stack@, h.fuel);
+    let hit = h.take();
+    let ghost stored = (h.stack@, h.fuel);
+    let _ = h.p(hit);
+    let ghost loaded = (h.stack@, h.fuel);
+    let taken = h.take() != 0;
+    let ghost steps = seq![args, difference, stored, loaded, (h.stack@, h.fuel)];
+    ((hit, taken), Ghost(steps))
+}
+
 // The four emitted statements update the cursor on the current receiver.
 // The closing brace has no H operation, including no tick.
 #[verifier::spinoff_prover]
