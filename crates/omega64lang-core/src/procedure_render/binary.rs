@@ -3959,6 +3959,36 @@ pub(super) fn ordinary_width_zero_if_read(
     h.take() != 0
 }
 
+// A width-zero return pushes its original literal and does no H work at Return.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_width_zero_return_read(
+    h: &mut H, Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions)>,
+)
+    requires ({
+        let (fs, bytes, files, row, width, parent, child) = site;
+        &&& crate::front_guard::ordinary_width_zero_return_site(fs, row, width)
+        &&& procedure::valid_program(fs, PRIMITIVES@)
+        &&& parent.located(fs, bytes, row, files) && parent.at[28].live
+        &&& child.located(fs, bytes, width, files) && child.at[4].live
+    }),
+        old(h).fault == 0 && old(h).stack@.len() == 0 && old(h).fuel > 0,
+    ensures final(h).stack@ == seq![0u64] && final(h).fuel+1 == old(h).fuel,
+        final(h).fault == 0 && old(h).env(final(h)) && final(h).heap == old(h).heap,
+        site.5.at[29].live && site.6.at[5].live,
+{
+    proof {
+        let (fs, bytes, files, row, width, parent, child) = site;
+        reveal(procedure::valid_program);
+        render::flow::follow(child, fs, bytes, files, width, 4, 5);
+        render::flow::emitted(child, fs, bytes, files, width, 4);
+        render::flow::emitted(child, fs, bytes, files, width, 5);
+        ordinary_guard_statement(child, fs, bytes, files, width, 4);
+        ordinary_guard_statement(child, fs, bytes, files, width, 5);
+        render::flow::follow(parent, fs, bytes, files, row, 28, 29);
+    }
+    let _ = h.p(0);
+}
+
 // Save and reload the word returned by the original lookup call.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_row_name_result_read(
