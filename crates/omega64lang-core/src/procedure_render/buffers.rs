@@ -11507,6 +11507,86 @@ fn ordinary_row_length_model(
     (length, Ghost(out))
 }
 
+// Extend the current parse trace through its empty Rows branch. The caller
+// owns the subsequent diagnostic and still has the same H and segment.
+#[verifier::spinoff_prover]
+fn ordinary_parse_empty_rows_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, rows: u64, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(p): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>,
+    Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<Ghost<OrdinaryLineTrace>, crate::scalar_closure::SealFault>)
+    requires procedure::valid_program(fs, procedure::PRIMITIVES@),
+        crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        fs[sites.parse as int].code@.len() <= usize::MAX && render::indexed(fs, compiler@, files),
+        p.located(fs, compiler@, sites.parse, files) && p.at[43].live,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& crate::front_guard::ordinary_empty_rows_start(a, sites.parse)
+            &&& a.slots[2].value == rows
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.vm.fuel == old(h).fuel && a.segment == *old(segment)
+        }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@.len() == 0 && old(h).fuel >= 12,
+    ensures old(h).env(final(h)) && old(h).heap@ == final(h).heap@ && final(h).fault == 0,
+        final(h).stack@.len() == 0 && final(h).fuel+12 == old(h).fuel && p.at[47].live,
+        final(segment).shaped(),
+        forall |word: ReplayWord| #[trigger] expansion::sourced(old(segment), word)
+            ==> expansion::sourced(final(segment), word),
+        out.is_ok() ==> ({
+            let receipt = out.unwrap()@;
+            let (turns, answers, path) = receipt;
+            let a = trace.0.last();
+            let b = turns.last();
+            let heaps = trace.2.v.last().heaps;
+            &&& ordinary_line_extends(trace, receipt)
+            &&& turns.len() == trace.0.len()+8 && answers.len() == trace.1.len()+8
+            &&& path.v.len() == turns.len() && path.seg.len() == turns.len()
+            &&& crate::front_guard::ordinary_empty_rows_guard_receipts(fs, compiler@, turns, answers, trace.2.v.len()-1)
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, path)
+            &&& b == (ModeMachine { vm: b.vm, segment: *final(segment), ..a })
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: 47, ..a.vm.frame })
+            &&& b.vm.stack.len() == 0 && b.vm.fuel == final(h).fuel
+            &&& path.v.last() == b.launch_point(heaps.push(heaps.last()))
+            &&& path.v.last().heaps == heaps.push(heaps.last()) && path.seg.last() == *final(segment)
+        }),
+{
+    let ghost (w, o, path) = trace;
+    let ghost a = w.last();
+    let ghost parse = sites.parse;
+    let ghost neg = crate::front_guard::ordinary_parse_exit_site_checked(fs, parse, sites.line, sites.fields, sites.row);
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+        assert(render::has_positions(fs, compiler@, files, neg));
+        crate::buffer_rules::replay_limits();
+        assert(0 < rows < a.heap.size() <= crate::buffer_rules::HANDLE_LIMIT+1 <= usize::MAX);
+        assert(h.view_cells(rows) == h.heap@[rows as int]@);
+        assert(h.valid(rows));
+    }
+    let ghost q = choose |q: render::Positions| #[trigger] q.located(fs, compiler@, neg, files);
+    let Ghost(steps) = binary::ordinary_parse_empty_rows_read(h, rows, Ghost((fs, compiler@, files, parse, neg, p, q)));
+    let zero = crate::control::literal(0);
+    let (Ghost(compared), equal, condition) = ordinary_record_line_compare(segment, zero, zero);
+    let (eq_seal, eq) = equal?;
+    let (branch_seal, branch) = condition.unwrap()?;
+    let ghost next = crate::front_guard::ordinary_parse_empty_rows_guard_path(
+        fs, compiler@, parse, neg, w, o, path, steps, compared, *segment,
+        (eq_seal, eq.unwrap()), (branch_seal, branch.unwrap()));
+    proof {
+        assert(path.seg.len() == path.v.len());
+        assert(next.2.seg.len() == next.0.len());
+        assert(next.2.seg.take(path.seg.len() as int) == path.seg);
+        assert(ordinary_line_extends(trace, next));
+    }
+    Ok(Ghost(next))
+}
+
 // The row count is supplied by the already committed table prefix. The
 // result and the recorded condition both come from this receiver's Len.
 #[verifier::spinoff_prover]

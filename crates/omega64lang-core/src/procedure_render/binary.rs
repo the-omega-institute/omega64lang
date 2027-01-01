@@ -1538,6 +1538,76 @@ pub(super) fn ordinary_parse_guard_len(
     Ghost((cursor_read, next))
 }
 
+// Consume the emitted not's argument once, then take its result at the
+// caller's If. The child's Finish has no physical H operation.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_not_if_read(
+    h: &mut H,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions)>,
+    Ghost(call): Ghost<usize>, Ghost(target): Ghost<usize>,
+) -> (out: (bool, Ghost<(H, H, H, H)>))
+    requires ({
+        let (fs, bytes, files, id, neg, p, q) = site;
+        &&& id < fs.len() && procedure::valid_program(fs, PRIMITIVES@)
+        &&& crate::front_guard::neg_code(fs, neg)
+        &&& call + 2 < fs[id as int].code@.len() && target < fs[id as int].code@.len()
+        &&& fs[id as int].code@[call as int].kind == Kind::Call(neg)
+        &&& fs[id as int].code@[call as int + 1].kind == Kind::If(target)
+        &&& p.located(fs, bytes, id, files) && p.at[call as int].live
+        &&& q.located(fs, bytes, neg, files) && q.at[0].live
+    }),
+    old(h).fault == 0 && old(h).fuel >= 8 && old(h).stack@.len() == 1,
+    ensures ({
+        let (branch, view) = out;
+        let (entered, read, zero, eq) = view@;
+        let word = old(h).stack@[0];
+        &&& branch == (word == 0)
+        &&& entered.stack@.len() == 0 && entered.fuel + 1 == old(h).fuel
+        &&& read.stack@ == seq![word] && read.fuel + 1 == entered.fuel
+        &&& zero.stack@ == seq![word, 0u64] && zero.fuel + 1 == read.fuel
+        &&& eq.stack@ == seq![(word == 0) as u64] && eq.fuel + 4 == zero.fuel
+        &&& final(h).stack@.len() == 0 && final(h).fuel + 1 == eq.fuel
+        &&& site.5.at[call as int + 1].live
+        &&& site.5.at[if branch { call as int + 2 } else { target as int }].live
+        &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0
+    }),
+{
+    proof {
+        let (fs, bytes, files, id, neg, p, q) = site;
+        render::flow::follow(p, fs, bytes, files, id, call as int, call as int + 1);
+        render::flow::emitted(p, fs, bytes, files, id, call as int);
+        render::flow::emitted(p, fs, bytes, files, id, call as int + 1);
+        ordinary_guard_statement(p, fs, bytes, files, id, call as int);
+        ordinary_guard_statement(p, fs, bytes, files, id, call as int + 1);
+        render::flow::follow(q, fs, bytes, files, neg, 0, 1);
+        render::flow::follow(q, fs, bytes, files, neg, 1, 2);
+        render::flow::follow(q, fs, bytes, files, neg, 2, 3);
+        assert forall |pc: int| 0 <= pc <= 3 implies #[trigger] q.emit[pc] by {
+            assert(pc == 0 || pc == 1 || pc == 2 || pc == 3);
+            render::flow::emitted(q, fs, bytes, files, neg, pc);
+            ordinary_guard_statement(q, fs, bytes, files, neg, pc);
+        }
+        render::entry_step(q, fs, bytes, files, neg, h.stack@, h.fuel as usize, 0);
+    }
+    let word = h.take();
+    let ghost entered = *h;
+    let _ = h.p(word);
+    let ghost read = *h;
+    let _ = h.p(0);
+    let ghost zero = *h;
+    proof { assert(zero.stack@ =~= seq![word, 0u64]); }
+    let _ = h.op(10);
+    let ghost eq = *h;
+    proof { assert(eq.stack@ =~= seq![(word == 0) as u64]); }
+    let branch = h.take() != 0;
+    proof {
+        let (fs, bytes, files, id, _, p, _) = site;
+        let dest = if branch { call as int + 2 } else { target as int };
+        render::flow::follow(p, fs, bytes, files, id, call as int + 1, dest);
+    }
+    (branch, Ghost((entered, read, zero, eq)))
+}
+
 // Bind the loop guard to the real less-than, not call, and take.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_parse_test(
@@ -1574,43 +1644,17 @@ pub(super) fn ordinary_parse_test(
     proof {
         let (fs, bytes, files, id, neg, p, q) = site;
         render::flow::follow(p, fs, bytes, files, id, 8, 9);
-        render::flow::follow(p, fs, bytes, files, id, 9, 10);
         render::flow::emitted(p, fs, bytes, files, id, 8);
-        render::flow::emitted(p, fs, bytes, files, id, 9);
-        render::flow::emitted(p, fs, bytes, files, id, 10);
         ordinary_guard_statement(p, fs, bytes, files, id, 8);
-        ordinary_guard_statement(p, fs, bytes, files, id, 9);
-        ordinary_guard_statement(p, fs, bytes, files, id, 10);
-        render::flow::follow(q, fs, bytes, files, neg, 0, 1);
-        render::flow::follow(q, fs, bytes, files, neg, 1, 2);
-        render::flow::follow(q, fs, bytes, files, neg, 2, 3);
-        render::flow::emitted(q, fs, bytes, files, neg, 0);
-        render::flow::emitted(q, fs, bytes, files, neg, 1);
-        render::flow::emitted(q, fs, bytes, files, neg, 2);
-        render::flow::emitted(q, fs, bytes, files, neg, 3);
-        ordinary_guard_statement(q, fs, bytes, files, neg, 0);
-        ordinary_guard_statement(q, fs, bytes, files, neg, 1);
-        ordinary_guard_statement(q, fs, bytes, files, neg, 2);
-        ordinary_guard_statement(q, fs, bytes, files, neg, 3);
-        let less = if h.stack@[0] < h.stack@[1] { 1u64 } else { 0u64 };
-        render::entry_step(q, fs, bytes, files, neg, seq![less], (h.fuel-4) as usize, 0);
     }
     let ghost less = if h.stack@[0] < h.stack@[1] { 1u64 } else { 0u64 };
     let _ = h.op(11);
     let ghost lt = *h;
     proof { assert(lt.stack@ =~= seq![less]); }
-    let condition = h.take();
-    let ghost entered = *h;
-    let _ = h.p(condition);
-    let ghost read = *h;
-    let _ = h.p(0);
-    let ghost zero = *h;
-    proof { assert(zero.stack@ =~= seq![less, 0u64]); }
-    let _ = h.op(10);
-    let ghost eq = *h;
-    proof { assert(eq.stack@ =~= seq![(1u64 - less) as u64]); }
-    let branch = h.take();
-    (branch != 0, Ghost((lt, entered, read, zero, eq)))
+    let (branch, observed) =
+        ordinary_not_if_read(h, Ghost(site), Ghost(9), Ghost(13));
+    let ghost (entered, read, zero, eq) = observed@;
+    (branch, Ghost((lt, entered, read, zero, eq)))
 }
 
 // Count the admitted line and prepare the original line_end arguments.
@@ -3286,6 +3330,64 @@ pub(super) fn ordinary_row_length_read(
     let length = h.take();
     let ghost steps = seq![loaded,read,(h.stack@,h.fuel)];
     (length, Ghost(steps))
+}
+
+// Read the empty Rows table from the same receiver before the diagnostic.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_parse_empty_rows_read(
+    h: &mut H, rows: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions)>,
+) -> (out: Ghost<Seq<(Seq<u64>, u64)>>)
+    requires ({
+        let (fs, bytes, files, id, neg, p, q) = site;
+        &&& crate::front_guard::ordinary_parse_exit_site(fs, id, neg)
+        &&& procedure::valid_program(fs, PRIMITIVES@)
+        &&& p.located(fs, bytes, id, files) && p.at[43].live
+        &&& q.located(fs, bytes, neg, files) && q.at[0].live
+    }),
+    old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+    old(h).stack@.len() == 0 && old(h).valid(rows)
+        && !crate::buffer_rules::is_stream_spec(0, rows)
+        && old(h).heap@[rows as int]@.len() == 0 && old(h).fuel >= 12,
+    ensures ({
+        let steps = out@;
+        let fuel = old(h).fuel;
+        &&& steps.len() == 7
+        &&& steps[0].0 == seq![rows] && steps[0].1 + 1 == fuel
+        &&& steps[1].0 == seq![0u64] && steps[1].1 + 4 == fuel
+        &&& steps[2].0.len() == 0 && steps[2].1 + 5 == fuel
+        &&& steps[3].0 == seq![0u64] && steps[3].1 + 6 == fuel
+        &&& steps[4].0 == seq![0u64, 0u64] && steps[4].1 + 7 == fuel
+        &&& steps[5].0 == seq![1u64] && steps[5].1 + 11 == fuel
+        &&& steps[6] == (final(h).stack@, final(h).fuel)
+        &&& final(h).stack@.len() == 0 && final(h).fuel + 12 == fuel
+        &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0
+        &&& site.5.at[47].live
+    }),
+{
+    proof {
+        let (fs, bytes, files, id, neg, p, _) = site;
+        render::flow::follow(p, fs, bytes, files, id, 43, 44);
+        render::flow::follow(p, fs, bytes, files, id, 44, 45);
+        render::flow::emitted(p, fs, bytes, files, id, 43);
+        render::flow::emitted(p, fs, bytes, files, id, 44);
+        ordinary_guard_statement(p, fs, bytes, files, id, 43);
+        ordinary_guard_statement(p, fs, bytes, files, id, 44);
+    }
+    let _ = h.p(rows);
+    let ghost read = *h;
+    proof {
+        assert(h.stack@ =~= seq![rows]);
+        assert(h.ordinary_len_input());
+        assert(h.view_cells(rows) == old(h).heap@[rows as int]@);
+    }
+    let _ = h.op(13);
+    let ghost measured = *h;
+    proof { assert(measured.stack@ =~= seq![0u64]); }
+    let (_, observed) = ordinary_not_if_read(h, Ghost(site), Ghost(45), Ghost(50));
+    let ghost (entered, loaded, zero, eq) = observed@;
+    let ghost states = seq![read, measured, entered, loaded, zero, eq, *h];
+    Ghost(Seq::new(7, |i: int| (states[i].stack@, states[i].fuel)))
 }
 
 // Materialize and report the parser diagnostic on the original receiver.
