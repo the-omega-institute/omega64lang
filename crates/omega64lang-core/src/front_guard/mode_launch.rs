@@ -9194,6 +9194,7 @@ pub(crate) proof fn ordinary_parse_path_heap(
         let heap = row.heaps.last();
         &&& path.v.len() <= w.len() && path.seg.len() == path.v.len()
         &&& row == w[i].launch_point(row.heaps) && path.seg.last() == w[i].segment
+        &&& row.active.id == w[i].id && row.active.vm == w[i].vm && row.active.slots == w[i].slots
         &&& w[i].heap.kind() == 0 && w[i].heap.valid()
         &&& row.heaps.len() > 0 && heap.valid()
         &&& heap.words() == w[i].heap.words() && crate::mode_heap::covered(&heap, &w[i].heap)
@@ -9673,6 +9674,8 @@ pub(crate) proof fn ordinary_parse_count_turns(
             let x = #[trigger] turns[i];
             x.id == parse && x.vm.frame.pc == 13+i-j
         })
+        &&& turns[j+4].vm.stack.len() == turns[j+4].vm.frame.base
+        &&& turns[j+4].slots == b.slots
         &&& b == (ModeMachine { vm: ReplayState {
             frame: crate::control::ReplayFrame { pc: 19, ..a.vm.frame },
             stack: seq![a.slots[0], a.slots[3]], fuel: steps[5].1 as usize,
@@ -9709,6 +9712,7 @@ pub(crate) proof fn ordinary_parse_count_turns(
     assert(turns.last() == start) by {
         assert(turns.subrange(j, j+7)[6] == start);
     }
+    assert(turns[j+4] == count);
     (turns, answers)
 }
 
@@ -9782,7 +9786,7 @@ proof fn ordinary_parse_count_keeps_heap(
             &&& q.id == parse && q.vm.frame.pc == 13+i-j
             &&& v[i] == q.launch_point(v[i].heaps)
         }),
-    ensures v.last().heaps == v[j].heaps,
+    ensures v.last().heaps == v[j].heaps, v[j+4].heaps == v[j].heaps,
 {
     ordinary_parse_count_code(fs, parse, line, fields, row);
     let last = v.len()-1;
@@ -9794,6 +9798,7 @@ proof fn ordinary_parse_count_keeps_heap(
         assert(matches!(k, Kind::Local(_) | Kind::Op(0)));
     }
     ordinary_parse_count_history(fs, bytes, v, j, last);
+    ordinary_parse_count_history(fs, bytes, v, j, j+4);
     assert(v[last] == v.last());
 }
 
@@ -9818,6 +9823,10 @@ pub(crate) proof fn ordinary_parse_count_path(
         &&& v.take(path.v.len() as int) == path.v && out.seg.take(path.seg.len() as int) == path.seg
         &&& mode_zero_parse_prefix(fs, bytes, w, out) && RowTrace::ordinary_prefix(fs, bytes, v)
         &&& v.last() == w.last().launch_point(path.v.last().heaps) && v.last().heaps == path.v.last().heaps
+        &&& v[w.len()-3] == w[w.len()-3].launch_point(path.v.last().heaps)
+        &&& v[w.len()-3].active.id == parse && v[w.len()-3].active.vm == w[w.len()-3].vm
+        &&& v[w.len()-3].active.slots == w[w.len()-3].slots
+        &&& v[w.len()-3].heaps == path.v.last().heaps
         &&& v.last().active.kind(fs) == Kind::Call(line) && out.seg.last() == w.last().segment
         &&& (RowTrace::ordinary_shallower(path.v, 122).index_of_first(true) == Some(2)
             && RowTrace::ordinary_shallower(path.v, 131).index_of_first(true) == Some(4)) ==> {
@@ -9845,6 +9854,8 @@ pub(crate) proof fn ordinary_parse_count_path(
     }) by {
         assert(v[i] == w[i].launch_point(v[i].heaps));
     }
+    assert(v[j+4] == w[j+4].launch_point(path.v.last().heaps));
+    reveal(ModeMachine::launch_point);
     if RowTrace::ordinary_shallower(path.v, 122).index_of_first(true) == Some(2)
         && RowTrace::ordinary_shallower(path.v, 131).index_of_first(true) == Some(4) {
         keep_first_return(path.v, v, 122, 124);
@@ -11644,6 +11655,7 @@ pub(crate) proof fn ordinary_line_bind_return(
         w.last().callers == w[call].callers,
         forall |i: int| call+1 <= i < w.len()-1 ==> (#[trigger] w[i]).callers == w[call+1].callers,
     ensures ordinary_fields_return_site(fs, path.v, call, parse, line, source),
+        RowTrace::ordinary_shallower(path.v, call+1).index_of_first(true) == Some(path.v.len()-call-2),
         path.v[call].active.vm == w[call].vm,
 {
     reveal(mode_zero_parse_prefix);

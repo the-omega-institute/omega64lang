@@ -4361,6 +4361,12 @@ fn ordinary_parse_count_model(
         &&& b.id == sites.parse && b.vm.frame == (crate::control::ReplayFrame { pc: 19, base: 0, depth: 3 })
         &&& extended.v.last().active.kind(fs) == Kind::Call(sites.line)
         &&& extended.v.last().heaps == path.v.last().heaps
+        &&& ({
+            let from = extended.v[turns.len()-3];
+            &&& from.active.id == sites.parse && from.active.vm.frame.pc == 17
+            &&& from.active.vm.stack.len() == from.active.vm.frame.base
+            &&& from.active.slots == b.slots && from.heaps == extended.v.last().heaps
+        })
         &&& b.vm.stack == seq![a.slots[0], a.slots[3]] && values(b.vm.stack) == final(h).stack@
         &&& final(h).stack@ == seq![source, cursor]
         &&& b.slots == a.slots.update(4, current) && current.value == *final(count)
@@ -7762,6 +7768,8 @@ fn ordinary_line_scan_model(
             &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, turns, answers, 5, answers.len() as int)
             &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, turns, extended)
             &&& crate::front_guard::ordinary_fields_return_site(fs, extended.v, call, sites.parse, sites.line, input)
+            &&& RowTrace::ordinary_shallower(extended.v, call+1).index_of_first(true)
+                == Some(extended.v.len()-call-2)
             &&& extended.v[call].active.vm == a.vm
             &&& p.at[20].live && stop.value == end && expansion::sourced(final(segment), stop)
             &&& b.id == sites.parse && b.vm.frame == (crate::control::ReplayFrame { pc: 20, ..a.vm.frame })
@@ -7995,6 +8003,11 @@ fn ordinary_line_fields_model(
             &&& stop == scan.end.slots[1] && stop.value == end && expansion::sourced(final(segment), stop)
             &&& scan.passes.len() == end-start.value+1
             &&& scan.end.slots.len() == 2 && scan.end == extended.v[extended.v.len()-8].active
+            &&& trace.0.len()+7 < extended.v.len()
+            &&& extended.v[extended.v.len()-6].active.vm.frame.pc == 20
+            &&& extended.v[extended.v.len()-6].callers == extended.v[trace.0.len()-1].callers
+            &&& RowTrace::ordinary_shallower(extended.v, trace.0.len() as int).index_of_first(true)
+                == Some(extended.v.len()-trace.0.len()-6)
             &&& scan.steps(fs, sites.line, &before, source, start.value as int, scan.passes.len(), stop.value)
             &&& extended.v.last().heaps.len() > 0 && extended.v.last().heaps.last() == before
             &&& b.id == sites.parse && b.vm.frame == (crate::control::ReplayFrame { pc: 25, ..a.vm.frame })
@@ -8023,6 +8036,11 @@ fn ordinary_line_fields_model(
     let ghost result = (turns, answers, extended);
     proof {
         ordinary_line_chain(trace, scanned, result);
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, scanned.0, scanned.2);
+        crate::front_guard::ordinary_parse_path_same_callers(fs, compiler@, trace.0, trace.2, scanned.0, scanned.2);
+        RowTrace::ordinary_shallower_prefix(scanned.2.v, extended.v, call+1);
+        assert(extended.v[extended.v.len()-6] == scanned.2.v.last());
+        assert(extended.v[call] == trace.2.v.last());
         assert(actual == stop.value);
         let a = trace.0.last();
         assert(turns.last().vm.stack == seq![a.slots[0], start, stop, expansion::lit(1)]);
@@ -8042,6 +8060,145 @@ fn ordinary_line_fields_model(
     Ok((stop, Ghost((result, scan))))
 }
 
+struct OrdinaryLfFields {
+    calls: crate::front_guard::ParseLineCalls,
+    run: crate::front_guard::FieldTrace,
+    scan: crate::front_guard::FieldScan,
+}
+
+spec fn ordinary_lf_source_start(
+    path: crate::front_guard::DrivePath, call: int, parse: usize,
+    source: ReplayWord, cursor: ReplayWord, input: Seq<u8>,
+) -> bool {
+    let point = path.v[call-2];
+    &&& 120 <= call < path.v.len()
+    &&& point.active.id == parse && point.active.vm.frame.pc == 17
+    &&& point.active.vm.stack.len() == point.active.vm.frame.base
+    &&& point.active.slots.len() == 8
+    &&& point.active.slots[0] == source && point.active.slots[3] == cursor
+    &&& point.heaps.len() > 0 && crate::front_guard::token_bytes(&point.heaps.last(), source.value, input)
+}
+
+// The receipt remains bound to the first field return even after later visits.
+#[verifier::opaque]
+spec fn ordinary_lf_fields_receipt(
+    fs: Seq<procedure::Function>, path: crate::front_guard::DrivePath, sites: OrdinaryParseSites,
+    input: Seq<u8>, source: ReplayWord, cursor: int, receipt: OrdinaryLfFields,
+) -> bool {
+    let calls = receipt.calls;
+    let v = path.v.take(calls.fields_back+1);
+    let start = v[calls.line-2];
+    let returned = v[calls.fields_back];
+    let table = returned.active.vm.stack.last().value;
+    &&& 120 <= calls.line && calls.fields_back < path.v.len()
+    &&& calls == crate::front_guard::ParseLineCalls::at(v, calls.line)
+    &&& calls.actual(fs, v, sites.line, sites.fields, calls.fields_back)
+    &&& start.active.slots[0] == source
+    &&& v[calls.fields].active.vm.stack[0] == source
+    &&& calls.child_scan(fs, v, sites.line, sites.fields, receipt.run, receipt.scan)
+    &&& crate::front_guard::front_execution(fs, sites.line, sites.fields, input, cursor, source.value,
+        table, &start.heaps.last(), receipt.run)
+    &&& receipt.run.line_visits == 1 && receipt.run.stop == cursor
+    &&& receipt.run.field_ticks(cursor) == 7 && receipt.scan.words.len() == 0
+    &&& returned.active.vm.fuel + 47 == v[calls.line].active.vm.fuel
+}
+
+proof fn ordinary_lf_fields_prefix(
+    fs: Seq<procedure::Function>, path: crate::front_guard::DrivePath, next: crate::front_guard::DrivePath,
+    sites: OrdinaryParseSites, input: Seq<u8>, source: ReplayWord, cursor: int, receipt: OrdinaryLfFields,
+)
+    requires ordinary_lf_fields_receipt(fs, path, sites, input, source, cursor, receipt),
+        path.v.len() <= next.v.len() && next.v.take(path.v.len() as int) == path.v,
+    ensures ordinary_lf_fields_receipt(fs, next, sites, input, source, cursor, receipt),
+{
+    reveal(ordinary_lf_fields_receipt);
+    let end = receipt.calls.fields_back+1;
+    assert(next.v.take(end) =~= path.v.take(end));
+}
+
+// Use the completed native prefix as the sole input to the field certificate.
+#[verifier::spinoff_prover]
+proof fn ordinary_lf_fields_at_return(
+    fs: Seq<procedure::Function>, bytes: Seq<u8>, w: Seq<ModeMachine>,
+    path: crate::front_guard::DrivePath, sites: OrdinaryParseSites,
+    input: Seq<u8>, source: ReplayWord, cursor: ReplayWord, call: int, line_back: int,
+) -> (receipt: OrdinaryLfFields)
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        crate::front_guard::mode_zero_parse_prefix(fs, bytes, w, path),
+        cursor.value < input.len() <= 524288 && input[cursor.value as int] == 10,
+        ordinary_lf_source_start(path, call, sites.parse, source, cursor, input),
+        call+2 < line_back && path.v.len() == line_back+17,
+        ({
+            let v = path.v;
+            let j = line_back+5;
+            &&& v[call].active.id == sites.parse && v[call].active.vm.frame.pc == 19
+            &&& RowTrace::ordinary_shallower(v, call+1).index_of_first(true) == Some(line_back-call-1)
+            &&& v[line_back].callers.len() <= v[call].callers.len()
+            &&& v[j].active.id == sites.parse && v[j].active.vm.frame.pc == 25
+            &&& v[j].active.vm.stack[0] == source
+            &&& RowTrace::ordinary_shallower(v, j+1).index_of_first(true) == Some(10)
+            &&& v[j+11].callers.len() <= v[j].callers.len()
+        }),
+    ensures ordinary_lf_fields_receipt(fs, path, sites, input, source, cursor.value as int, receipt),
+{
+    let (run, scan) = crate::front_guard::ordinary_zero_fields_scan_at(fs, bytes, w, path,
+        sites.line, sites.fields, sites.row, input, cursor.value as int, call, line_back);
+    let calls = crate::front_guard::ParseLineCalls::at(path.v, call);
+    let fields = OrdinaryLfFields { calls, run, scan };
+    reveal(ordinary_lf_fields_receipt);
+    assert(path.v.take(calls.fields_back+1) =~= path.v);
+    fields
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_lf_fields_from_calls(
+    fs: Seq<procedure::Function>, bytes: Seq<u8>, sites: OrdinaryParseSites,
+    input: Seq<u8>, start: ReplayWord, trace: OrdinaryLineTrace,
+    prepared: OrdinaryLineTrace, finished: OrdinaryLineTrace,
+) -> (receipt: OrdinaryLfFields)
+    requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        start.value < input.len() <= 524288 && input[start.value as int] == 10,
+        ({
+            let call = trace.0.len()-1;
+            let line_back = prepared.2.v.len()-6;
+            let field_call = prepared.2.v.len()-1;
+            let a = trace.0.last();
+            let b = prepared.0.last();
+            let v = finished.2.v;
+            &&& trace.0.len() == trace.2.v.len() && call+2 < line_back
+            &&& ordinary_lf_source_start(trace.2, call, sites.parse, a.slots[0], start, input)
+            &&& a.id == sites.parse && a.vm.frame.pc == 19 && a.slots.len() == 8
+            &&& b.id == sites.parse && b.vm.frame.pc == 25 && b.vm.stack[0] == a.slots[0]
+            &&& prepared.0.len() == prepared.2.v.len() && finished.0.len() == v.len()
+            &&& ordinary_line_extends(trace, prepared) && ordinary_line_extends(prepared, finished)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, bytes, trace.0, trace.2)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, bytes, prepared.0, prepared.2)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, bytes, finished.0, finished.2)
+            &&& prepared.2.v[line_back].callers == prepared.2.v[call].callers
+            &&& RowTrace::ordinary_shallower(prepared.2.v, call+1).index_of_first(true) == Some(line_back-call-1)
+            &&& v.len() == prepared.2.v.len()+11 && v[field_call+11].callers == v[field_call].callers
+            &&& RowTrace::ordinary_shallower(v, field_call+1).index_of_first(true) == Some(10)
+        }),
+    ensures ordinary_lf_fields_receipt(fs, finished.2, sites, input, trace.0.last().slots[0],
+        start.value as int, receipt),
+{
+    let path = finished.2;
+    let call = trace.0.len()-1;
+    let line_back = prepared.2.v.len()-6;
+    let j = line_back+5;
+    let source = trace.0.last().slots[0];
+    ordinary_line_chain(trace, prepared, finished);
+    crate::front_guard::ordinary_parse_path_heap(fs, bytes, trace.0, trace.2);
+    crate::front_guard::ordinary_parse_path_heap(fs, bytes, prepared.0, prepared.2);
+    assert(path.v[call] == trace.2.v.last() && path.v[call-2] == trace.2.v[call-2]);
+    assert(ordinary_lf_source_start(path, call, sites.parse, source, start, input));
+    assert(path.v[line_back] == prepared.2.v[line_back] && path.v[j] == prepared.2.v.last());
+    RowTrace::ordinary_shallower_prefix(prepared.2.v, path.v, call+1);
+    ordinary_lf_fields_at_return(fs, bytes, finished.0, path, sites, input, source, start, call, line_back)
+}
+
 #[verifier::spinoff_prover]
 fn ordinary_line_zero_fields_model(
     h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, source: u64, start: ReplayWord,
@@ -8050,7 +8207,7 @@ fn ordinary_line_zero_fields_model(
     Ghost(p): Ghost<render::Positions>, Ghost(q): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>,
     Ghost(fields_at): Ghost<render::Positions>,
     Ghost(trace): Ghost<OrdinaryLineTrace>,
-) -> (out: Result<(u64, ReplayWord, Ghost<(OrdinaryLineTrace, crate::front_guard::LineScan)>),
+) -> (out: Result<(u64, ReplayWord, Ghost<(OrdinaryLineTrace, crate::front_guard::LineScan, OrdinaryLfFields)>),
     crate::scalar_closure::SealFault>)
     requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
         procedure::valid_program(fs, procedure::PRIMITIVES@),
@@ -8076,12 +8233,13 @@ fn ordinary_line_zero_fields_model(
         }),
         old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
         expansion::sourced(old(segment), start),
+        ordinary_lf_source_start(trace.2, trace.0.len()-1, sites.parse, trace.0.last().slots[0], start, input),
     ensures final(segment).shaped() && old(h).env(final(h)) && final(h).fault == 0,
         forall |word: ReplayWord| #[trigger] expansion::sourced(old(segment), word)
             ==> expansion::sourced(final(segment), word),
         out.is_ok() ==> ({
             let (table, stop, view) = out.unwrap();
-            let ((turns, answers, extended), scan) = view@;
+            let ((turns, answers, extended), scan, fields) = view@;
             let a = trace.0.last();
             let b = turns.last();
             &&& ordinary_line_extends(trace, (turns, answers, extended))
@@ -8098,6 +8256,7 @@ fn ordinary_line_zero_fields_model(
             &&& b.heap.words() == final(h).heap@ && b.heap.free() == final(h).memory
             &&& p.at[26].live && b.vm.fuel == final(h).fuel && final(h).fuel + 47 == old(h).fuel
             &&& final(h).stack@ == seq![table] && old(h).empty_added(final(h))
+            &&& ordinary_lf_fields_receipt(fs, extended, sites, input, a.slots[0], start.value as int, fields)
         }),
 {
     proof {
@@ -8125,6 +8284,8 @@ fn ordinary_line_zero_fields_model(
         }
     }
     let (table, Ghost(finished)) = result?;
+    let ghost fields = ordinary_lf_fields_from_calls(fs, compiler@, sites, input, start,
+        trace, prepared, finished);
     proof {
         ordinary_line_chain(trace, prepared, finished);
         assert(ready_h.empty_added(h) && old(h).empty_added(h));
@@ -8137,7 +8298,7 @@ fn ordinary_line_zero_fields_model(
         assert(h.fuel + 47 == old(h).fuel);
         assert(table == old(h).heap@.len() && h.stack@ == seq![table]);
     }
-    Ok((table, stop, Ghost((finished, scan))))
+    Ok((table, stop, Ghost((finished, scan, fields))))
 }
 
 // The same receiver supplies the measurements and the original recorder
@@ -11040,7 +11201,7 @@ fn ordinary_first_line_from_native_guard(
 }
 
 type NativeOrdinaryFirstLf = (crate::scalar_closure::ReplaySegment, bool, ReplayWord, ReplayWord,
-    Ghost<(OrdinaryLineTrace, crate::front_guard::LineScan, render::Positions)>);
+    Ghost<(OrdinaryLineTrace, crate::front_guard::LineScan, OrdinaryLfFields, render::Positions)>);
 
 // Consume the initial empty physical line on the admitted native receiver.
 #[verifier::spinoff_prover]
@@ -11057,7 +11218,7 @@ fn ordinary_first_lf_from_native_guard(
     ensures old(h).env(final(h)) && final(h).fault == 0,
         out.is_ok() ==> ({
             let (segment, at_end, current, counted, view) = out.unwrap();
-            let (resumed, scan, parse_at) = view@;
+            let (resumed, scan, fields, parse_at) = view@;
             let (admitted, original_at, _) = entered.3@;
             let a = admitted.0.last();
             let b = resumed.0.last();
@@ -11067,6 +11228,7 @@ fn ordinary_first_lf_from_native_guard(
             &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, resumed.0, resumed.1, 5, resumed.1.len() as int)
             &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, resumed.0, resumed.2)
             &&& scan.passes.len() == 1 && scan.end.slots[1].value == 0
+            &&& ordinary_lf_fields_receipt(fs, resumed.2, sites, input, b.slots[0], 0, fields)
             &&& counted.value == 1 && current.value == 1 && at_end == (input.len() == 1)
             &&& b.id == sites.parse && b.vm.frame == (crate::control::ReplayFrame {
                 pc: if at_end { 43 } else { 13 }, ..a.vm.frame })
@@ -11103,8 +11265,8 @@ fn ordinary_first_lf_from_native_guard(
     let (at_end, current, counted, Ghost(view)) = ordinary_counted_empty_visit_model(
         h, &mut segment, &mut count, zero, &mut cursor, zero, compiler, Ghost(input),
         Ghost(fs), Ghost(files), Ghost(parse_at), Ghost(line_at), Ghost(fields_at), Ghost(sites), Ghost(trace))?;
-    let ghost (resumed, scan) = view;
-    Ok((segment, at_end, current, counted, Ghost((resumed, scan, parse_at))))
+    let ghost (resumed, scan, fields) = view;
+    Ok((segment, at_end, current, counted, Ghost((resumed, scan, fields, parse_at))))
 }
 
 enum NativeOrdinaryFirstVisit {
@@ -11170,7 +11332,7 @@ spec fn ordinary_native_first_visit(
             &&& forall |next: RowPoint| !(#[trigger] path.v[last].vm_step(fs, bytes, next))
         },
         NativeOrdinaryFirstVisit::Lf((segment, at_end, current, counted, view)) => {
-            let (resumed, scan, parse_at) = view@;
+            let (resumed, scan, fields, parse_at) = view@;
             let a = resumed.0.last();
             &&& 0 < input.len() <= 524288 && input[0] == 10
             &&& parse_at.located(fs, bytes, sites.parse, files)
@@ -11184,6 +11346,7 @@ spec fn ordinary_native_first_visit(
                 pc: if at_end { 43 } else { 13 }, base: 0, depth: 3 })
             &&& a.slots[3] == current && a.slots[4] == counted && a.slots[5] == scan.end.slots[1]
             &&& scan.passes.len() == 1 && scan.end.slots[1].value == 0
+            &&& ordinary_lf_fields_receipt(fs, resumed.2, sites, input, a.slots[0], 0, fields)
             &&& a.segment == segment && segment.shaped()
             &&& expansion::sourced(&segment, current) && expansion::sourced(&segment, counted)
             &&& a.heap.words() == h.heap@ && a.heap.free() == h.memory
@@ -18308,7 +18471,7 @@ fn ordinary_empty_line_model(
     Ghost(p): Ghost<render::Positions>, Ghost(q): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>,
     Ghost(fields_at): Ghost<render::Positions>,
     Ghost(trace): Ghost<OrdinaryLineTrace>,
-) -> (out: Result<(ReplayWord, Ghost<(OrdinaryLineTrace, crate::front_guard::LineScan)>),
+) -> (out: Result<(ReplayWord, Ghost<(OrdinaryLineTrace, crate::front_guard::LineScan, OrdinaryLfFields)>),
     crate::scalar_closure::SealFault>)
     requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
         procedure::valid_program(fs, procedure::PRIMITIVES@),
@@ -18334,12 +18497,13 @@ fn ordinary_empty_line_model(
         }),
         old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
         *old(cursor) == start.value && expansion::sourced(old(segment), start),
+        ordinary_lf_source_start(trace.2, trace.0.len()-1, sites.parse, trace.0.last().slots[0], start, input),
     ensures final(segment).shaped() && old(h).env(final(h)) && final(h).fault == 0,
         forall |word: ReplayWord| #[trigger] expansion::sourced(old(segment), word)
             ==> expansion::sourced(final(segment), word),
         out.is_ok() ==> ({
             let (current, view) = out.unwrap();
-            let ((turns, answers, extended), scan) = view@;
+            let ((turns, answers, extended), scan, fields) = view@;
             let a = trace.0.last();
             let b = turns.last();
             let table = old(h).heap@.len() as u64;
@@ -18361,12 +18525,13 @@ fn ordinary_empty_line_model(
             &&& expansion::sourced(final(segment), current)
             &&& p.at[4].live && b.vm.fuel == final(h).fuel && final(h).fuel + 60 == old(h).fuel
             &&& final(h).stack@.len() == 0 && old(h).empty_added(final(h))
+            &&& ordinary_lf_fields_receipt(fs, extended, sites, input, a.slots[0], start.value as int, fields)
         }),
 {
     let (table, stop, Ghost(view)) = ordinary_line_zero_fields_model(h, segment, source, start,
         compiler, Ghost(input), Ghost(fs), Ghost(files), Ghost(p), Ghost(q), Ghost(sites),
         Ghost(fields_at), Ghost(trace))?;
-    let ghost (fields_done, scan) = view;
+    let ghost (fields_done, scan, fields) = view;
     let ghost field_segment = *segment;
     let ghost field_receiver = *h;
     proof {
@@ -18388,10 +18553,12 @@ fn ordinary_empty_line_model(
     let (current, Ghost(finished)) = result?;
     proof {
         ordinary_line_chain(trace, fields_done, finished);
+        ordinary_lf_fields_prefix(fs, fields_done.2, finished.2, sites, input, trace.0.last().slots[0],
+            start.value as int, fields);
         assert(h.fuel + 60 == old(h).fuel);
         assert(old(h).empty_added(h));
     }
-    Ok((current, Ghost((finished, scan))))
+    Ok((current, Ghost((finished, scan, fields))))
 }
 
 // Consume the next parse decision immediately after the empty-line backedge.
@@ -18403,7 +18570,7 @@ fn ordinary_empty_line_guard_model(
     Ghost(p): Ghost<render::Positions>, Ghost(q): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>,
     Ghost(fields_at): Ghost<render::Positions>,
     Ghost(trace): Ghost<OrdinaryLineTrace>,
-) -> (out: Result<(bool, ReplayWord, Ghost<(OrdinaryLineTrace, crate::front_guard::LineScan)>),
+) -> (out: Result<(bool, ReplayWord, Ghost<(OrdinaryLineTrace, crate::front_guard::LineScan, OrdinaryLfFields)>),
     crate::scalar_closure::SealFault>)
     requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
         procedure::valid_program(fs, procedure::PRIMITIVES@),
@@ -18429,12 +18596,13 @@ fn ordinary_empty_line_guard_model(
         }),
         old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
         source == 1 && *old(cursor) == start.value && expansion::sourced(old(segment), start),
+        ordinary_lf_source_start(trace.2, trace.0.len()-1, sites.parse, trace.0.last().slots[0], start, input),
     ensures final(segment).shaped() && old(h).env(final(h)) && final(h).fault == 0,
         forall |word: ReplayWord| #[trigger] expansion::sourced(old(segment), word)
             ==> expansion::sourced(final(segment), word),
         out.is_ok() ==> ({
             let (at_end, current, view) = out.unwrap();
-            let ((turns, answers, extended), scan) = view@;
+            let ((turns, answers, extended), scan, fields) = view@;
             let a = trace.0.last();
             let b = turns.last();
             let table = old(h).heap@.len() as u64;
@@ -18456,11 +18624,12 @@ fn ordinary_empty_line_guard_model(
             &&& b.vm.fuel == final(h).fuel && final(h).fuel + 78 == old(h).fuel
             &&& final(h).stack@.len() == 0 && old(h).empty_added(final(h))
             &&& if at_end { p.at[43].live } else { p.at[13].live }
+            &&& ordinary_lf_fields_receipt(fs, extended, sites, input, a.slots[0], start.value as int, fields)
         }),
 {
     let (current, Ghost(view)) = ordinary_empty_line_model(h, segment, source, start, cursor, compiler,
         Ghost(input), Ghost(fs), Ghost(files), Ghost(p), Ghost(q), Ghost(sites), Ghost(fields_at), Ghost(trace))?;
-    let ghost (ready, scan) = view;
+    let ghost (ready, scan, fields) = view;
     let ghost previous = *segment;
     let ghost after_empty = *h;
     proof {
@@ -18483,11 +18652,13 @@ fn ordinary_empty_line_guard_model(
     let (at_end, Ghost(finished)) = guard?;
     proof {
         ordinary_line_chain(trace, ready, finished);
+        ordinary_lf_fields_prefix(fs, ready.2, finished.2, sites, input, trace.0.last().slots[0],
+            start.value as int, fields);
         assert(current.value <= input.len());
         assert(expansion::sourced(segment, current));
         assert(h.fuel + 78 == old(h).fuel && old(h).empty_added(h));
     }
-    Ok((at_end, current, Ghost((finished, scan))))
+    Ok((at_end, current, Ghost((finished, scan, fields))))
 }
 
 // Count and consume one empty line on the original parse activation.
@@ -18500,7 +18671,7 @@ fn ordinary_counted_empty_visit_model(
     Ghost(p): Ghost<render::Positions>, Ghost(q): Ghost<render::Positions>,
     Ghost(fields_at): Ghost<render::Positions>, Ghost(sites): Ghost<OrdinaryParseSites>,
     Ghost(trace): Ghost<OrdinaryLineTrace>,
-) -> (out: Result<(bool, ReplayWord, ReplayWord, Ghost<(OrdinaryLineTrace, crate::front_guard::LineScan)>),
+) -> (out: Result<(bool, ReplayWord, ReplayWord, Ghost<(OrdinaryLineTrace, crate::front_guard::LineScan, OrdinaryLfFields)>),
     crate::scalar_closure::SealFault>)
     requires crate::front_guard::field_sites(fs, sites.parse, sites.line, sites.fields, sites.row),
         procedure::valid_program(fs, procedure::PRIMITIVES@),
@@ -18532,7 +18703,7 @@ fn ordinary_counted_empty_visit_model(
             ==> expansion::sourced(final(segment), word),
         out.is_ok() ==> ({
             let (at_end, current, counted, view) = out.unwrap();
-            let ((turns, answers, extended), scan) = view@;
+            let ((turns, answers, extended), scan, fields) = view@;
             let a = trace.0.last();
             let b = turns.last();
             let table = old(h).heap@.len() as u64;
@@ -18555,6 +18726,7 @@ fn ordinary_counted_empty_visit_model(
             &&& b.vm.fuel == final(h).fuel && final(h).fuel + 87 == old(h).fuel
             &&& final(h).stack@.len() == 0 && old(h).empty_added(final(h))
             &&& if at_end { p.at[43].live } else { p.at[13].live }
+            &&& ordinary_lf_fields_receipt(fs, extended, sites, input, a.slots[0], start.value as int, fields)
         }),
 {
     let (counted, Ghost(ready)) = ordinary_parse_count_model(
@@ -18565,6 +18737,9 @@ fn ordinary_counted_empty_visit_model(
     proof {
         assert(expansion::sourced(&intermediate, start));
         assert(ordinary_line_extends(trace, ready));
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, trace.0, trace.2);
+        assert(ordinary_lf_source_start(ready.2, ready.0.len()-1, sites.parse, ready.0.last().slots[0],
+            start, input));
     }
     let guarded = ordinary_empty_line_guard_model(h, segment, 1, start, cursor, compiler,
         Ghost(input), Ghost(fs), Ghost(files), Ghost(p), Ghost(q), Ghost(sites), Ghost(fields_at), Ghost(ready));
