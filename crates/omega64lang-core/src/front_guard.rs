@@ -25951,6 +25951,17 @@ pub closed spec fn lookup_index(fs:Seq<Function>,bytes:Seq<u8>,parse:usize) -> b
         _ => false,
     }
 }
+
+// The same Text range checked by lookup_index and copied by the native parser.
+pub(crate) open spec fn lookup_index_payload(fs: Seq<Function>, bytes: Seq<u8>, parse: usize) -> Seq<u8> {
+    match fs[parse as int].code@[2].kind {
+        Kind::Call(id) => match fs[id as int].code@[0].kind {
+            Kind::Text { start, end } => bytes.subrange(start as int, end as int),
+            _ => Seq::empty(),
+        },
+        _ => Seq::empty(),
+    }
+}
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
@@ -88676,6 +88687,8 @@ pub(crate) use mode_launch::{
     ordinary_lookup_tail_cell_measured, ordinary_lookup_tail_cell_path,
     ordinary_lookup_slot_store_code, ordinary_lookup_slot_store_start,
     ordinary_lookup_slot_store_measured, ordinary_lookup_slot_store_path,
+    ordinary_lookup_index_read_code, ordinary_lookup_index_read_start,
+    ordinary_lookup_index_read_measured, ordinary_lookup_index_read_path,
     ordinary_row_limit_code, ordinary_row_limit_start, ordinary_row_limit_measured,
     ordinary_row_limit_path,
     ordinary_parse_advance_code, ordinary_parse_advance_path,
