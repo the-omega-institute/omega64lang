@@ -4286,6 +4286,97 @@ pub(super) fn ordinary_width_branch_read(
     h.take() != 0
 }
 
+// A width-zero return pushes its original literal and does no H work at Return.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_width_zero_return_read(
+    h: &mut H, Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions)>,
+)
+    requires ({
+        let (fs, bytes, files, row, width, parent, child) = site;
+        &&& crate::front_guard::ordinary_width_zero_return_site(fs, row, width)
+        &&& procedure::valid_program(fs, PRIMITIVES@)
+        &&& parent.located(fs, bytes, row, files) && parent.at[28].live
+        &&& child.located(fs, bytes, width, files) && child.at[4].live
+    }),
+        old(h).fault == 0 && old(h).stack@.len() == 0 && old(h).fuel > 0,
+    ensures final(h).stack@ == seq![0u64] && final(h).fuel+1 == old(h).fuel,
+        final(h).fault == 0 && old(h).env(final(h)) && final(h).heap == old(h).heap,
+        site.5.at[29].live && site.6.at[5].live,
+{
+    proof {
+        let (fs, bytes, files, row, width, parent, child) = site;
+        reveal(procedure::valid_program);
+        render::flow::follow(child, fs, bytes, files, width, 4, 5);
+        render::flow::emitted(child, fs, bytes, files, width, 4);
+        render::flow::emitted(child, fs, bytes, files, width, 5);
+        ordinary_guard_statement(child, fs, bytes, files, width, 4);
+        ordinary_guard_statement(child, fs, bytes, files, width, 5);
+        render::flow::follow(parent, fs, bytes, files, row, 28, 29);
+    }
+    let _ = h.p(0);
+}
+
+// Save the exact width word at the original parse_row Set(7).
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_row_width_store_read(
+    h: &mut H, Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, crate::front_guard::Parser, Positions)>,
+) -> (width: u64)
+    requires ({
+        let (fs, bytes, files, parser, p) = site;
+        &&& crate::front_guard::parser_code(fs, bytes, parser) && procedure::valid_program(fs, PRIMITIVES@)
+        &&& 30 < fs[parser.row as int].code@.len() <= usize::MAX
+        &&& p.located(fs, bytes, parser.row, files) && p.at[29].live
+    }),
+        old(h).fault == 0 && old(h).stack@.len() == 1 && old(h).fuel > 0,
+    ensures width == old(h).stack@.last(), final(h).stack@.len() == 0,
+        final(h).fault == 0 && final(h).fuel+1 == old(h).fuel && site.4.at[30].live,
+        old(h).env(final(h)) && final(h).heap == old(h).heap,
+{
+    proof {
+        let (fs, bytes, files, parser, p) = site;
+        crate::front_guard::ordinary_row_width_code(fs, bytes, parser);
+        reveal(procedure::valid_program);
+        render::flow::follow(p, fs, bytes, files, parser.row, 29, 30);
+        render::flow::emitted(p, fs, bytes, files, parser.row, 29);
+        ordinary_guard_statement(p, fs, bytes, files, parser.row, 29);
+    }
+    h.take()
+}
+
+// Push the selected original width literal before restoring the saved row.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_width_nonzero_exit_read(
+    h: &mut H, result: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions)>,
+)
+    requires ({
+        let (fs, bytes, files, row, width, parent, child) = site;
+        &&& crate::front_guard::ordinary_width_nonzero_exit_site(fs, row, width, result)
+        &&& procedure::valid_program(fs, PRIMITIVES@)
+        &&& parent.located(fs, bytes, row, files) && parent.at[28].live
+        &&& child.located(fs, bytes, width, files)
+        &&& child.at[crate::front_guard::ordinary_width_nonzero_exit_pc(result)].live
+    }),
+        old(h).fault == 0 && old(h).stack@.len() == 0 && old(h).fuel > 0,
+    ensures final(h).stack@ == seq![result] && final(h).fuel+1 == old(h).fuel,
+        final(h).fault == 0 && old(h).env(final(h)) && final(h).heap == old(h).heap,
+        site.5.at[29].live && site.6.at[crate::front_guard::ordinary_width_nonzero_exit_pc(result)+1].live,
+{
+    proof {
+        let (fs, bytes, files, row, width, parent, child) = site;
+        let pc = crate::front_guard::ordinary_width_nonzero_exit_pc(result);
+        reveal(procedure::valid_program);
+        render::flow::follow(child, fs, bytes, files, width, pc, pc+1);
+        render::flow::emitted(child, fs, bytes, files, width, pc);
+        render::flow::emitted(child, fs, bytes, files, width, pc+1);
+        ordinary_guard_statement(child, fs, bytes, files, width, pc);
+        ordinary_guard_statement(child, fs, bytes, files, width, pc+1);
+        render::flow::follow(parent, fs, bytes, files, row, 28, 29);
+    }
+    let _ = h.p(result);
+}
+
+
 // Save and reload the word returned by the original lookup call.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_row_name_result_read(
@@ -4455,7 +4546,7 @@ pub(super) fn ordinary_row_width_call_read(
     ensures out == operation && final(h).stack@.len() == 0,
         final(h).fuel+2 == old(h).fuel && final(h).fault == 0,
         old(h).env(final(h)) && final(h).heap == old(h).heap,
-        site.5.at[0].live,
+        site.4.at[28].live && site.5.at[0].live,
 {
     proof {
         let (fs, bytes, files, parser, p, _) = site;

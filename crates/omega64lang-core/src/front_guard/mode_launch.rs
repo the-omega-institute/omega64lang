@@ -14089,6 +14089,64 @@ pub(crate) proof fn ordinary_width_zero_test_path(
     (turns, answers, extended)
 }
 
+pub(crate) open spec fn ordinary_width_zero_return_site(fs: Seq<Function>, row: usize, width: usize) -> bool {
+    let body = fs[width as int].code@;
+    let caller = fs[row as int].code@;
+    &&& ordinary_width_zero_code(fs, width) && width < row < fs.len()
+    &&& body[4].kind == Kind::Local(Local::Push(0)) && body[4].depth == 0
+    &&& body[5].kind == Kind::Return && body[5].depth == 1
+    &&& 29 < caller.len() <= usize::MAX
+    &&& caller[28].kind == Kind::Call(width) && caller[28].depth == 1
+    &&& caller[29].kind == Kind::Local(Local::Set(7)) && caller[29].depth == 1
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_width_zero_return_path(
+    fs: Seq<Function>, bytes: Seq<u8>, row: usize, width: usize, w: Seq<ModeMachine>, o: Seq<ModeAnswer>,
+    path: DrivePath, fuel: usize,
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires ordinary_width_zero_return_site(fs, row, width), valid_program(fs, PRIMITIVES@),
+        126 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
+        mode_zero_parse_prefix(fs, bytes, w, path), ({
+            let a = w.last();
+            let call = w.len()-6;
+            let saved = w[call];
+            &&& saved.id == row && saved.vm.frame.pc == 28 && saved.vm.frame.base == 0
+            &&& a.id == width && a.vm.frame.pc == 4 && a.vm.frame.base == 0
+            &&& a.vm.stack.len() == 0 && a.slots.len() == 1 && a.slots[0].value == 19
+            &&& saved.vm.stack == a.slots && saved.vm.fuel == a.vm.fuel+8 && fuel+1 == a.vm.fuel
+            &&& a.callers == saved.callers.push(Waiting { id: row, vm: saved.vm, slots: saved.slots })
+        }),
+    ensures ({
+        let (turns, answers, extended) = out;
+        let a = w.last();
+        let call = w.len()-6;
+        let saved = w[call];
+        let b = turns.last();
+        let v = extended.v;
+        &&& turns.len() == w.len()+2 && answers.len()+1 == turns.len()
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
+        &&& extended.start == path.start && extended.budget == path.budget
+        &&& v.len() == turns.len() && extended.seg.len() == turns.len()
+        &&& v.take(path.v.len() as int) == path.v && extended.seg.take(path.seg.len() as int) == path.seg
+        &&& b == (ModeMachine { id: row, vm: b.vm, slots: saved.slots, callers: saved.callers, ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 29, ..saved.vm.frame })
+        &&& b.vm.stack == seq![expansion::lit(0)] && b.vm.fuel == fuel && b.vm.fuel+9 == saved.vm.fuel
+        &&& v[call].call(fs, v[call+1]) && v[v.len()-2].resume(fs, v.last())
+        &&& RowTrace::ordinary_shallower(v, call+1).index_of_first(true) == Some(6)
+        &&& v.last().heaps == path.v.last().heaps && extended.seg.last() == a.segment
+    }),
+{
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    let a = w.last();
+    let b = ordinary_parse_push(fs, bytes, a, path.v.last().heaps, 0, fuel);
+    assert(b.vm.stack =~= seq![expansion::lit(0)]);
+    ordinary_scalar_local_return_path(fs, bytes, w, o, path, w.len()-6, b)
+}
+
 #[verifier::spinoff_prover]
 pub(crate) proof fn ordinary_width_between_code(
     fs: Seq<Function>, bytes: Seq<u8>, parser: Parser,
@@ -14866,6 +14924,68 @@ pub(crate) proof fn ordinary_width_branch_path(
     (turns, answers, ext)
 }
 
+pub(crate) open spec fn ordinary_width_nonzero_exit_pc(result: u64) -> int {
+    if result == 1 { 28 } else if result == 3 { 48 } else { 51 }
+}
+
+pub(crate) open spec fn ordinary_width_nonzero_exit_site(
+    fs: Seq<Function>, row: usize, width: usize, result: u64,
+) -> bool {
+    let body = fs[width as int].code@;
+    let caller = fs[row as int].code@;
+    let pc = ordinary_width_nonzero_exit_pc(result);
+    &&& width < row < fs.len() && 1 <= result <= 3 && fs[width as int].args == 1
+    &&& pc+1 < body.len() <= usize::MAX
+    &&& body[pc].kind == Kind::Local(Local::Push(result)) && body[pc].depth == 0
+    &&& body[pc+1].kind == (if result == 2 { Kind::Finish } else { Kind::Return }) && body[pc+1].depth == 1
+    &&& 29 < caller.len() <= usize::MAX && caller[28].kind == Kind::Call(width)
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_width_nonzero_exit_path(
+    fs: Seq<Function>, bytes: Seq<u8>, row: usize, width: usize, result: u64,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, call: int, fuel: usize,
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires ordinary_width_nonzero_exit_site(fs, row, width, result), valid_program(fs, PRIMITIVES@),
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
+        mode_zero_parse_prefix(fs, bytes, w, path), 0 <= call < w.len()-1, ({
+            let a = w.last();
+            let saved = w[call];
+            &&& saved.id == row && saved.vm.frame.pc == 28 && saved.vm.frame.base == 0
+            &&& a.id == width && a.vm.frame.pc as int == ordinary_width_nonzero_exit_pc(result)
+            &&& a.vm.frame.base == 0 && a.vm.stack.len() == 0 && fuel+1 == a.vm.fuel
+            &&& a.callers == saved.callers.push(Waiting { id: row, vm: saved.vm, slots: saved.slots })
+        }),
+    ensures ({
+        let (turns, answers, ext) = out;
+        let a = w.last();
+        let saved = w[call];
+        let b = turns.last();
+        let v = ext.v;
+        &&& turns.len() == w.len()+2 && answers.len()+1 == turns.len()
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& mode_zero_parse_prefix(fs, bytes, turns, ext)
+        &&& ext.start == path.start && ext.budget == path.budget
+        &&& v.len() == turns.len() && ext.seg.len() == turns.len()
+        &&& v.take(path.v.len() as int) == path.v && ext.seg.take(path.seg.len() as int) == path.seg
+        &&& b == (ModeMachine { id: row, vm: b.vm, slots: saved.slots, callers: saved.callers, ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 29, ..saved.vm.frame })
+        &&& b.vm.stack == seq![expansion::lit(result)] && b.vm.fuel == fuel
+        &&& v[call].call(fs, v[call+1]) && v[v.len()-2].resume(fs, v.last())
+        &&& RowTrace::ordinary_shallower(v, call+1).index_of_first(true) == Some(w.len() as int-call)
+        &&& v.last().heaps == path.v.last().heaps && ext.seg.last() == a.segment
+    }),
+{
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    let a = w.last();
+    let b = ordinary_parse_push(fs, bytes, a, path.v.last().heaps, result, fuel);
+    assert(b.vm.stack =~= seq![expansion::lit(result)]);
+    ordinary_scalar_local_return_path(fs, bytes, w, o, path, call, b)
+}
+
+
 #[verifier::spinoff_prover]
 pub(crate) proof fn ordinary_row_width_code(
     fs: Seq<Function>, bytes: Seq<u8>, parser: Parser,
@@ -14892,6 +15012,54 @@ pub(crate) proof fn ordinary_row_width_code(
     crate::procedure::next_depth(fs, PRIMITIVES@, row as int, 21, false, 1, 0);
     crate::procedure::next_depth(fs, PRIMITIVES@, row as int, 27, false, 0, 1);
     crate::procedure::next_depth(fs, PRIMITIVES@, row as int, 28, false, 1, 1);
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_row_width_store_path(
+    fs: Seq<Function>, bytes: Seq<u8>, parser: Parser, w: Seq<ModeMachine>,
+    o: Seq<ModeAnswer>, path: DrivePath, fuel: usize,
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires parser_code(fs, bytes, parser), valid_program(fs, PRIMITIVES@),
+        30 < fs[parser.row as int].code@.len() <= usize::MAX,
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
+        mode_zero_parse_prefix(fs, bytes, w, path), ({
+            let a = w.last();
+            &&& a.id == parser.row && a.vm.frame.pc == 29 && a.vm.frame.base == 0
+            &&& a.vm.stack.len() == 1 && a.slots.len() == 24 && fuel+1 == a.vm.fuel
+        }),
+    ensures ({
+        let (turns, answers, ext) = out;
+        let a = w.last();
+        let b = turns.last();
+        &&& turns.len() == w.len()+1 && answers.len()+1 == turns.len()
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& mode_zero_parse_prefix(fs, bytes, turns, ext)
+        &&& ext.start == path.start && ext.budget == path.budget
+        &&& ext.v.len() == turns.len() && ext.seg.len() == turns.len()
+        &&& ext.v.take(path.v.len() as int) == path.v && ext.seg.take(path.seg.len() as int) == path.seg
+        &&& b == (ModeMachine { vm: b.vm, slots: a.slots.update(7, a.vm.stack.last()), ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 30, ..a.vm.frame })
+        &&& b.vm.stack.len() == 0 && b.vm.fuel == fuel
+        &&& ext.v.last().heaps == path.v.last().heaps && ext.seg.last() == a.segment
+    }),
+{
+    ordinary_row_width_code(fs, bytes, parser);
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    let a = w.last();
+    let (b, _) = ordinary_parse_init_store(fs, bytes, a, path.v.last().heaps, 7, fuel);
+    let visit = seq![a, b];
+    assert(mode_turn(fs, bytes, visit[0], visit[1], moved()));
+    assert(projected_parse_kind(fs, bytes, a));
+    let (turns, answers, ext) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
+    let i = w.len()-1;
+    assert(turns.last() == b && turns[i+1] == b);
+    ordinary_line_project_record_at(fs, bytes, turns, ext, i+1);
+    reveal(mode_zero_parse_prefix);
+    assert(ext.v.last() == ext.v[i+1]);
+    ordinary_parse_count_history(fs, bytes, ext.v, i, i+1);
+    (turns, answers, ext)
 }
 
 #[verifier::spinoff_prover]
@@ -14924,7 +15092,9 @@ pub(crate) proof fn ordinary_row_width_call_path(
         &&& extended.v.len() == turns.len() && extended.seg.len() == turns.len()
         &&& extended.v.take(path.v.len() as int) == path.v
         &&& extended.seg.take(path.seg.len() as int) == path.seg
-        &&& saved.id == parser.row && saved.vm.frame.pc == 28
+        &&& saved == (ModeMachine { vm: saved.vm, ..a })
+        &&& saved.vm.frame == (crate::control::ReplayFrame { pc: 28, ..a.vm.frame })
+        &&& saved.vm.fuel == fuel+1
         &&& saved.slots == a.slots && saved.vm.stack == seq![a.slots[6]]
         &&& b.id == parser.width && b.vm.frame.pc == 0 && b.vm.frame.base == 0
         &&& b.vm.frame.depth == a.vm.frame.depth+1
@@ -16447,34 +16617,35 @@ pub(crate) proof fn ordinary_lookup_zero_return_path(
     let heaps = path.v.last().heaps;
     let b = ordinary_parse_push(fs, bytes, a, heaps, 0, fuel);
     assert(b.vm.stack =~= seq![expansion::lit(0)]);
-    ordinary_lookup_resume_path(fs, bytes, row, lookup, w, o, path, j-34, b)
+    ordinary_scalar_local_return_path(fs, bytes, w, o, path, j-34, b)
 }
 
 // Both Return and Finish resume the saved caller with the prepared word.
 #[verifier::spinoff_prover]
-proof fn ordinary_lookup_resume_path(
-    fs: Seq<Function>, bytes: Seq<u8>, row: usize, lookup: usize,
+proof fn ordinary_scalar_local_return_path(
+    fs: Seq<Function>, bytes: Seq<u8>,
     w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, call: int, b: ModeMachine,
 ) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
-    requires lookup < row < fs.len(), valid_program(fs, PRIMITIVES@),
-        18 < fs[row as int].code@.len() <= usize::MAX,
-        fs[row as int].code@[17].kind == Kind::Call(lookup), fs[lookup as int].args == 3,
+    requires valid_program(fs, PRIMITIVES@),
         121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
         ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
         mode_zero_parse_prefix(fs, bytes, w, path),
         0 <= call < w.len()-1, ({
             let caller = w[call];
             let a = w.last();
-            let code = fs[lookup as int].code@;
+            let code = fs[a.id as int].code@;
             let ret = code[b.vm.frame.pc as int];
-            &&& caller.id == row && caller.vm.frame.pc == 17 && caller.vm.frame.base == 0
-            &&& a.id == lookup && a.vm.frame.base == 0
+            &&& a.id < caller.id < fs.len() && caller.vm.frame.base == 0
+            &&& fs[a.id as int].args > 0
+            &&& caller.vm.frame.pc+1 < fs[caller.id as int].code@.len() <= usize::MAX
+            &&& fs[caller.id as int].code@[caller.vm.frame.pc as int].kind == Kind::Call(a.id)
+            &&& a.vm.frame.base == 0
             &&& a.vm.frame.pc < b.vm.frame.pc < code.len() <= usize::MAX
             &&& code[a.vm.frame.pc as int].kind is Local
             &&& matches!(ret.kind, Kind::Return | Kind::Finish)
             &&& ret.depth == 1 && b.vm.stack.len() == 1
             &&& b == (ModeMachine { vm: b.vm, ..a }) && b.vm.frame.base == 0
-            &&& b.callers == caller.callers.push(Waiting { id: row, vm: caller.vm, slots: caller.slots })
+            &&& b.callers == caller.callers.push(Waiting { id: caller.id, vm: caller.vm, slots: caller.slots })
             &&& mode_turn(fs, bytes, a, b, moved())
         }),
     ensures ({
@@ -16492,8 +16663,8 @@ proof fn ordinary_lookup_resume_path(
         &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
         &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
         &&& turns[j+1] == b
-        &&& back == (ModeMachine { id: row, vm: back.vm, slots: caller.slots, callers: caller.callers, ..a })
-        &&& back.vm.frame == (crate::control::ReplayFrame { pc: 18, ..caller.vm.frame })
+        &&& back == (ModeMachine { id: caller.id, vm: back.vm, slots: caller.slots, callers: caller.callers, ..a })
+        &&& back.vm.frame == (crate::control::ReplayFrame { pc: (caller.vm.frame.pc+1) as usize, ..caller.vm.frame })
         &&& back.vm.stack == b.vm.stack && back.vm.fuel == b.vm.fuel
         &&& v[call].call(fs, v[call+1]) && v[j+1].resume(fs, v[j+2])
         &&& v[j+1].callers == v[call].callers.push(v[call].active)
@@ -16548,7 +16719,7 @@ proof fn ordinary_lookup_resume_path(
     assert(mode_zero_parse_prefix(fs, bytes, turns, extended));
     let saved = v[call];
     assert(saved == caller.launch_point(saved.heaps));
-    assert(saved.active.kind(fs) == Kind::Call(lookup) && saved.active.vm_ticks(fs) == 3);
+    assert(saved.active.kind(fs) == Kind::Call(a.id));
     RowTrace::launch_vm_step(fs, bytes, v, call);
     assert(saved.call(fs, v[call+1]));
     assert(q.callers =~= saved.callers.push(saved.active));
@@ -17001,7 +17172,7 @@ pub(crate) proof fn ordinary_lookup_compare_return_path(
         ordinary_parse_push(fs, bytes, a, heaps, 0, fuel)
     };
     let call = w.len()-1-(if matched { 42int } else { 43int });
-    ordinary_lookup_resume_path(fs, bytes, row, lookup, w, o, path, call, b)
+    ordinary_scalar_local_return_path(fs, bytes, w, o, path, call, b)
 }
 
 #[verifier::spinoff_prover]
