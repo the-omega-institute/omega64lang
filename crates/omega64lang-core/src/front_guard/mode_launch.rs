@@ -14297,12 +14297,13 @@ proof fn ordinary_lookup_resume_path(
             let caller = w[call];
             let a = w.last();
             let code = fs[lookup as int].code@;
+            let ret = code[b.vm.frame.pc as int];
             &&& caller.id == row && caller.vm.frame.pc == 17 && caller.vm.frame.base == 0
             &&& a.id == lookup && a.vm.frame.base == 0
             &&& a.vm.frame.pc < b.vm.frame.pc < code.len() <= usize::MAX
             &&& code[a.vm.frame.pc as int].kind is Local
-            &&& matches!(code[b.vm.frame.pc as int].kind, Kind::Return | Kind::Finish)
-            &&& code[b.vm.frame.pc as int].depth == 1 && b.vm.stack.len() == 1
+            &&& matches!(ret.kind, Kind::Return | Kind::Finish)
+            &&& ret.depth == 1 && b.vm.stack.len() == 1
             &&& b == (ModeMachine { vm: b.vm, ..a }) && b.vm.frame.base == 0
             &&& b.callers == caller.callers.push(Waiting { id: row, vm: caller.vm, slots: caller.slots })
             &&& mode_turn(fs, bytes, a, b, moved())
