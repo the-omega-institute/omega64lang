@@ -88753,6 +88753,7 @@ pub(crate) use mode_launch::{
     ordinary_row_width_store_path,
     ordinary_row_header_site, ordinary_row_header_code, ordinary_row_header_arguments_path,
     ordinary_row_workspace_site, ordinary_row_workspace_code, ordinary_row_workspace_path,
+    ordinary_row_operand_head_site, ordinary_row_operand_head_code, ordinary_row_operand_head_path,
     ordinary_width_zero_return_site, ordinary_width_zero_return_path,
     ordinary_width_nonzero_exit_pc, ordinary_width_nonzero_exit_site, ordinary_width_nonzero_exit_path,
     ordinary_lookup_long_first_code, ordinary_lookup_long_first_start,

@@ -4473,6 +4473,54 @@ pub(super) fn ordinary_row_workspace_read(
 }
 
 
+// Tick the original operand loop and save the result of Get9, Push1, Add, Set10.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_row_operand_head_read(
+    h: &mut H, previous: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+) -> (out: (u64, Ghost<Seq<H>>))
+    requires ({
+        let (fs, bytes, files, row, p) = site;
+        &&& crate::front_guard::ordinary_row_operand_head_site(fs, row)
+        &&& procedure::valid_program(fs, PRIMITIVES@)
+        &&& p.located(fs, bytes, row, files) && p.at[38].live
+    }),
+        previous < u64::MAX, old(h).fault == 0 && old(h).stack@.len() == 0 && old(h).fuel >= 8,
+    ensures ({
+        let (index, states) = out;
+        let s = states@;
+        &&& index as int == previous as int+1 && s.len() == 4 && s[3] == *final(h)
+        &&& s[0].fuel+2 == old(h).fuel && s[1].fuel+3 == old(h).fuel
+        &&& s[2].fuel+7 == old(h).fuel && s[3].fuel+8 == old(h).fuel
+        &&& s[2].stack@ == seq![index]
+        &&& word_result(0, previous, 1, s[2].stack@.last())
+        &&& final(h).fault == 0 && final(h).stack@.len() == 0 && final(h).fuel+8 == old(h).fuel
+        &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && site.4.at[43].live
+    }),
+{
+    proof {
+        let (fs, bytes, files, row, p) = site;
+        reveal(procedure::valid_program);
+        render::flow::follow(p, fs, bytes, files, row, 38, 39);
+        render::flow::follow(p, fs, bytes, files, row, 39, 40);
+        render::flow::follow(p, fs, bytes, files, row, 40, 41);
+        render::flow::follow(p, fs, bytes, files, row, 41, 42);
+        render::flow::follow(p, fs, bytes, files, row, 42, 43);
+        assert forall |i: int| 38 <= i < 43 implies #[trigger] p.emit[i] by {
+            render::flow::emitted(p, fs, bytes, files, row, i);
+            ordinary_guard_statement(p, fs, bytes, files, row, i);
+        }
+    }
+    let _ = h.tick();
+    let mut index = previous;
+    let Ghost(states) = ordinary_cursor_increment(h, &mut index);
+    proof {
+        assert(word_result(0, previous, 1, states[2].stack@.last()));
+    }
+    (index, Ghost(states))
+}
+
+
 // Save and reload the word returned by the original lookup call.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_row_name_result_read(

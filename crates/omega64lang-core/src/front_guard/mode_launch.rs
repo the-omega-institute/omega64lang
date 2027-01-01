@@ -5291,6 +5291,99 @@ pub(crate) proof fn ordinary_row_workspace_path(
 }
 
 
+pub(crate) open spec fn ordinary_row_operand_head_site(fs: Seq<Function>, row: usize) -> bool {
+    let code = fs[row as int].code@;
+    &&& row < fs.len() && 43 < code.len() <= usize::MAX
+    &&& code[38].kind == Kind::Loop && code[38].depth == 0
+    &&& code[39].kind == Kind::Local(Local::Get(9)) && code[39].depth == 0
+    &&& code[40].kind == Kind::Local(Local::Push(1)) && code[40].depth == 1
+    &&& code[41].kind == Kind::Op(0) && code[41].depth == 2
+    &&& code[42].kind == Kind::Local(Local::Set(10)) && code[42].depth == 1
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_row_operand_head_code(fs: Seq<Function>, bytes: Seq<u8>, parser: Parser)
+    requires parser_code(fs, bytes, parser), valid_program(fs, PRIMITIVES@),
+        fs[parser.row as int].code@.len() <= usize::MAX,
+    ensures ordinary_row_operand_head_site(fs, parser.row),
+{
+    row_code::parser_facts(fs, bytes, parser);
+    ordinary_row_workspace_code(fs, bytes, parser);
+    let row = parser.row as int;
+    crate::audit_rules::numeric_row(0);
+    crate::procedure::next_depth(fs, PRIMITIVES@, row, 37, false, 1, 0);
+    crate::procedure::next_depth(fs, PRIMITIVES@, row, 38, false, 0, 0);
+    crate::procedure::next_depth(fs, PRIMITIVES@, row, 39, false, 0, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, row, 40, false, 0, 1);
+    crate::procedure::next_depth(fs, PRIMITIVES@, row, 41, false, 2, 1);
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_row_operand_head_path(
+    fs: Seq<Function>, bytes: Seq<u8>, row: usize, w: Seq<ModeMachine>, o: Seq<ModeAnswer>,
+    path: DrivePath, steps: Seq<(Seq<u64>, u64)>, after: ReplaySegment, recorded: OrdinaryRecordedWrite,
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires ordinary_row_operand_head_site(fs, row), valid_program(fs, PRIMITIVES@),
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
+        mode_zero_parse_prefix(fs, bytes, w, path), ({
+            let a = w.last();
+            let previous = a.slots[9];
+            &&& a.id == row && a.vm.frame.pc == 38 && a.vm.frame.base == 0
+            &&& a.vm.stack.len() == 0 && a.slots.len() == 24
+            &&& steps.len() == 4 && steps[0].1+2 == a.vm.fuel && steps[1].1+3 == a.vm.fuel
+            &&& steps[2].1+7 == a.vm.fuel && steps[3].1+8 == a.vm.fuel
+            &&& steps[2].0.len() == 1
+            &&& crate::audit_rules::word_result(0, previous.value, 1, steps[2].0[0])
+            &&& expansion::transition(&a.segment, &after, expansion::Expansion::Numeric(0, previous, expansion::lit(1)),
+                Ok((recorded.0, Some(recorded.1))))
+        }),
+    ensures ({
+        let (turns, answers, ext) = out;
+        let a = w.last();
+        let b = turns.last();
+        &&& turns.len() == w.len()+5 && answers.len()+1 == turns.len()
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& mode_zero_parse_prefix(fs, bytes, turns, ext)
+        &&& ext.start == path.start && ext.budget == path.budget
+        &&& ext.v.len() == turns.len() && ext.seg.len() == turns.len()
+        &&& ext.v.take(path.v.len() as int) == path.v && ext.seg.take(path.seg.len() as int) == path.seg
+        &&& b == (ModeMachine { vm: b.vm, segment: after, slots: a.slots.update(10, recorded.1.0), ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 43, ..a.vm.frame })
+        &&& b.vm.stack.len() == 0 && b.vm.fuel == steps[3].1
+        &&& ext.v.last().heaps == path.v.last().heaps && ext.seg.last() == after
+    }),
+{
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    let a = w.last();
+    let heaps = path.v.last().heaps;
+    let head = ordinary_parse_guard_loop(fs, bytes, a, heaps, (steps[0].1+1) as usize);
+    let (read, _) = ordinary_launch_tail_get(fs, bytes, head, heaps, 9, steps[0].1 as usize);
+    let args = ordinary_parse_push(fs, bytes, read, heaps, 1, steps[1].1 as usize);
+    assert(args.vm.stack =~= seq![a.slots[9], expansion::lit(1)]);
+    let added = ordinary_parse_recorded_numeric(fs, bytes, args, heaps, 0, steps[2], after, recorded);
+    let (stored, _) = ordinary_parse_init_store(fs, bytes, added, heaps, 10, steps[3].1 as usize);
+    let visit = seq![a, head, read, args, added, stored];
+    assert forall |k: int| 0 <= k < 5 implies ({
+        let state = #[trigger] visit[k];
+        &&& mode_turn(fs, bytes, state, visit[k+1], moved())
+        &&& state.callers == a.callers
+        &&& state.id < fs.len() && state.vm.frame.pc < fs[state.id as int].code@.len()
+        &&& projected_parse_kind(fs, bytes, state)
+        &&& projected_buffer_growth(fs[state.id as int].code@[state.vm.frame.pc as int].kind, state.vm.stack) == 0
+    }) by { assert(k == 0 || k == 1 || k == 2 || k == 3 || k == 4); }
+    let (turns, answers, ext) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
+    let i = w.len()-1;
+    assert(turns.last() == stored && turns[i+5] == stored);
+    ordinary_line_project_record_at(fs, bytes, turns, ext, i+5);
+    reveal(mode_zero_parse_prefix);
+    assert(ext.v.last() == ext.v[i+5]);
+    ordinary_parse_count_history(fs, bytes, ext.v, i, i+5);
+    (turns, answers, ext)
+}
+
+
 pub(crate) open spec fn ordinary_field_count_site(fs: Seq<Function>, fields: usize) -> bool {
     let c = fs[fields as int].code@;
     &&& fields < fs.len() && c.len() == 85

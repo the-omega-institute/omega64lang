@@ -15752,6 +15752,72 @@ fn ordinary_row_workspace_model(
 }
 
 
+// Enter one original operand visit and keep the tagged value saved by Set10.
+#[verifier::spinoff_prover]
+fn ordinary_row_operand_head_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, previous: ReplayWord, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(parser): Ghost<crate::front_guard::Parser>, Ghost(p): Ghost<render::Positions>,
+    Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<(ReplayWord, Ghost<OrdinaryLineTrace>), crate::scalar_closure::SealFault>)
+    requires crate::front_guard::parser_code(fs, compiler@, parser), procedure::valid_program(fs, procedure::PRIMITIVES@),
+        fs[parser.row as int].code@.len() <= usize::MAX,
+        p.located(fs, compiler@, parser.row, files) && p.at[38].live, previous.value < u64::MAX,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == parser.row && a.vm.frame.pc == 38 && a.vm.frame.base == 0 && a.vm.stack.len() == 0
+            &&& a.slots.len() == 24 && a.slots[9] == previous
+            &&& a.vm.fuel == old(h).fuel && a.segment == *old(segment) && a.segment.shaped()
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+        }),
+        old(h).fault == 0 && old(h).stack@.len() == 0 && 8 <= old(h).fuel <= usize::MAX,
+    ensures final(h).fault == 0 && final(h).stack@.len() == 0 && final(h).fuel+8 == old(h).fuel,
+        old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(segment).shaped(),
+        out.is_ok() ==> ({
+            let (index, view) = out.unwrap();
+            let (w, o, path) = view@;
+            let a = trace.0.last();
+            let b = w.last();
+            &&& ordinary_line_extends(trace, view@)
+            &&& w.len() == trace.0.len()+5 && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& index.value as int == previous.value as int+1 && expansion::sourced(final(segment), index)
+            &&& b == (ModeMachine { vm: b.vm, segment: *final(segment), slots: a.slots.update(10, index), ..a })
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: 43, ..a.vm.frame })
+            &&& b.vm.stack.len() == 0 && b.vm.fuel == final(h).fuel && p.at[43].live
+            &&& path.v.last().heaps == trace.2.v.last().heaps && path.seg.last() == *final(segment)
+        }),
+{
+    proof {
+        crate::front_guard::ordinary_row_operand_head_code(fs, compiler@, parser);
+    }
+    let (index, Ghost(states)) = binary::ordinary_row_operand_head_read(
+        h, previous.value, Ghost((fs, compiler@, files, parser.row, p)));
+    let (seal, written) = segment.expand(expansion::Expansion::Numeric(0, previous, crate::control::literal(1)))?;
+    let written = written.unwrap();
+    let ghost steps = Seq::new(states.len(), |i: int| (states[i].stack@, states[i].fuel));
+    let ghost (w, o, path) = trace;
+    proof {
+        assert(steps[2] == (states[2].stack@, states[2].fuel));
+        assert(steps[2].0 =~= seq![index]);
+        assert(w.last().slots[9] == previous);
+    }
+    let ghost next = crate::front_guard::ordinary_row_operand_head_path(
+        fs, compiler@, parser.row, w, o, path, steps, *segment, (seal, written));
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+        assert(ordinary_line_extends(trace, next));
+        assert(written.0.value == index);
+    }
+    Ok((written.0, Ghost(next)))
+}
+
+
 // Finish a short lookup and use its original zero as the parent's condition.
 #[verifier::spinoff_prover]
 fn ordinary_operation_lookup_short_case(
