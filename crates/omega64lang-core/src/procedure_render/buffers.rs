@@ -12662,14 +12662,15 @@ fn ordinary_unknown_message_call_model(
             &&& p.at[25].live && q.located(fs, compiler@, parser.message, files) && q.at[0].live
         }),
 {
+    let ghost (w, o, path) = trace;
     proof {
         crate::front_guard::ordinary_unknown_message_call_code(fs, compiler@, parser);
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
         assert(render::has_positions(fs, compiler@, files, parser.message));
     }
     let ghost q = choose |q: render::Positions| #[trigger] q.located(fs, compiler@, parser.message, files);
     let (slots, _) = binary::ordinary_unknown_message_call_enter(
         h, Ghost((fs, compiler@, files, parser.row, parser.message, p, q)));
-    let ghost (w, o, path) = trace;
     let ghost receipt = crate::front_guard::ordinary_unknown_message_call_path(
         fs, compiler@, parser.row, parser.message, w, o, path, h.fuel as usize, slots@);
     proof { assert(ordinary_line_extends(trace, receipt)); }

@@ -13299,7 +13299,7 @@ pub(crate) proof fn ordinary_unknown_message_call_code(fs: Seq<Function>, bytes:
     assert(row_code::shape(fs, parser.message, 2, 2));
     assert(row_code::message_code(fs[parser.message as int].code@, bytes, parser));
     assert(fs[row].slots == 24 && parser.message < parser.row < fs.len());
-    assert(matches!(code[22].kind, Kind::Text { .. }));
+    assert(code[22].kind is Text);
     assert(crate::procedure::valid_function(fs, PRIMITIVES@, row));
     assert(crate::procedure::valid_function(fs, PRIMITIVES@, parser.message as int));
     crate::procedure::next_depth(fs, PRIMITIVES@, row, 21, true, 1, 0);
