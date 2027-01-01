@@ -4062,6 +4062,77 @@ pub(super) fn ordinary_width_between_args_read(
     }
 }
 
+// Read the next Eq in width while keeping the accumulated word below it.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_width_fold_eq_read(
+    h: &mut H, operation: u64, literal: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions, int)>,
+) -> (out: Ghost<Seq<(Seq<u64>, u64)>>)
+    requires ({
+        let (fs, bytes, files, width, p, pc) = site;
+        &&& crate::front_guard::ordinary_width_fold_site(fs, width, pc, literal)
+        &&& procedure::valid_program(fs, PRIMITIVES@)
+        &&& p.located(fs, bytes, width, files) && p.at[pc].live
+    }),
+        old(h).fault == 0 && old(h).stack@.len() == 1 && old(h).fuel >= 6,
+    ensures final(h).fault == 0 && old(h).env(final(h)) && final(h).heap@ == old(h).heap@,
+        final(h).stack@ == old(h).stack@.push((operation == literal) as u64),
+        final(h).fuel+6 == old(h).fuel && site.4.at[site.5+3].live,
+        ({
+            let s = out@;
+            &&& s.len() == 3
+            &&& s[0].0 == old(h).stack@.push(operation) && s[0].1+1 == old(h).fuel
+            &&& s[1].0 == s[0].0.push(literal) && s[1].1+2 == old(h).fuel
+            &&& s[2] == (final(h).stack@, final(h).fuel)
+        }),
+{
+    proof {
+        let (fs, bytes, files, width, p, pc) = site;
+        reveal(procedure::valid_program);
+        render::flow::follow(p, fs, bytes, files, width, pc, pc+1);
+        render::flow::follow(p, fs, bytes, files, width, pc+1, pc+2);
+        render::flow::follow(p, fs, bytes, files, width, pc+2, pc+3);
+        assert forall |i: int| pc <= i < pc+3 implies #[trigger] p.emit[i] by {
+            assert(i == pc || i == pc+1 || i == pc+2);
+            render::flow::emitted(p, fs, bytes, files, width, i);
+            ordinary_guard_statement(p, fs, bytes, files, width, i);
+        }
+    }
+    let _ = h.p(operation);
+    let ghost read = (h.stack@, h.fuel);
+    let _ = h.p(literal);
+    let ghost pushed = (h.stack@, h.fuel);
+    let _ = h.op(10);
+    let ghost observed = seq![read, pushed, (h.stack@, h.fuel)];
+    Ghost(observed)
+}
+
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_width_guard_or_read(
+    h: &mut H, Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions, int)>,
+)
+    requires ({
+        let (fs, bytes, files, width, p, pc) = site;
+        &&& width < fs.len() && 0 <= pc && pc+1 < fs[width as int].code@.len()
+        &&& fs[width as int].code@[pc].kind == Kind::Op(8)
+        &&& procedure::valid_program(fs, PRIMITIVES@)
+        &&& p.located(fs, bytes, width, files) && p.at[pc].live
+    }),
+        old(h).fault == 0 && old(h).stack@.len() == 2 && old(h).fuel >= 4,
+    ensures final(h).fault == 0 && old(h).env(final(h)) && final(h).heap@ == old(h).heap@,
+        final(h).stack@ == seq![old(h).stack@[0] | old(h).stack@[1]],
+        final(h).fuel+4 == old(h).fuel && site.4.at[site.5+1].live,
+{
+    proof {
+        let (fs, bytes, files, width, p, pc) = site;
+        reveal(procedure::valid_program);
+        render::flow::follow(p, fs, bytes, files, width, pc, pc+1);
+        render::flow::emitted(p, fs, bytes, files, width, pc);
+        ordinary_guard_statement(p, fs, bytes, files, width, pc);
+    }
+    let _ = h.op(8);
+}
+
 // Save and reload the word returned by the original lookup call.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_row_name_result_read(
