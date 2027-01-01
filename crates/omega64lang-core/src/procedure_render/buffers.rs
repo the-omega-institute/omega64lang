@@ -11999,6 +11999,7 @@ fn ordinary_lookup_compare_model(
             let a = trace.0.last();
             let b = turns.last();
             let count = if same { 3nat } else { 4nat };
+            let comparison = path.v[j+2].active.vm.stack[0];
             &&& same == (old(h).heap@[a.vm.stack[0].value as int]@ == old(h).heap@[word as int]@)
             &&& ordinary_line_extends(trace, receipt@)
             &&& turns.len() == trace.0.len()+count && answers.len() == trace.1.len()+count
@@ -12010,7 +12011,7 @@ fn ordinary_lookup_compare_model(
             &&& path.v[j+1].moved(fs, compiler@, path.v[j+2],
                 path.v[j+1].dispatch_input(fs, path.v[j+2]))
             &&& (exists |r: expansion::Receipt| #[trigger] expansion::transition(
-                &path.seg[j+2], &path.seg[j+3], expansion::Expansion::Condition(expansion::lit(same as u64)), r)
+                &path.seg[j+2], &path.seg[j+3], expansion::Expansion::Condition(comparison), r)
                 && r.is_ok() && r.unwrap().1.is_some())
             &&& turns[j+3].vm.frame.pc == (if same { 44usize } else { 47usize })
             &&& b == (ModeMachine { vm: b.vm, segment: *final(segment), ..a })
@@ -12048,6 +12049,7 @@ fn ordinary_lookup_compare_model(
     proof {
         let j = w.len()-1;
         assert(ordinary_line_extends(trace, next));
+        assert(next.2.v[j+2].active.vm.stack[0] == bit);
         assert(exists |r: expansion::Receipt| #[trigger] expansion::transition(
             &next.2.seg[j+2], &next.2.seg[j+3], expansion::Expansion::Condition(bit), r)
             && r.is_ok() && r.unwrap().1.is_some()) by {
