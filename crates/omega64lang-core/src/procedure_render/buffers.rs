@@ -1958,18 +1958,40 @@ fn ordinary_launch_entry(
 verus! {
 use vstd::string::StringSliceAdditionalSpecFns;
 
-// A returned string is the UTF-8 result of the original bounded read.
+// The host supplies the outcome together with the original bounded read request.
+#[derive(Clone, Copy)]
+struct NativeReadReceipt<'a> {
+    argument: usize,
+    path: &'a str,
+    limit: u64,
+    destination: u64,
+    result: Result<&'a str, ()>,
+}
+
 // None means the native control flow never reached that read.
-type NativeRead<'a> = Option<Result<&'a str, ()>>;
+type NativeRead<'a> = Option<NativeReadReceipt<'a>>;
 
 spec fn native_read_error(read: NativeRead) -> bool {
-    matches!(read, Some(Err(())))
+    matches!(read, Some(NativeReadReceipt { result: Err(()), .. }))
 }
 
 spec fn native_read_bytes(read: NativeRead) -> Seq<u8> {
     match read {
-        Some(Ok(text)) => text.spec_bytes(),
+        Some(NativeReadReceipt { result: Ok(text), .. }) => text.spec_bytes(),
         _ => Seq::empty(),
+    }
+}
+
+spec fn native_read_at(argv: Seq<String>, read: NativeRead, argument: usize) -> bool {
+    match read {
+        Some(receipt) => {
+            &&& argument < argv.len()
+            &&& receipt.argument == argument
+            &&& receipt.path@ == argv[argument as int]@
+            &&& receipt.limit == 524289
+            &&& receipt.destination == argument as u64
+        },
+        None => true,
     }
 }
 
@@ -1979,6 +2001,7 @@ spec fn native_ordinary_reads(argv: Seq<String>, source: NativeRead, table: Nati
     &&& source.is_some() == (argv.len() == 4)
     &&& table.is_some() == (source.is_some() && !native_read_error(source)
         && native_read_bytes(source).len() <= 524288)
+    &&& native_read_at(argv, source, 1) && native_read_at(argv, table, 2)
     &&& native_read_bytes(source).len() <= 524289 && native_read_bytes(table).len() <= 524289
 }
 
@@ -1995,8 +2018,8 @@ fn native_read_arguments<'a>(read: NativeRead<'a>) -> (result: (bool, &'a [u8]))
     ensures result.0 == native_read_error(read), result.1@ == native_read_bytes(read),
 {
     match read {
-        Some(Ok(text)) => (false, text.as_bytes()),
-        Some(Err(())) => (true, &[]),
+        Some(NativeReadReceipt { result: Ok(text), .. }) => (false, text.as_bytes()),
+        Some(NativeReadReceipt { result: Err(()), .. }) => (true, &[]),
         None => (false, &[]),
     }
 }
@@ -2009,6 +2032,7 @@ fn native_launch_arguments<'a>(argv: &[String], source: NativeRead<'a>, table: N
         args.src_error == native_read_error(source), args.source@ == native_read_bytes(source),
         args.aux_error == native_read_error(table), args.extra@ == native_read_bytes(table),
         args.status() == native_ordinary_status(source, table),
+        source.is_some() && table.is_some() ==> !native_ordinary_reads(argv@, table, source),
 {
     let (src_error, source_bytes) = native_read_arguments(source);
     let (aux_error, extra) = native_read_arguments(table);
