@@ -10529,6 +10529,7 @@ fn ordinary_first_row_count_model(
             &&& ordinary_line_fields_input(final(h), final(segment), fs, compiler@, sites.parse, next, 1, cursor, input)
             &&& counted.value == *final(count) == 1 && expansion::sourced(final(segment), counted)
             &&& a.slots == trace.0.last().slots.update(4, counted) && a.heap == trace.0.last().heap
+            &&& next.2.v.last().heaps == trace.2.v.last().heaps
             &&& old(h).heap@ == final(h).heap@ && final(h).fuel == 499999768 && parse_at.at[19].live
             &&& final(h).fuel >= ordinary_line_fields_cost(input, cursor)+15
             &&& final(h).fuel >= need+(if handles > 0 { 15int } else { 0 })
@@ -10606,6 +10607,8 @@ fn ordinary_first_counted_row_model(
             let (ready, before) = receipt@;
             &&& ordinary_line_extends(trace, ready) && ready.0.len() >= 121
             &&& before.heap@ == old(h).heap@ && before.fuel == 499999768
+            &&& ready.2.v.last().heaps.last().used() <= ordinary_initial_replay_charge()+64
+            &&& ready.2.v.last().heaps.last().words().len() == 44
             &&& ready.0.last().slots == trace.0.last().slots.update(4, counted)
             &&& *final(count) == 1
             &&& counted.value == *final(count) && expansion::sourced(final(segment), counted)
@@ -10644,6 +10647,9 @@ fn ordinary_first_counted_row_model(
     proof {
         assert(ordinary_line_extends(trace, ready) && ready.0.len() >= 121);
         assert(before.heap@ == old(h).heap@ && before.fuel == 499999768);
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, ready.0, ready.2);
+        assert(ready.2.v.last().heaps == trace.2.v.last().heaps);
+        assert(ready.2.v.last().heaps.last().words().len() == 44);
         assert(ready.0.last().slots == trace.0.last().slots.update(4, counted));
         assert(counted.value == *count == 1 && expansion::sourced(segment, counted));
         assert(locals@ =~= seq![rows, names, index, counted.value]);
@@ -10789,6 +10795,7 @@ fn ordinary_first_row_operation_field(
         let (field, view) = out.unwrap();
         let (w, o, path) = view@;
         let a = w.last();
+        let run = scan.3@.0.2;
         &&& ordinary_line_extends(scan.3@.0.0, view@)
         &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
         &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
@@ -10809,6 +10816,9 @@ fn ordinary_first_row_operation_field(
         }
         &&& final(h).heap@ == old(h).heap@ && old(h).env(final(h))
         &&& final(h).fault == 0 && final(h).fuel + 15 == old(h).fuel
+        &&& run.log.len() == scan.1 <= 5
+        &&& crate::front_guard::scan_cost(input, 0, &trace.2.v.last().heaps.last(), run)
+        &&& path.v.last().heaps.last() == run.heap.last()
         &&& crate::front_guard::token_bytes(&path.v.last().heaps.last(), field,
             crate::front_guard::source_field(input, 0, 0nat))
     }),
@@ -10854,6 +10864,7 @@ fn ordinary_first_row_operation_field(
         Ghost(files), Ghost(row_at), Ghost(sites.row), Ghost(ready), Ghost(field_bytes));
     proof {
         ordinary_line_chain(start, ready, selected);
+        assert(selected.2.v.last().heaps.last() == field_heap);
         if ordinary_launch_names(trace.2, before.heap@) {
             assert(ordinary_line_extends(trace, start));
             ordinary_line_chain(trace, start, selected);
@@ -10863,6 +10874,63 @@ fn ordinary_first_row_operation_field(
         assert(field == field_heap.words()[table.value as int]@[0] && field > table.value);
     }
     Ok((field, Ghost(selected)))
+}
+
+// The same scanned heap reaches either missing-operation branch. Its original
+// first-line debit leaves room for the diagnostic with count equal to one.
+#[verifier::spinoff_prover]
+proof fn ordinary_first_row_diagnostic_allowance(
+    fs: Seq<procedure::Function>, bytes: Seq<u8>, input: Seq<u8>, ready: OrdinaryLineTrace,
+    run: crate::front_guard::FieldTrace, resumed: OrdinaryLineTrace, h: &H, length: u64,
+)
+    requires 0 < crate::front_guard::line_limit(input, 0) <= input.len() <= 524288,
+        crate::front_guard::mode_zero_parse_prefix(fs, bytes, resumed.0, resumed.2),
+        resumed.2.v.len() == resumed.0.len(),
+        ({
+            let before = ready.2.v.last().heaps.last();
+            let point = resumed.0.last();
+            let limit = crate::front_guard::line_limit(input, 0);
+            let (ticks, _, _) = crate::front_guard::FieldTrace::ordinary_remaining(input, 0, limit, 0);
+            &&& before.used() <= ordinary_initial_replay_charge()+64 && before.words().len() == 44
+            &&& crate::front_guard::scan_cost(input, 0, &before, run) && run.log.len() <= 5
+            &&& run.heap.last() == resumed.2.v.last().heaps.last()
+            &&& point.vm.frame.pc == 22 && point.slots.len() == 24 && point.slots[4].value == 1
+            &&& point.heap.words() == h.heap@ && point.heap.free() == h.memory && point.vm.fuel == h.fuel
+            &&& h.fault == 0 && h.stack@.len() == 0
+            &&& h.fuel + ordinary_line_fields_cost(input, expansion::lit(0)) + ticks
+                + (if length < 2 { 71int } else { 127 }) == 499999768
+        }),
+    ensures ({
+        let heap = resumed.2.v.last().heaps.last();
+        let point = resumed.0.last();
+        &&& heap.used() <= 1574013 && h.heap@.len() == 45+run.log.len() <= 50
+        &&& heap.used()+17 <= crate::mode_transfer::quota()
+        &&& heap.used()+36 <= crate::mode_transfer::quota()
+        &&& point.heap.active()+36 <= 32_000_000
+        &&& 6 <= point.heap.size() && point.heap.size()+2 <= crate::buffer_rules::HANDLE_LIMIT+1
+        &&& h.admissible() && h.memory >= 136 && h.memory >= 288 && h.fuel >= 17
+        &&& crate::business_render::decimal(point.slots[4].value) == seq![49u8]
+    }),
+{
+    crate::front_guard::ordinary_parse_path_heap(fs, bytes, resumed.0, resumed.2);
+    crate::buffer_rules::byte_units();
+    let before = ready.2.v.last().heaps.last();
+    let heap = resumed.2.v.last().heaps.last();
+    let point = resumed.0.last();
+    let fields = run.log.len();
+    assert(before.used() <= 1049720);
+    assert(run.bytes(fields) <= input.len());
+    assert(heap.used() <= 1574013 && heap.active() <= heap.used());
+    assert(h.heap@.len() == 45+fields <= 50);
+    assert(crate::mode_heap::covered(&heap, &point.heap));
+    assert(256_000_000 - h.memory <= 8 * heap.used());
+    assert(h.memory >= 243407896);
+
+    let limit = crate::front_guard::line_limit(input, 0);
+    crate::front_guard::FieldTrace::ordinary_remaining_nonnegative(input, 0, limit, 0);
+    assert(ordinary_line_fields_cost(input, expansion::lit(0)) <= 30*limit+31);
+    assert(h.fuel >= 439181256);
+    assert(crate::business_render::decimal(1) == seq![49u8]);
 }
 
 type NativeOrdinaryFirstLine = (crate::scalar_closure::ReplaySegment, ReplayWord, OrdinaryRowScan,
@@ -10888,6 +10956,8 @@ fn ordinary_first_line_from_native_guard(
         &&& ordinary_line_extends(admitted, ready) && ready.0.len() >= 121
         &&& ordinary_launch_names(ready.2, before.heap@)
         &&& before.fuel == 499999768 && before.heap@ == old(h).heap@
+        &&& ready.2.v.last().heaps.last().used() <= ordinary_initial_replay_charge()+64
+        &&& ready.2.v.last().heaps.last().words().len() == 44
         &&& before.heap@[42]@.len() == 0 && counted.value == 1 && expansion::sourced(&segment, counted)
         &&& before.heap@[43]@.len() == 64
         &&& before.heap@[43]@ == ordinary_index_cells(fs, compiler@, sites.parse)
