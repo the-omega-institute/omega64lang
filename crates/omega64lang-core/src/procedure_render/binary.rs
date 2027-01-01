@@ -1564,8 +1564,65 @@ pub(super) fn ordinary_parse_guard_len(
     Ghost((cursor_read, next))
 }
 
-// Consume the emitted not's argument once, then take its result at the
-// caller's If. The child's Finish has no physical H operation.
+// Execute the emitted not once and leave its result above the caller's prefix.
+#[verifier::spinoff_prover]
+fn ordinary_not_read(
+    h: &mut H,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions)>,
+    Ghost(call): Ghost<usize>,
+) -> (out: Ghost<(H, H, H, H)>)
+    requires ({
+        let (fs, bytes, files, id, neg, p, q) = site;
+        &&& id < fs.len() && procedure::valid_program(fs, PRIMITIVES@)
+        &&& crate::front_guard::neg_code(fs, neg) && call < fs[id as int].code@.len()
+        &&& fs[id as int].code@[call as int].kind == Kind::Call(neg)
+        &&& p.located(fs, bytes, id, files) && p.at[call as int].live
+        &&& q.located(fs, bytes, neg, files) && q.at[0].live
+    }),
+        old(h).fault == 0 && old(h).fuel >= 7 && 1 <= old(h).stack@.len() < 16384,
+    ensures ({
+        let (entered, read, zero, eq) = out@;
+        let before = old(h).stack@;
+        let prefix = before.drop_last();
+        &&& entered.stack@ == prefix && entered.fuel + 1 == old(h).fuel
+        &&& read.stack@ == before && read.fuel + 1 == entered.fuel
+        &&& zero.stack@ == before.push(0u64) && zero.fuel + 1 == read.fuel
+        &&& eq.stack@ == prefix.push((before.last() == 0) as u64) && eq.fuel + 4 == zero.fuel
+        &&& eq == *final(h)
+        &&& old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0
+    }),
+{
+    proof {
+        let (fs, bytes, files, id, neg, p, q) = site;
+        render::flow::emitted(p, fs, bytes, files, id, call as int);
+        ordinary_guard_statement(p, fs, bytes, files, id, call as int);
+        render::flow::follow(q, fs, bytes, files, neg, 0, 1);
+        render::flow::follow(q, fs, bytes, files, neg, 1, 2);
+        render::flow::follow(q, fs, bytes, files, neg, 2, 3);
+        assert forall |pc: int| 0 <= pc <= 3 implies #[trigger] q.emit[pc] by {
+            assert(pc == 0 || pc == 1 || pc == 2 || pc == 3);
+            render::flow::emitted(q, fs, bytes, files, neg, pc);
+            ordinary_guard_statement(q, fs, bytes, files, neg, pc);
+        }
+        render::entry_step(q, fs, bytes, files, neg, h.stack@, h.fuel as usize, 0);
+    }
+    let word = h.take();
+    let ghost entered = *h;
+    let _ = h.p(word);
+    let ghost read = *h;
+    assert(read.stack@ =~= old(h).stack@);
+    let _ = h.p(0);
+    let ghost zero = *h;
+    let _ = h.op(10);
+    proof {
+        let before = old(h).stack@;
+        assert(zero.stack@.take(zero.stack@.len()-2) =~= before.drop_last());
+        assert(h.stack@ =~= before.drop_last().push((word == 0) as u64));
+    }
+    Ghost((entered, read, zero, *h))
+}
+
+// Take the emitted not's result at the caller's If.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_not_if_read(
     h: &mut H,
@@ -1599,39 +1656,24 @@ pub(super) fn ordinary_not_if_read(
     }),
 {
     proof {
-        let (fs, bytes, files, id, neg, p, q) = site;
+        let (fs, bytes, files, id, _, p, _) = site;
         render::flow::follow(p, fs, bytes, files, id, call as int, call as int + 1);
-        render::flow::emitted(p, fs, bytes, files, id, call as int);
         render::flow::emitted(p, fs, bytes, files, id, call as int + 1);
-        ordinary_guard_statement(p, fs, bytes, files, id, call as int);
         ordinary_guard_statement(p, fs, bytes, files, id, call as int + 1);
-        render::flow::follow(q, fs, bytes, files, neg, 0, 1);
-        render::flow::follow(q, fs, bytes, files, neg, 1, 2);
-        render::flow::follow(q, fs, bytes, files, neg, 2, 3);
-        assert forall |pc: int| 0 <= pc <= 3 implies #[trigger] q.emit[pc] by {
-            assert(pc == 0 || pc == 1 || pc == 2 || pc == 3);
-            render::flow::emitted(q, fs, bytes, files, neg, pc);
-            ordinary_guard_statement(q, fs, bytes, files, neg, pc);
-        }
-        render::entry_step(q, fs, bytes, files, neg, h.stack@, h.fuel as usize, 0);
     }
-    let word = h.take();
-    let ghost entered = *h;
-    let _ = h.p(word);
-    let ghost read = *h;
-    let _ = h.p(0);
-    let ghost zero = *h;
-    proof { assert(zero.stack@ =~= seq![word, 0u64]); }
-    let _ = h.op(10);
-    let ghost eq = *h;
-    proof { assert(eq.stack@ =~= seq![(word == 0) as u64]); }
+    let Ghost(states) = ordinary_not_read(h, Ghost(site), Ghost(call));
     let branch = h.take() != 0;
     proof {
         let (fs, bytes, files, id, _, p, _) = site;
         let dest = if branch { call as int + 2 } else { target as int };
         render::flow::follow(p, fs, bytes, files, id, call as int + 1, dest);
+        let (entered, read, zero, eq) = states;
+        let word = old(h).stack@[0];
+        assert(entered.stack@ =~= Seq::<u64>::empty());
+        assert(read.stack@ =~= seq![word] && zero.stack@ =~= seq![word, 0u64]);
+        assert(eq.stack@ =~= seq![(word == 0) as u64]);
     }
-    (branch, Ghost((entered, read, zero, eq)))
+    (branch, Ghost(states))
 }
 
 // Bind the loop guard to the real less-than, not call, and take.

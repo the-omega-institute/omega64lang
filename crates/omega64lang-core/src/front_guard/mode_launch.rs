@@ -6485,8 +6485,8 @@ proof fn ordinary_launch_tail_get(
 ) -> (out: (ModeMachine, RowPoint))
     requires a.id < fs.len(), a.vm.frame.pc + 1 < fs[a.id as int].code@.len() <= usize::MAX,
         fs[a.id as int].code@[a.vm.frame.pc as int].kind == Kind::Local(Local::Get(slot)),
-        fs[a.id as int].code@[a.vm.frame.pc as int].depth == a.vm.stack.len(),
-        a.vm.frame.base == 0 && a.vm.stack.len() <= 4,
+        a.vm.frame.base + fs[a.id as int].code@[a.vm.frame.pc as int].depth == a.vm.stack.len(),
+        a.vm.frame.base <= a.vm.stack.len() <= a.vm.frame.base + 4 && a.vm.stack.len() < 16384,
         slot < a.slots.len() && a.heap.kind() == 0 && a.segment.shaped(),
         heaps.len() > 0 && heaps.last().valid() && heaps.last().words() == a.heap.words(),
         fuel + 1 == a.vm.fuel,
@@ -7698,8 +7698,9 @@ proof fn ordinary_parse_recorded_binary(
     requires matches!(n, 0 | 1 | 2 | 5 | 7 | 8 | 10 | 11),
         a.id < fs.len(), a.vm.frame.pc + 1 < fs[a.id as int].code@.len() <= usize::MAX,
         fs[a.id as int].code@[a.vm.frame.pc as int].kind == Kind::Op(n),
-        fs[a.id as int].code@[a.vm.frame.pc as int].depth == a.vm.stack.len(),
-        a.vm.frame.base == 0 && 2 <= a.vm.stack.len() <= 5 && steps.1 + 4 == a.vm.fuel,
+        a.vm.frame.base + fs[a.id as int].code@[a.vm.frame.pc as int].depth == a.vm.stack.len(),
+        a.vm.frame.base + 2 <= a.vm.stack.len() <= a.vm.frame.base + 5
+            && a.vm.stack.len() <= 16384 && steps.1 + 4 == a.vm.fuel,
         a.heap.kind() == 0 && a.segment.shaped(),
         heaps.len() > 0 && heaps.last().valid() && heaps.last().words() == a.heap.words(),
         ({
@@ -7738,10 +7739,10 @@ proof fn ordinary_parse_recorded_binary(
     assert(expansion::emitted(&start, &next, e, word));
     assert(expansion::transition(&a.segment, &next, e, receipt));
     assert(expansion::sourced(&next, word.0));
-    assert(crate::procedure::can_invoke(k, PRIMITIVES@, 0, 0, a.vm.stack, a.vm.fuel));
+    assert(crate::procedure::can_invoke(k, PRIMITIVES@, 0, a.vm.frame.base, a.vm.stack, a.vm.fuel));
     assert(crate::procedure::numeric_completion(n, &a.segment, &next, a.vm.stack, vm.stack,
         a.vm.fuel, fuel, receipt, status));
-    assert(crate::procedure::numeric_instruction(n, &a.segment, &next, 0, a.vm.stack, vm.stack,
+    assert(crate::procedure::numeric_instruction(n, &a.segment, &next, a.vm.frame.base, a.vm.stack, vm.stack,
         a.vm.fuel, fuel, status));
     assert(crate::procedure::recorded_dispatch(vm.stack, a.vm.frame, len, fuel, k,
         vm.stack, vm.frame, fuel, &next, &next, d));
@@ -7765,8 +7766,9 @@ proof fn ordinary_parse_push(
 ) -> (b: ModeMachine)
     requires a.id < fs.len(), a.vm.frame.pc + 1 < fs[a.id as int].code@.len() <= usize::MAX,
         fs[a.id as int].code@[a.vm.frame.pc as int].kind == Kind::Local(Local::Push(value)),
-        fs[a.id as int].code@[a.vm.frame.pc as int].depth == a.vm.stack.len(),
-        a.vm.frame.base == 0 && a.vm.stack.len() <= 3 && fuel + 1 == a.vm.fuel,
+        a.vm.frame.base + fs[a.id as int].code@[a.vm.frame.pc as int].depth == a.vm.stack.len(),
+        a.vm.frame.base <= a.vm.stack.len() <= a.vm.frame.base + 3
+            && a.vm.stack.len() < 16384 && fuel + 1 == a.vm.fuel,
         a.heap.kind() == 0 && a.segment.shaped(),
         heaps.len() > 0 && heaps.last().valid() && heaps.last().words() == a.heap.words(),
     ensures b == (ModeMachine { vm: b.vm, ..a }),
@@ -7874,8 +7876,121 @@ proof fn ordinary_parse_recorded_if(
 
 pub(crate) type OrdinaryRecordedWrite = (Option<crate::scalar_closure::Seal>, expansion::Written);
 
-// The not call pays for one argument, reads the same tagged Lt result and
-// comes back without a second pop. Its Finish restores the saved parse frame.
+// The not call pays for one argument and returns on the saved frame while
+// keeping the original prefix underneath the argument.
+#[verifier::spinoff_prover]
+proof fn ordinary_parse_not_with_prefix(
+    fs: Seq<Function>, bytes: Seq<u8>, a: ModeMachine, heaps: Seq<ReplayHeap>, neg: usize,
+    steps: Seq<(Seq<u64>, u64)>, next: ReplaySegment, recorded: OrdinaryRecordedWrite,
+) -> (out: Seq<ModeMachine>)
+    requires neg < a.id < fs.len(), valid_program(fs, PRIMITIVES@), neg_code(fs, neg),
+        a.vm.frame.pc + 1 < fs[a.id as int].code@.len() <= usize::MAX,
+        fs[a.id as int].code@[a.vm.frame.pc as int].kind == Kind::Call(neg),
+        a.vm.frame.base + fs[a.id as int].code@[a.vm.frame.pc as int].depth == a.vm.stack.len(),
+        fs[neg as int].code@[0].depth == 0 && fs[neg as int].code@[1].depth == 1
+            && fs[neg as int].code@[2].depth == 2 && fs[neg as int].code@[3].depth == 1,
+        1 <= a.vm.frame.depth <= 6,
+        a.vm.frame.base as int <= (a.vm.frame.depth as int-1)*127,
+        a.vm.frame.base+1 <= a.vm.stack.len() <= a.vm.frame.base+2,
+        a.heap.kind() == 0 && a.segment.shaped(),
+        heaps.len() > 0 && heaps.last().valid() && heaps.last().words() == a.heap.words(),
+        ({
+            let flag = a.vm.stack.last().value;
+            let kept = values(a.vm.stack).take(a.vm.stack.len()-1);
+            let e = expansion::Expansion::Numeric(10, a.vm.stack.last(), arg(0));
+            &&& expansion::transition(&a.segment, &next, e, Ok((recorded.0, Some(recorded.1))))
+            &&& steps.len() == 4
+            &&& steps[0].1 + 1 == a.vm.fuel && steps[1].1 + 1 == steps[0].1
+            &&& steps[2].1 + 1 == steps[1].1 && steps[3].1 + 4 == steps[2].1
+            &&& if a.vm.stack.len() == 1 {
+                &&& steps[0].0.len() == 0 && steps[1].0 == seq![flag]
+                &&& steps[2].0 == seq![flag, 0u64] && steps[3].0 == seq![(flag == 0) as u64]
+            } else {
+                &&& steps[0].0 == kept && steps[1].0 == kept.push(flag)
+                &&& steps[2].0 == kept.push(flag).push(0u64)
+                &&& steps[3].0 == kept.push((flag == 0) as u64)
+            }
+        }),
+    ensures ({
+        let caller = Waiting { id: a.id, vm: a.vm, slots: a.slots };
+        let base = a.vm.stack.len()-1;
+        let back = out[4];
+        &&& out.len() == 5 && out[4] == out.last()
+        &&& mode_turn(fs, bytes, a, out[0], moved())
+        &&& forall |i: int| 0 <= i < 4 ==> #[trigger] mode_turn(fs, bytes, out[i], out[i+1], moved())
+        &&& forall |i: int| 0 <= i < 4 ==> ({
+            let b = #[trigger] out[i];
+            &&& b.id == neg && b.vm.frame == (crate::control::ReplayFrame {
+                pc: i as usize, base: base as usize, depth: (a.vm.frame.depth + 1) as usize })
+            &&& b.callers == a.callers.push(caller) && b.slots == seq![a.vm.stack.last()]
+            &&& b.heap == a.heap && b.files == a.files
+            &&& b.segment == if i < 3 { a.segment } else { next }
+            &&& values(b.vm.stack) == steps[i].0 && b.vm.fuel == steps[i].1
+        })
+        &&& back == (ModeMachine { vm: back.vm, segment: next, ..a })
+        &&& back.vm.frame == (crate::control::ReplayFrame { pc: (a.vm.frame.pc + 1) as usize, ..a.vm.frame })
+        &&& back.vm.stack == a.vm.stack.take(base).push(recorded.1.0)
+        &&& (a.vm.stack.len() == 1 ==> back.vm.stack == seq![recorded.1.0])
+        &&& back.vm.fuel == steps[3].1
+        &&& recorded.1.0.value == ((a.vm.stack.last().value == 0) as u64)
+        &&& back.segment.shaped()
+    }),
+{
+    let base = a.vm.stack.len()-1;
+    let prefix = a.vm.stack.take(base);
+    let kept = values(a.vm.stack).take(base);
+    if base == 0 {
+        let flag = a.vm.stack.last().value;
+        assert(steps[0].0 =~= kept);
+        assert(steps[1].0 =~= kept.push(flag));
+        assert(steps[2].0 =~= kept.push(flag).push(0u64));
+        assert(steps[3].0 =~= kept.push((flag == 0) as u64));
+    }
+    assert(crate::control::shared_call_allowed(a.id, neg, fs[neg as int].args,
+        a.vm.frame.depth, a.vm.frame.base, a.vm.stack.len()));
+    let (entry, _) = ordinary_launch_call_with_prefix(fs, bytes, a, heaps, neg, steps[0].1 as usize);
+    let (read, _) = ordinary_launch_tail_get(fs, bytes, entry, heaps, 0, steps[1].1 as usize);
+    assert(entry.slots =~= seq![a.vm.stack.last()]);
+    assert(values(prefix) =~= kept);
+    let zero = ordinary_parse_push(fs, bytes, read, heaps, 0, steps[2].1 as usize);
+    assert(zero.vm.stack =~= prefix.push(a.vm.stack.last()).push(arg(0)));
+    assert(zero.vm.stack.len() == base+2 && zero.vm.stack[base] == a.vm.stack.last());
+    assert(zero.vm.stack.take(base) =~= prefix);
+    let e = crate::procedure::operands(10, zero.vm.stack);
+    assert(e == expansion::Expansion::Numeric(10, a.vm.stack.last(), arg(0)));
+    assert(zero.segment == a.segment);
+    assert(expansion::transition(&zero.segment, &next, e, Ok((recorded.0, Some(recorded.1)))));
+    crate::audit_rules::numeric_row(10);
+    assert(recorded.1.0.value == ((a.vm.stack.last().value == 0) as u64));
+    assert(crate::audit_rules::word_result(10, a.vm.stack.last().value, 0, steps[3].0.last()));
+    assert(steps[3].0.len() == base+1);
+    assert(steps[3].0.take(base) =~= kept);
+    assert(steps[3].0.take(base) == values(zero.vm.stack.take(base)));
+    let eq = ordinary_parse_recorded_binary(fs, bytes, zero, heaps, 10, steps[3], next, recorded);
+    crate::procedure::value_limit();
+    let (back, _) = ordinary_parse_resume(fs, bytes, eq, heaps, a);
+    if base == 0 { assert(back.vm.stack =~= seq![recorded.1.0]); }
+    let result = seq![entry, read, zero, eq, back];
+    assert(values(entry.vm.stack) =~= steps[0].0 && values(read.vm.stack) =~= steps[1].0);
+    assert(values(zero.vm.stack) =~= steps[2].0);
+    assert forall |i: int| 0 <= i < 4 implies #[trigger] mode_turn(fs, bytes, result[i], result[i+1], moved()) by {
+        assert(result[0] == entry && result[1] == read && result[2] == zero && result[3] == eq && result[4] == back);
+    }
+    assert forall |i: int| 0 <= i < 4 implies ({
+        let b = #[trigger] result[i];
+        &&& b.id == neg && b.vm.frame == (crate::control::ReplayFrame {
+            pc: i as usize, base: base as usize, depth: (a.vm.frame.depth + 1) as usize })
+        &&& b.callers == a.callers.push(Waiting { id: a.id, vm: a.vm, slots: a.slots })
+        &&& b.slots == seq![a.vm.stack.last()] && b.heap == a.heap && b.files == a.files
+        &&& b.segment == if i < 3 { a.segment } else { next }
+        &&& values(b.vm.stack) == steps[i].0 && b.vm.fuel == steps[i].1
+    }) by {
+        assert(result[0] == entry && result[1] == read && result[2] == zero && result[3] == eq);
+    }
+    result
+}
+
+// The ordinary guards consume not with a one-word caller stack.
 #[verifier::spinoff_prover]
 proof fn ordinary_parse_guard_not(
     fs: Seq<Function>, bytes: Seq<u8>, a: ModeMachine, heaps: Seq<ReplayHeap>, neg: usize,
@@ -7922,37 +8037,7 @@ proof fn ordinary_parse_guard_not(
         &&& back.segment.shaped()
     }),
 {
-    let f = fs[neg as int];
-    let args = crate::procedure_render::entry_slots(f, values(a.vm.stack), 1);
-    let (entry, _) = ordinary_launch_tail_call(fs, bytes, a, heaps, neg, steps[0].1 as usize, args);
-    let (read, _) = ordinary_launch_tail_get(fs, bytes, entry, heaps, 0, steps[1].1 as usize);
-    assert(entry.slots =~= seq![a.vm.stack.last()]);
-    let zero = ordinary_parse_push(fs, bytes, read, heaps, 0, steps[2].1 as usize);
-    assert(zero.vm.stack =~= seq![a.vm.stack.last(), arg(0)]);
-    let e = crate::procedure::operands(10, zero.vm.stack);
-    assert(e == expansion::Expansion::Numeric(10, a.vm.stack.last(), arg(0)));
-    crate::audit_rules::numeric_row(10);
-    assert(recorded.1.0.value == ((a.vm.stack.last().value == 0) as u64));
-    assert(crate::audit_rules::word_result(10, a.vm.stack.last().value, 0, steps[3].0[0]));
-    let eq = ordinary_parse_recorded_numeric(fs, bytes, zero, heaps, 10, steps[3], next, recorded);
-    let (back, _) = ordinary_parse_resume(fs, bytes, eq, heaps, a);
-    let result = seq![entry, read, zero, eq, back];
-    assert(values(entry.vm.stack) =~= steps[0].0 && values(read.vm.stack) =~= steps[1].0);
-    assert(values(zero.vm.stack) =~= steps[2].0);
-    assert forall |i: int| 0 <= i < 4 implies #[trigger] mode_turn(fs, bytes, result[i], result[i+1], moved()) by {
-        assert(result[0] == entry && result[1] == read && result[2] == zero && result[3] == eq && result[4] == back);
-    }
-    assert forall |i: int| 0 <= i < 4 implies ({
-        let b = #[trigger] result[i];
-        &&& b.id == neg && b.vm.frame == (crate::control::ReplayFrame { pc: i as usize, base: 0, depth: (a.vm.frame.depth + 1) as usize })
-        &&& b.callers == a.callers.push(Waiting { id: a.id, vm: a.vm, slots: a.slots })
-        &&& b.slots == seq![a.vm.stack.last()] && b.heap == a.heap && b.files == a.files
-        &&& b.segment == if i < 3 { a.segment } else { next }
-        &&& values(b.vm.stack) == steps[i].0 && b.vm.fuel == steps[i].1
-    }) by {
-        assert(result[0] == entry && result[1] == read && result[2] == zero && result[3] == eq);
-    }
-    result
+    ordinary_parse_not_with_prefix(fs, bytes, a, heaps, neg, steps, next, recorded)
 }
 
 // The six native snapshots surround exactly three original expansions.
