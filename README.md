@@ -159,7 +159,7 @@ correctness requires additional proofs. See [the verification roadmap](https://g
 
 For a program using any of the 33 operations, use
 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` with the
-[64-bit genesis](https://github.com/the-omega-institute/omega64mm0/blob/2b4d25d80e1f60c864180e64abf5964afb4ea23d/spec/genesis.mm0).
+[64-bit genesis](https://github.com/the-omega-institute/omega64mm0/blob/05dfdb5322481e192915ddcb288464fcfa9b178d/spec/genesis.mm0).
 The ordinary entry and `--selectors INPUT genesis.mm0 NEW_DIR` use the same
 specification. Both produce
 `program.rs`, `program.nodes`, `program.mm0` and `program.mm1`. Compile MM1
@@ -244,7 +244,7 @@ as `column-genesis.mm0` and run C with a fresh output path.
 target/release/omega64lang-cli tests/example.o64 column-genesis.mm0 target/example
 ```
 
-Each nonempty line is one mnemonic from the [kernel operation table](https://github.com/the-omega-institute/omega64mm0/blob/2b4d25d80e1f60c864180e64abf5964afb4ea23d/spec/judgments.md#primitive-relations)
+Each nonempty line is one mnemonic from the [kernel operation table](https://github.com/the-omega-institute/omega64mm0/blob/05dfdb5322481e192915ddcb288464fcfa9b178d/spec/judgments.md#primitive-relations)
 and three operands. Use unsigned decimal, 0x hex or $N to refer to a previous
 zero-based row. A hash starts a comment. Maximum 4096 instructions and 512 KiB.
 The compiler rejects undefined instructions. Generated Rust
