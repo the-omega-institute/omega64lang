@@ -2704,27 +2704,28 @@ where
             &&& input@ == prefix
             &&& prepared_runtime_sections(prefix, run, marks@, methods@,
                 encode_utf8(startup.0@), encode_utf8(startup.1@))
-            &&& ranges.len() == 6 && parts.len() == 6
-            &&& #[trigger] ranges[5] == (run.start as int, split as int)
-            &&& parts[5] == run.bytes@
-            &&& ranges[4].1 == run.start
-            &&& (forall |i: int| 0 <= i < 6 ==> ({
+            &&& crate::audit_rules::native_entry_projected(encode_utf8(startup.1@), run.bytes@)
+            &&& ranges.len() == 7 && parts.len() == 7
+            &&& #[trigger] ranges[6] == (run.start as int, split as int)
+            &&& parts[6] == run.bytes@
+            &&& ranges[5].1 == run.start
+            &&& (forall |i: int| 0 <= i < 7 ==> ({
                 let (begin, end) = #[trigger] ranges[i];
                 0 <= begin <= end <= split && rust.subrange(begin, end) == parts[i]
             }))
-            &&& (forall |i: int| 0 <= i < 4 ==> ({
+            &&& (forall |i: int| 0 <= i < 5 ==> ({
                 let (begin, end) = #[trigger] ranges[i];
                 &&& begin == crate::audit_rules::runtime_method_boundary(prefix, marks@, i+1)
                 &&& end == crate::audit_rules::runtime_method_boundary(prefix, marks@, i+2)
                 &&& parts[i] == encode_utf8(methods[i+1]@)
             }))
-            &&& ranges[4].0 == crate::audit_rules::runtime_method_boundary(prefix, marks@, 14)
+            &&& ranges[5].0 == crate::audit_rules::runtime_method_boundary(prefix, marks@, 14)
                 + encode_utf8(startup.0@).len()
-            &&& #[trigger] parts[4] == encode_utf8(startup.1@)
+            &&& #[trigger] parts[5] == encode_utf8(startup.1@)
         }
 }
 
-// Keep the four methods and both call bodies in the artifact that was
+// Keep the five methods through read_into and both call bodies in the artifact that was
 // checked. This proof does not run the constructor or a reader.
 #[verifier::spinoff_prover]
 proof fn prove_audited_native_load_sites<'a, E, A, P>(
@@ -2762,26 +2763,27 @@ where
         &&& rust.subrange(launch_at, launch_at + launch_line.len()) == launch_line
     };
     let launch = runtime_method_boundary(prefix, marks@, 14) + encode_utf8(startup.0@).len();
-    let ranges = Seq::new(6, |i: int| {
-        if i < 4 {
+    let ranges = Seq::new(7, |i: int| {
+        if i < 5 {
             (runtime_method_boundary(prefix, marks@, i+1), runtime_method_boundary(prefix, marks@, i+2))
-        } else if i == 4 { (launch, run.start as int) }
+        } else if i == 5 { (launch, run.start as int) }
         else { (run.start as int, split as int) }
     });
-    let parts = Seq::new(6, |i: int| if i < 4 { encode_utf8(methods[i+1]@) }
-        else if i == 4 { encode_utf8(startup.1@) } else { run.bytes@ });
-    assert forall |i: int| 0 <= i < 6 implies ({
+    let parts = Seq::new(7, |i: int| if i < 5 { encode_utf8(methods[i+1]@) }
+        else if i == 5 { encode_utf8(startup.1@) } else { run.bytes@ });
+    assert forall |i: int| 0 <= i < 7 implies ({
         let (begin, end) = #[trigger] ranges[i];
         0 <= begin <= end <= split && rust.subrange(begin, end) == parts[i]
     }) by {
-        if i < 4 {
+        if i < 5 {
             assert(runtime_method_matched(prefix, marks@, methods@, i+1));
             let (begin, end) = ranges[i];
             assert(rust.subrange(begin, end) =~= prefix.subrange(begin, end));
         }
     }
-    assert(ranges[4] == (launch, run.start as int) && ranges[5] == (run.start as int, split as int));
-    assert(parts[4] == encode_utf8(startup.1@) && parts[5] == run.bytes@);
+    assert(ranges[5] == (launch, run.start as int) && ranges[6] == (run.start as int, split as int));
+    assert(parts[5] == encode_utf8(startup.1@) && parts[6] == run.bytes@);
+    assert(crate::audit_rules::native_entry_projected(encode_utf8(startup.1@), run.bytes@));
     reveal(audited_native_load_sites);
     assert(audited_native_load_sites(rust, split, run, approve, project));
 }

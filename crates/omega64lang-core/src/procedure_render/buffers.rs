@@ -1415,6 +1415,7 @@ fn ordinary_indexed_guard<'a, E, A, P>(
     program: &[procedure::Function], root: procedure::ReplayStart, h: &mut H,
     Ghost(source): Ghost<Seq<u8>>, Ghost(table): Ghost<Seq<u8>>, Ghost(bytes): Ghost<Seq<u8>>,
     Ghost(rust): Ghost<Seq<u8>>, Ghost(split): Ghost<usize>, Ghost(nodes): Ghost<Seq<u8>>,
+    Ghost(run): Ghost<render::RuntimeRun>,
     Ghost(approve): Ghost<A>, Ghost(project): Ghost<P>, Ghost(end): Ghost<procedure::ReplayStart>,
     Ghost(seal): Ghost<Option<crate::scalar_closure::Seal>>,
     Ghost(witness): Ghost<crate::front_guard::DrivePath>,
@@ -1428,9 +1429,8 @@ where
     requires old(h).ordinary_loaded(source, table), split <= rust.len(),
         binary::ordinary_guard_at(program@, bytes, render::Output { rust: rust.skip(split as int), nodes },
             end.id, positions),
-        exists |run: render::RuntimeRun| #[trigger]
-            render::runtime_prepared(rust.take(split as int), run, approve, project)
-            && run.start <= split && rust.subrange(run.start as int, split as int) == run.bytes@,
+        render::runtime_prepared(rust.take(split as int), run, approve, project),
+        run.start <= split && rust.subrange(run.start as int, split as int) == run.bytes@,
         render::audited(program@, bytes, rust, split, nodes, 500_000_000, end, seal),
         crate::front_guard::drive_delivered(witness, &end, program@, bytes, seal),
         witness.budget == 500_000_000 && witness.start == root,
@@ -1440,7 +1440,7 @@ where
         (exists |names: usize, render: usize|
             #[trigger] crate::front_guard::main_render_code(program@, bytes, end.id, names, render)),
     ensures
-      binary::ordinary_projected_runtime(rust, split, approve, project),
+      binary::ordinary_projected_runtime(rust, split, run, approve, project),
       ({
         let (rows, states, turns, answers) = out.1@;
         &&& out.0 == turns[5].segment
@@ -1534,7 +1534,7 @@ where
     let ghost fs = program@;
     let ghost files = render::Output { rust: rust.skip(split as int), nodes };
     let ghost prefix = {
-        binary::ordinary_guard_runtime_spans(rust, split, approve, project);
+        binary::ordinary_guard_runtime_spans(rust, split, run, approve, project);
         assert(root.initial(fs, bytes, 500_000_000));
         ordinary_indexed_guard_prefix(source, table, h, fs, bytes, rust, split, nodes, end, seal, root)
     };
@@ -1956,80 +1956,6 @@ fn ordinary_launch_entry(
 
 #[cfg(verus_keep_ghost)]
 verus! {
-// The input methods and the call are cut from one approved runtime prefix.
-#[verifier::prophetic]
-spec fn native_entry_sources<'a, E, A, P>(
-    rust: Seq<u8>, split: usize, approve: A, project: P,
-) -> bool
-where
-    A: FnOnce(&'a [u8], (usize, usize), &[crate::audit_rules::RuntimeMark]) -> Result<[String; 14], E>,
-    P: FnOnce() -> Result<(String, String), E>,
-{
-    use crate::audit_rules::{native_entry_projected, runtime_method_boundary, RuntimeMark};
-    use vstd::utf8::encode_utf8;
-
-    let prefix = rust.take(split as int);
-    exists |input: &'a [u8], reference: (usize, usize), marks: &[RuntimeMark],
-        methods: [String; 14], startup: (String, String), run: render::RuntimeRun| {
-        let io = runtime_method_boundary(prefix, marks@, 4);
-        let read = runtime_method_boundary(prefix, marks@, 5);
-        let read_end = runtime_method_boundary(prefix, marks@, 6);
-        let launch = runtime_method_boundary(prefix, marks@, 14) + encode_utf8(startup.0@).len();
-        &&& #[trigger] approve.ensures((input, reference, marks), Ok(methods))
-        &&& #[trigger] project.ensures((), Ok(startup))
-        &&& input@ == prefix
-        &&& 0 <= io <= read <= read_end <= launch <= run.start <= split <= rust.len()
-        &&& rust.subrange(io, read) == encode_utf8(methods[4]@)
-        &&& rust.subrange(read, read_end) == encode_utf8(methods[5]@)
-        &&& rust.subrange(launch, run.start as int) == encode_utf8(startup.1@)
-        &&& rust.subrange(run.start as int, split as int) == run.bytes@
-        &&& #[trigger] native_entry_projected(encode_utf8(startup.1@), run.bytes@)
-    }
-}
-
-// Recover the source of the input methods and the call from the same check.
-#[verifier::spinoff_prover]
-proof fn native_entry_read_sites<'a, E, A, P>(
-    rust: Seq<u8>, split: usize, approve: A, project: P,
-)
-where
-    A: FnOnce(&'a [u8], (usize, usize), &[crate::audit_rules::RuntimeMark]) -> Result<[String; 14], E>,
-    P: FnOnce() -> Result<(String, String), E>,
-    requires split <= rust.len(),
-        exists |run: render::RuntimeRun| #[trigger]
-            render::runtime_prepared(rust.take(split as int), run, approve, project)
-            && run.start <= split && rust.subrange(run.start as int, split as int) == run.bytes@,
-    ensures native_entry_sources(rust, split, approve, project),
-{
-    use crate::audit_rules::{native_entry_projected, runtime_method_boundary, runtime_method_matched, RuntimeMark};
-    use vstd::utf8::encode_utf8;
-
-    let prefix = rust.take(split as int);
-    let run = choose |run: render::RuntimeRun| #[trigger]
-        render::runtime_prepared(prefix, run, approve, project)
-        && run.start <= split && rust.subrange(run.start as int, split as int) == run.bytes@;
-    let (input, reference, marks, methods, startup) = choose |
-        input: &'a [u8], reference: (usize, usize), marks: &[RuntimeMark],
-        methods: [String; 14], startup: (String, String)|
-        #[trigger] approve.ensures((input, reference, marks), Ok(methods))
-        && #[trigger] project.ensures((), Ok(startup))
-        && input@ == prefix
-        && render::prepared_runtime_sections(prefix, run, marks@, methods@,
-            encode_utf8(startup.0@), encode_utf8(startup.1@))
-        && native_entry_projected(encode_utf8(startup.1@), run.bytes@);
-    binary::ordinary_guard_method_order(prefix, marks@, methods@, 6, 14);
-    let io = runtime_method_boundary(prefix, marks@, 4);
-    let read = runtime_method_boundary(prefix, marks@, 5);
-    let read_end = runtime_method_boundary(prefix, marks@, 6);
-    let launch_start = runtime_method_boundary(prefix, marks@, 14) + encode_utf8(startup.0@).len();
-    assert(runtime_method_matched(prefix, marks@, methods@, 4));
-    assert(runtime_method_matched(prefix, marks@, methods@, 5));
-    assert(rust.subrange(io, read) =~= prefix.subrange(io, read));
-    assert(rust.subrange(read, read_end) =~= prefix.subrange(read, read_end));
-    assert(rust.subrange(launch_start, run.start as int) =~= prefix.subrange(launch_start, run.start as int));
-    assert(native_entry_sources(rust, split, approve, project));
-}
-
 use vstd::string::StringSliceAdditionalSpecFns;
 
 // A returned string is the UTF-8 result of the original bounded read.
@@ -2165,6 +2091,7 @@ fn native_ordinary_entry_model<'a, E, A, P>(
     program: &[crate::procedure::Function], root: crate::procedure::ReplayStart,
     Ghost(rust): Ghost<Seq<u8>>,
     Ghost(split): Ghost<usize>, Ghost(nodes): Ghost<Seq<u8>>,
+    Ghost(run): Ghost<render::RuntimeRun>,
     Ghost(approve): Ghost<A>, Ghost(project): Ghost<P>, Ghost(end): Ghost<crate::procedure::ReplayStart>,
     Ghost(seal): Ghost<Option<crate::scalar_closure::Seal>>,
     Ghost(witness): Ghost<crate::front_guard::DrivePath>,
@@ -2181,9 +2108,10 @@ where
         program@.len() <= usize::MAX,
         target == root.id,
         split <= rust.len(),
-        exists |run: render::RuntimeRun| #[trigger]
-            render::runtime_prepared(rust.take(split as int), run, approve, project)
-            && run.start <= split && rust.subrange(run.start as int, split as int) == run.bytes@,
+        render::runtime_prepared(rust.take(split as int), run, approve, project),
+        run.start <= split && rust.subrange(run.start as int, split as int) == run.bytes@,
+        render::audited_native_entry(program@, compiler@, rust, split, nodes, end.id, run, approve, project),
+        render::audited_native_load_sites(rust, split, run, approve, project),
         render::audited(program@, compiler@, rust, split, nodes, 500_000_000, end, seal),
         crate::front_guard::drive_delivered(witness, &end, program@, compiler@, seal),
         witness.budget == 500_000_000 && witness.start == root,
@@ -2192,7 +2120,8 @@ where
         crate::front_guard::main_render_code(program@, compiler@, end.id, sites.names, sites.renderer),
         crate::front_guard::render_rows(program@, sites.parse, sites.renderer, sites.parent, sites.caller_pc),
         crate::front_guard::field_sites(program@, sites.parse, sites.line, sites.fields, sites.row),
-    ensures native_entry_sources(rust, split, approve, project),
+    ensures render::audited_native_load_sites(rust, split, run, approve, project),
+        render::native_first_op27_source(program@, compiler@, rust, split, nodes, end.id),
         out.is_some() == (native_ordinary_status(source, table) == 0),
         out.is_none() ==> ({
             &&& final(h).fault == native_ordinary_status(source, table)
@@ -2240,7 +2169,6 @@ where
             &&& ordinary_parse_ready(program@, compiler@, sites.parse, turns, path, native_read_bytes(source))
         }),
 {
-    hide(native_entry_sources);
     hide(binary::ordinary_projected_runtime);
     hide(ordinary_parse_ready);
     let ghost compiler_bytes = compiler@;
@@ -2250,7 +2178,11 @@ where
     let ghost names = sites.names;
     let ghost renderer = sites.renderer;
     let ghost parse = sites.parse;
-    proof { native_entry_read_sites(rust, split, approve, project); }
+    proof {
+        assert(render::native_first_op27_source(fs, compiler_bytes, rust, split, nodes, end.id)) by {
+            reveal(render::audited_native_entry);
+        }
+    }
     let args = native_launch_arguments(argv, source, table);
     let Ghost(entry) = ordinary_launch_entry(h, &args, Ghost(program@), Ghost(compiler_bytes),
         Ghost(rust), Ghost(split), Ghost(nodes), Ghost(root), Ghost(end), Ghost(seal), Ghost(witness));
@@ -2269,7 +2201,7 @@ where
         bind_native_entry_observation(target, &entry_h, entry.unwrap().2, args.source@, args.extra@);
     }
     let (mut segment, Ghost(guard)) = ordinary_indexed_guard::<E, A, P>(program, root, h, Ghost(args.source@), Ghost(args.extra@),
-        Ghost(compiler_bytes), Ghost(rust), Ghost(split), Ghost(nodes), Ghost(approve), Ghost(project),
+        Ghost(compiler_bytes), Ghost(rust), Ghost(split), Ghost(nodes), Ghost(run), Ghost(approve), Ghost(project),
         Ghost(end), Ghost(seal), Ghost(witness), Ghost(positions));
     let ghost (rows, states, turns, answers) = guard;
     proof {
@@ -2468,6 +2400,7 @@ fn native_ordinary_parse_setup<'a, E, A, P>(
     h: &mut H, argv: &[String], source: NativeRead, table: NativeRead, compiler: &[u8],
     program: &[procedure::Function], root: crate::procedure::ReplayStart, parse: usize,
     Ghost(rust): Ghost<Seq<u8>>, Ghost(split): Ghost<usize>, Ghost(nodes): Ghost<Seq<u8>>,
+    Ghost(run): Ghost<render::RuntimeRun>,
     Ghost(approve): Ghost<A>, Ghost(project): Ghost<P>, Ghost(end): Ghost<crate::procedure::ReplayStart>,
     Ghost(seal): Ghost<Option<crate::scalar_closure::Seal>>,
     Ghost(witness): Ghost<crate::front_guard::DrivePath>, Ghost(target): Ghost<usize>,
@@ -2479,9 +2412,10 @@ where
     requires old(h).launch_initial(), native_ordinary_reads(argv@, source, table),
         program@.len() <= usize::MAX, target == root.id,
         split <= rust.len(),
-        exists |run: render::RuntimeRun| #[trigger]
-            render::runtime_prepared(rust.take(split as int), run, approve, project)
-            && run.start <= split && rust.subrange(run.start as int, split as int) == run.bytes@,
+        render::runtime_prepared(rust.take(split as int), run, approve, project),
+        run.start <= split && rust.subrange(run.start as int, split as int) == run.bytes@,
+        render::audited_native_entry(program@, compiler@, rust, split, nodes, end.id, run, approve, project),
+        render::audited_native_load_sites(rust, split, run, approve, project),
         render::audited(program@, compiler@, rust, split, nodes, 500_000_000, end, seal),
         crate::front_guard::drive_delivered(witness, &end, program@, compiler@, seal),
         witness.budget == 500_000_000 && witness.start == root,
@@ -2491,7 +2425,8 @@ where
         crate::front_guard::render_rows(program@, sites.parse, sites.renderer, sites.parent, sites.caller_pc),
         crate::front_guard::field_sites(program@, sites.parse, sites.line, sites.fields, sites.row),
         parse == sites.parse && crate::front_guard::lookup_index(program@, compiler@, parse),
-    ensures native_entry_sources(rust, split, approve, project),
+    ensures render::audited_native_load_sites(rust, split, run, approve, project),
+        render::native_first_op27_source(program@, compiler@, rust, split, nodes, end.id),
         out.is_some() == (native_ordinary_status(source, table) == 0),
         out.is_none() ==> ({
             &&& final(h).fault == native_ordinary_status(source, table)
@@ -2505,7 +2440,7 @@ where
     hide(ordinary_parse_ready);
     reveal(ordinary_native_initialized);
     let launched = native_ordinary_entry_model::<E, A, P>(h, argv, source, table, compiler, program, root,
-        Ghost(rust), Ghost(split), Ghost(nodes), Ghost(approve), Ghost(project), Ghost(end),
+        Ghost(rust), Ghost(split), Ghost(nodes), Ghost(run), Ghost(approve), Ghost(project), Ghost(end),
         Ghost(seal), Ghost(witness), Ghost(target), Ghost(sites));
     let Some((segment, view)) = launched else {
         return None;
@@ -2627,6 +2562,7 @@ fn native_ordinary_parse_first_visit<'a, E, A, P>(
     h: &mut H, argv: &[String], source: NativeRead, table: NativeRead, compiler: &[u8],
     program: &[procedure::Function], root: crate::procedure::ReplayStart, parse: usize,
     Ghost(rust): Ghost<Seq<u8>>, Ghost(split): Ghost<usize>, Ghost(nodes): Ghost<Seq<u8>>,
+    Ghost(run): Ghost<render::RuntimeRun>,
     Ghost(approve): Ghost<A>, Ghost(project): Ghost<P>, Ghost(end): Ghost<crate::procedure::ReplayStart>,
     Ghost(seal): Ghost<Option<crate::scalar_closure::Seal>>,
     Ghost(witness): Ghost<crate::front_guard::DrivePath>, Ghost(target): Ghost<usize>,
@@ -2637,8 +2573,10 @@ where
     P: FnOnce() -> Result<(String, String), E>,
     requires old(h).launch_initial(), native_ordinary_reads(argv@, source, table),
         program@.len() <= usize::MAX, target == root.id, split <= rust.len(),
-        exists |run: render::RuntimeRun| #[trigger] render::runtime_prepared(rust.take(split as int), run, approve, project)
-            && run.start <= split && rust.subrange(run.start as int, split as int) == run.bytes@,
+        render::runtime_prepared(rust.take(split as int), run, approve, project),
+        run.start <= split && rust.subrange(run.start as int, split as int) == run.bytes@,
+        render::audited_native_entry(program@, compiler@, rust, split, nodes, end.id, run, approve, project),
+        render::audited_native_load_sites(rust, split, run, approve, project),
         render::audited(program@, compiler@, rust, split, nodes, 500_000_000, end, seal),
         crate::front_guard::drive_delivered(witness, &end, program@, compiler@, seal),
         witness.budget == 500_000_000 && witness.start == root,
@@ -2659,7 +2597,8 @@ where
         crate::front_guard::name_branch(program@, sites.row, sites.neg) && crate::front_guard::neg_code(program@, sites.neg),
         program@[parse as int].code@.len() <= usize::MAX
             && program@[sites.row as int].code@.len() <= usize::MAX,
-    ensures native_entry_sources(rust, split, approve, project),
+    ensures render::audited_native_load_sites(rust, split, run, approve, project),
+        render::native_first_op27_source(program@, compiler@, rust, split, nodes, end.id),
         native_ordinary_status(source, table) != 0 ==> out.is_ok(),
         out.is_ok() ==> out.unwrap().is_some() == (native_ordinary_status(source, table) == 0),
         out.is_ok() && out.unwrap().is_none() ==> ({
@@ -2672,10 +2611,9 @@ where
             render::Output { rust: rust.skip(split as int), nodes }, root, sites, native_read_bytes(source),
             final(h), out.unwrap().unwrap()),
 {
-    hide(native_entry_sources);
     let ghost initial = root;
     let initialized = native_ordinary_parse_setup::<E, A, P>(h, argv, source, table, compiler, program, root, parse,
-        Ghost(rust), Ghost(split), Ghost(nodes), Ghost(approve), Ghost(project), Ghost(end),
+        Ghost(rust), Ghost(split), Ghost(nodes), Ghost(run), Ghost(approve), Ghost(project), Ghost(end),
         Ghost(seal), Ghost(witness), Ghost(target), Ghost(sites));
     let Some(initialized) = initialized else {
         return Ok(None);

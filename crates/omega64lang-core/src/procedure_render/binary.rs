@@ -739,7 +739,7 @@ pub(super) open spec fn ordinary_runtime_spans(
 
 #[verifier::prophetic]
 pub(super) open spec fn ordinary_projected_runtime<'a, E, A, P>(
-    rust: Seq<u8>, split: usize, approve: A, project: P,
+    rust: Seq<u8>, split: usize, run: render::RuntimeRun, approve: A, project: P,
 ) -> bool
 where
     A: FnOnce(&'a [u8], (usize, usize), &[crate::audit_rules::RuntimeMark])
@@ -748,7 +748,7 @@ where
 {
     let prefix = rust.take(split as int);
     &&& split <= rust.len()
-    &&& exists |run: render::RuntimeRun, input: &'a [u8], reference: (usize, usize),
+    &&& exists |input: &'a [u8], reference: (usize, usize),
         marks: &[crate::audit_rules::RuntimeMark], methods: [String; 14],
         startup: (String, String)| {
         let publication = vstd::utf8::encode_utf8(startup.0@);
@@ -783,25 +783,21 @@ pub(super) proof fn ordinary_guard_method_order(
 
 #[verifier::spinoff_prover]
 pub(super) proof fn ordinary_guard_runtime_spans<'a, E, A, P>(
-    rust: Seq<u8>, split: usize, approve: A, project: P,
+    rust: Seq<u8>, split: usize, run: render::RuntimeRun, approve: A, project: P,
 )
 where
     A: FnOnce(&'a [u8], (usize, usize), &[crate::audit_rules::RuntimeMark])
         -> Result<[String; 14], E>,
     P: FnOnce() -> Result<(String, String), E>,
     requires split <= rust.len(),
-        exists |run: render::RuntimeRun| #[trigger]
-            render::runtime_prepared(rust.take(split as int), run, approve, project)
-            && run.start <= split && rust.subrange(run.start as int, split as int) == run.bytes@,
-    ensures ordinary_projected_runtime(rust, split, approve, project),
+        render::runtime_prepared(rust.take(split as int), run, approve, project),
+        run.start <= split && rust.subrange(run.start as int, split as int) == run.bytes@,
+    ensures ordinary_projected_runtime(rust, split, run, approve, project),
 {
     use crate::audit_rules::{runtime_method_matched, RuntimeMark};
     use vstd::utf8::encode_utf8;
 
     let prefix = rust.take(split as int);
-    let run = choose |run: render::RuntimeRun| #[trigger]
-        render::runtime_prepared(prefix, run, approve, project)
-        && run.start <= split && rust.subrange(run.start as int, split as int) == run.bytes@;
     let (input, reference, marks, methods, startup) = choose |
         input: &'a [u8], reference: (usize, usize), marks: &[RuntimeMark],
         methods: [String; 14], startup: (String, String)|
