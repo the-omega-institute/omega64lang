@@ -10830,6 +10830,7 @@ fn ordinary_first_row_operation_field(
         &&& a.slots.len() == 24
         &&& a.vm.stack == seq![a.slots[2], a.slots[3], expansion::lit(field)]
         &&& a.slots[0] == scan.0 && a.slots[1] == trace.0.last().slots[2]
+        &&& a.slots[9] == expansion::lit(0)
         &&& final(h).heap@[rows as int] == before.heap@[rows as int]
         &&& a.slots[2] == trace.0.last().slots[1]
         &&& a.slots[3] == trace.0.last().slots[7]
@@ -10854,6 +10855,7 @@ fn ordinary_first_row_operation_field(
     reveal(ordinary_nonempty_line_scan_result);
     let ghost table = scan.0;
     let ghost ((start, _, run, _), _) = scan.3@;
+    let ghost entry = scan.3@.1.unwrap();
     let ghost field_bytes = crate::front_guard::source_field(input, 0, 0nat);
     let ghost field_heap = run.heap.last();
     let ghost initial = *h;
@@ -10867,9 +10869,12 @@ fn ordinary_first_row_operation_field(
         let frame = values(trace.0.last().slots);
         let call = start.0.len() as int-5;
         let child = start.0[call+1];
+        crate::front_guard::ordinary_row_entry_operand_zero(fs, compiler@, sites.parse, sites.line,
+            sites.fields, sites.row, start.0, start.2, call+1, entry);
         assert(child.slots[2] == trace.0.last().slots[1] && read_words[2] == child.slots[2]);
         assert(child.slots[0] == table && child.slots[1] == trace.0.last().slots[2]);
         assert(read_words[0] == child.slots[0] && read_words[1] == child.slots[1]);
+        assert(read_words[9] == child.slots[9]);
         assert(read_words[3] == trace.0.last().slots[7]);
         crate::front_guard::source_fields(fs, sites.parse, sites.line, sites.fields, sites.row,
             frame, input, 0, 1, table.value, &trace.2.v.last().heaps.last(), run);
@@ -11129,6 +11134,7 @@ spec fn ordinary_index_cells(fs: Seq<procedure::Function>, bytes: Seq<u8>, parse
 // Keep the two original argument words and the first scan's charged heap.
 spec fn ordinary_first_row_resources(h: &H, a: ModeMachine, path: crate::front_guard::DrivePath) -> bool {
     &&& a.slots.len() == 24 && a.slots[0] == expansion::lit(44) && a.slots[1] == expansion::lit(42)
+    &&& a.slots[9] == expansion::lit(0)
     &&& a.heap.valid() && a.heap.balanced() && a.heap.kind() == 0
     &&& 45 <= a.heap.size() <= 50 && a.heap.active() <= 1_574_013
     &&& a.heap.words() == h.heap@ && a.heap.free() == h.memory
@@ -11506,6 +11512,7 @@ fn ordinary_first_scanned_operation(
         assert(last.heap.words() == h.heap@ && last.heap.free() == h.memory);
         assert(last.slots[4] == counted);
         assert(last.slots[0] == table && last.slots[1] == expansion::lit(42));
+        assert(last.slots[9] == expansion::lit(0));
         assert(last.heap.balanced() && h.heap@[42]@.len() == 0);
         let limit = crate::front_guard::line_limit(input, 0);
         crate::front_guard::FieldTrace::ordinary_remaining_nonnegative(input, 0, limit, 0);
@@ -11615,6 +11622,29 @@ fn ordinary_native_width_zero_complete(
     Ok((segment, Ghost(next)))
 }
 
+// The original decoded width body consumed by the ordinary native row path.
+spec fn ordinary_native_width_sites(fs: Seq<procedure::Function>, bytes: Seq<u8>, parser: crate::front_guard::Parser) -> bool {
+    &&& crate::front_guard::ordinary_width_zero_return_site(fs, parser.row, parser.width)
+    &&& crate::front_guard::parser_code(fs, bytes, parser)
+    &&& procedure::valid_program(fs, procedure::PRIMITIVES@)
+    &&& crate::front_guard::ordinary_width_first_choice_site(fs, parser.width)
+    &&& crate::front_guard::ordinary_width_between_args_site(fs, parser.width, parser.between, true)
+    &&& crate::front_guard::ordinary_width_between_args_site(fs, parser.width, parser.between, false)
+    &&& crate::front_guard::ordinary_width_fold_site(fs, parser.width, 19, 20)
+    &&& crate::front_guard::ordinary_width_fold_site(fs, parser.width, 23, 32)
+    &&& crate::front_guard::ordinary_width_fold_site(fs, parser.width, 35, 10)
+    &&& crate::front_guard::ordinary_width_fold_site(fs, parser.width, 39, 13)
+    &&& crate::front_guard::ordinary_width_fold_site(fs, parser.width, 43, 33)
+    &&& crate::front_guard::ordinary_width_branch_site(fs, parser.width, true)
+    &&& crate::front_guard::ordinary_width_branch_site(fs, parser.width, false)
+    &&& fs[parser.width as int].code@[18].kind == Kind::Op(8) && fs[parser.width as int].code@[18].depth == 2
+    &&& crate::front_guard::ordinary_width_nonzero_exit_site(fs, parser.row, parser.width, 1)
+    &&& crate::front_guard::ordinary_width_nonzero_exit_site(fs, parser.row, parser.width, 2)
+    &&& crate::front_guard::ordinary_width_nonzero_exit_site(fs, parser.row, parser.width, 3)
+    &&& 30 < fs[parser.row as int].code@.len() <= usize::MAX
+}
+
+
 // Continue the original width call on the receiver carried by the native first visit.
 #[verifier::spinoff_prover]
 fn ordinary_native_width_complete(
@@ -11625,23 +11655,7 @@ fn ordinary_native_width_complete(
     Ghost(between): Ghost<render::Positions>, Ghost(neg): Ghost<render::Positions>,
 ) -> (out: Result<(crate::scalar_closure::ReplaySegment, Ghost<OrdinaryLineTrace>), crate::scalar_closure::SealFault>)
     requires sites.row == parser.row,
-        crate::front_guard::ordinary_width_zero_return_site(fs, parser.row, parser.width),
-        crate::front_guard::parser_code(fs, compiler@, parser), procedure::valid_program(fs, procedure::PRIMITIVES@),
-        crate::front_guard::ordinary_width_first_choice_site(fs, parser.width),
-        crate::front_guard::ordinary_width_between_args_site(fs, parser.width, parser.between, true),
-        crate::front_guard::ordinary_width_between_args_site(fs, parser.width, parser.between, false),
-        crate::front_guard::ordinary_width_fold_site(fs, parser.width, 19, 20),
-        crate::front_guard::ordinary_width_fold_site(fs, parser.width, 23, 32),
-        crate::front_guard::ordinary_width_fold_site(fs, parser.width, 35, 10),
-        crate::front_guard::ordinary_width_fold_site(fs, parser.width, 39, 13),
-        crate::front_guard::ordinary_width_fold_site(fs, parser.width, 43, 33),
-        crate::front_guard::ordinary_width_branch_site(fs, parser.width, true),
-        crate::front_guard::ordinary_width_branch_site(fs, parser.width, false),
-        fs[parser.width as int].code@[18].kind == Kind::Op(8) && fs[parser.width as int].code@[18].depth == 2,
-        crate::front_guard::ordinary_width_nonzero_exit_site(fs, parser.row, parser.width, 1),
-        crate::front_guard::ordinary_width_nonzero_exit_site(fs, parser.row, parser.width, 2),
-        crate::front_guard::ordinary_width_nonzero_exit_site(fs, parser.row, parser.width, 3),
-        30 < fs[parser.row as int].code@.len() <= usize::MAX,
+        ordinary_native_width_sites(fs, compiler@, parser),
         between.located(fs, compiler@, parser.between, files),
         neg.located(fs, compiler@, parser.neg, files) && neg.at[0].live,
         ordinary_native_first_visit(fs, compiler@, files, root, sites, input, old(h),
@@ -11724,23 +11738,7 @@ fn ordinary_native_first_row_header(
     Ghost(between): Ghost<render::Positions>, Ghost(neg): Ghost<render::Positions>,
 ) -> (out: Result<(crate::scalar_closure::ReplaySegment, Ghost<OrdinaryLineTrace>), crate::scalar_closure::SealFault>)
     requires sites.row == parser.row,
-        crate::front_guard::ordinary_width_zero_return_site(fs, parser.row, parser.width),
-        crate::front_guard::parser_code(fs, compiler@, parser), procedure::valid_program(fs, procedure::PRIMITIVES@),
-        crate::front_guard::ordinary_width_first_choice_site(fs, parser.width),
-        crate::front_guard::ordinary_width_between_args_site(fs, parser.width, parser.between, true),
-        crate::front_guard::ordinary_width_between_args_site(fs, parser.width, parser.between, false),
-        crate::front_guard::ordinary_width_fold_site(fs, parser.width, 19, 20),
-        crate::front_guard::ordinary_width_fold_site(fs, parser.width, 23, 32),
-        crate::front_guard::ordinary_width_fold_site(fs, parser.width, 35, 10),
-        crate::front_guard::ordinary_width_fold_site(fs, parser.width, 39, 13),
-        crate::front_guard::ordinary_width_fold_site(fs, parser.width, 43, 33),
-        crate::front_guard::ordinary_width_branch_site(fs, parser.width, true),
-        crate::front_guard::ordinary_width_branch_site(fs, parser.width, false),
-        fs[parser.width as int].code@[18].kind == Kind::Op(8) && fs[parser.width as int].code@[18].depth == 2,
-        crate::front_guard::ordinary_width_nonzero_exit_site(fs, parser.row, parser.width, 1),
-        crate::front_guard::ordinary_width_nonzero_exit_site(fs, parser.row, parser.width, 2),
-        crate::front_guard::ordinary_width_nonzero_exit_site(fs, parser.row, parser.width, 3),
-        30 < fs[parser.row as int].code@.len() <= usize::MAX,
+        ordinary_native_width_sites(fs, compiler@, parser),
         between.located(fs, compiler@, parser.between, files),
         neg.located(fs, compiler@, parser.neg, files) && neg.at[0].live,
         ordinary_native_first_visit(fs, compiler@, files, root, sites, input, old(h),
@@ -11807,23 +11805,7 @@ fn ordinary_native_first_row_workspace(
     Ghost(between): Ghost<render::Positions>, Ghost(neg): Ghost<render::Positions>,
 ) -> (out: Result<(crate::scalar_closure::ReplaySegment, u64, Ghost<OrdinaryLineTrace>), crate::scalar_closure::SealFault>)
     requires sites.row == parser.row,
-        crate::front_guard::ordinary_width_zero_return_site(fs, parser.row, parser.width),
-        crate::front_guard::parser_code(fs, compiler@, parser), procedure::valid_program(fs, procedure::PRIMITIVES@),
-        crate::front_guard::ordinary_width_first_choice_site(fs, parser.width),
-        crate::front_guard::ordinary_width_between_args_site(fs, parser.width, parser.between, true),
-        crate::front_guard::ordinary_width_between_args_site(fs, parser.width, parser.between, false),
-        crate::front_guard::ordinary_width_fold_site(fs, parser.width, 19, 20),
-        crate::front_guard::ordinary_width_fold_site(fs, parser.width, 23, 32),
-        crate::front_guard::ordinary_width_fold_site(fs, parser.width, 35, 10),
-        crate::front_guard::ordinary_width_fold_site(fs, parser.width, 39, 13),
-        crate::front_guard::ordinary_width_fold_site(fs, parser.width, 43, 33),
-        crate::front_guard::ordinary_width_branch_site(fs, parser.width, true),
-        crate::front_guard::ordinary_width_branch_site(fs, parser.width, false),
-        fs[parser.width as int].code@[18].kind == Kind::Op(8) && fs[parser.width as int].code@[18].depth == 2,
-        crate::front_guard::ordinary_width_nonzero_exit_site(fs, parser.row, parser.width, 1),
-        crate::front_guard::ordinary_width_nonzero_exit_site(fs, parser.row, parser.width, 2),
-        crate::front_guard::ordinary_width_nonzero_exit_site(fs, parser.row, parser.width, 3),
-        30 < fs[parser.row as int].code@.len() <= usize::MAX,
+        ordinary_native_width_sites(fs, compiler@, parser),
         between.located(fs, compiler@, parser.between, files),
         neg.located(fs, compiler@, parser.neg, files) && neg.at[0].live,
         ordinary_native_first_visit(fs, compiler@, files, root, sites, input, old(h),
@@ -11847,6 +11829,7 @@ fn ordinary_native_first_row_workspace(
             &&& b == (ModeMachine { vm: b.vm, heap: b.heap, slots: a.slots.update(7, expansion::lit(expected))
                 .update(20, expansion::lit(scratch)), segment: segment, ..a })
             &&& b.vm.frame == (crate::control::ReplayFrame { pc: 38, ..a.vm.frame })
+            &&& b.slots[9] == expansion::lit(0)
             &&& b.vm.stack.len() == 0 && final(h).stack@.len() == 0 && parent.at[38].live
             &&& b.vm.fuel == final(h).fuel && final(h).fuel+paid+13 == old(h).fuel
             &&& final(h).fuel >= 439181071 && final(h).memory+16 == old(h).memory
@@ -11883,6 +11866,74 @@ fn ordinary_native_first_row_workspace(
         }
     }
     Ok((segment, scratch, Ghost(next)))
+}
+
+
+// Continue the actual first row with the cursor initialized by its original call.
+#[verifier::spinoff_prover]
+fn ordinary_native_first_operand_head(
+    h: &mut H, entry: NativeOrdinaryWidthEntry, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(root): Ghost<crate::procedure::ReplayStart>, Ghost(sites): Ghost<OrdinaryParseSites>,
+    Ghost(input): Ghost<Seq<u8>>, Ghost(parser): Ghost<crate::front_guard::Parser>,
+    Ghost(between): Ghost<render::Positions>, Ghost(neg): Ghost<render::Positions>,
+) -> (out: Result<(crate::scalar_closure::ReplaySegment, u64, ReplayWord, Ghost<OrdinaryLineTrace>), crate::scalar_closure::SealFault>)
+    requires sites.row == parser.row, ordinary_native_width_sites(fs, compiler@, parser),
+        between.located(fs, compiler@, parser.between, files),
+        neg.located(fs, compiler@, parser.neg, files) && neg.at[0].live,
+        ordinary_native_first_visit(fs, compiler@, files, root, sites, input, old(h),
+            NativeOrdinaryFirstVisit::WidthEntry(entry)),
+    ensures final(h).fault == 0 && final(h).mode == 0 && final(h).table == 0,
+        out.is_err() ==> 6 <= old(h).fuel-final(h).fuel <= 174,
+        out.is_ok() ==> ({
+            let (origin, width, parent, _) = entry.2@;
+            let (segment, scratch, index, view) = out.unwrap();
+            let (w, o, path) = view@;
+            let a = origin.0.last();
+            let b = w.last();
+            let op = entry.1.value;
+            let expected = crate::business_graph::machine_arity(op);
+            let paid = if expected == 0 { 9int } else if expected == 1 { 86int } else { 153int };
+            let edges = if expected == 0 { 9int } else if expected == 1 { 48int } else { 83int };
+            &&& ordinary_line_extends(origin, view@) && ordinary_line_extends(width, view@)
+            &&& w.len() == origin.0.len()+edges+13 && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& b == (ModeMachine { vm: b.vm, heap: b.heap, slots: a.slots.update(7, expansion::lit(expected))
+                .update(20, expansion::lit(scratch)).update(10, index), segment: segment, ..a })
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: 43, ..a.vm.frame })
+            &&& b.vm.stack.len() == 0 && final(h).stack@.len() == 0 && parent.at[43].live
+            &&& b.slots[9] == expansion::lit(0) && index.value == 1 && expansion::sourced(&segment, index)
+            &&& b.vm.fuel == final(h).fuel && final(h).fuel+paid+21 == old(h).fuel
+            &&& final(h).fuel >= 439181063 && final(h).memory+16 == old(h).memory
+            &&& final(h).memory >= 243407880 && b.heap.active() <= 1574015
+            &&& b.heap.valid() && b.heap.balanced() && b.heap.kind() == 0
+            &&& b.heap.words() == final(h).heap@ && b.heap.free() == final(h).memory
+            &&& final(h).heap@.len() == old(h).heap@.len()+1 && scratch == old(h).heap@.len()
+            &&& 45 <= scratch <= 50 && final(h).heap@[scratch as int]@.len() == 0
+            &&& final(h).heap@[42]@ == seq![op, 0u64]
+            &&& forall |i: int| 0 <= i < scratch && i != 42 ==>
+                #[trigger] final(h).heap@[i] == old(h).heap@[i]
+            &&& segment.shaped() && path.seg.last() == segment
+        }),
+{
+    reveal(ordinary_native_first_visit);
+    let ghost (origin, width, parent, _) = entry.2@;
+    let (mut segment, scratch, Ghost(looped)) = ordinary_native_first_row_workspace(
+        h, entry, compiler, Ghost(fs), Ghost(files), Ghost(root), Ghost(sites), Ghost(input),
+        Ghost(parser), Ghost(between), Ghost(neg))?;
+    proof {
+        assert(parent.located(fs, compiler@, parser.row, files) && parent.at[38].live);
+        assert(looped.0.last().slots[9] == expansion::lit(0));
+    }
+    let (index, Ghost(next)) = ordinary_row_operand_head_model(
+        h, &mut segment, crate::control::literal(0), compiler, Ghost(fs), Ghost(files), Ghost(parser),
+        Ghost(parent), Ghost(looped))?;
+    proof {
+        ordinary_line_chain(origin, looped, next);
+        ordinary_line_chain(width, looped, next);
+    }
+    Ok((segment, scratch, index, Ghost(next)))
 }
 
 

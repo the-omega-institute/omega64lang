@@ -8989,6 +8989,24 @@ pub(crate) proof fn ordinary_parse_path_heap(
     assert(path.v.last() == path.v[i] && path.seg.last() == path.seg[i]);
 }
 
+pub(crate) proof fn ordinary_row_entry_operand_zero(
+    fs: Seq<Function>, bytes: Seq<u8>, parse: usize, line: usize, fields: usize, row: usize,
+    w: Seq<ModeMachine>, path: DrivePath, i: int, entry: RowEntry,
+)
+    requires field_sites(fs, parse, line, fields, row), mode_zero_parse_prefix(fs, bytes, w, path),
+        0 <= i < path.v.len(), 9 < w[i].slots.len(), entry.loads(fs, parse, row, path.v[i].active),
+    ensures w[i].slots[9] == expansion::lit(0),
+{
+    reveal(field_sites);
+    reveal(mode_zero_parse_prefix);
+    reveal(projected_launch);
+    reveal(ModeMachine::launch_point);
+    let child = path.v[i].active;
+    assert(child.slots == w[i].slots);
+    assert(crate::procedure::entered(fs, parse, row, entry.states[5], child.vm, child.slots));
+    assert(child.slots[9] == expansion::lit(0));
+}
+
 pub(crate) proof fn ordinary_parse_path_same_callers(
     fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, path: DrivePath,
     turns: Seq<ModeMachine>, extended: DrivePath,
