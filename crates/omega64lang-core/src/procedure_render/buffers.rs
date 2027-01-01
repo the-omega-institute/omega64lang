@@ -10886,7 +10886,7 @@ fn ordinary_first_row_operation_field(
 #[verifier::spinoff_prover]
 proof fn ordinary_first_row_diagnostic_allowance(
     fs: Seq<procedure::Function>, bytes: Seq<u8>, input: Seq<u8>, ready: OrdinaryLineTrace,
-    run: crate::front_guard::FieldTrace, resumed: OrdinaryLineTrace, h: &H, length: u64,
+    run: crate::front_guard::FieldTrace, resumed: OrdinaryLineTrace, h: &H,
 )
     requires 0 < crate::front_guard::line_limit(input, 0) <= input.len() <= 524288,
         crate::front_guard::mode_zero_parse_prefix(fs, bytes, resumed.0, resumed.2),
@@ -10902,8 +10902,7 @@ proof fn ordinary_first_row_diagnostic_allowance(
             &&& point.vm.frame.pc == 22 && point.slots.len() == 24 && point.slots[4].value == 1
             &&& point.heap.words() == h.heap@ && point.heap.free() == h.memory && point.vm.fuel == h.fuel
             &&& h.fault == 0 && h.stack@.len() == 0
-            &&& h.fuel + ordinary_line_fields_cost(input, expansion::lit(0)) + ticks
-                + (if length < 2 { 71int } else { 127 }) == 499999768
+            &&& h.fuel + ordinary_line_fields_cost(input, expansion::lit(0)) + ticks + 144 >= 499999768
         }),
     ensures ({
         let heap = resumed.2.v.last().heaps.last();
@@ -10913,7 +10912,7 @@ proof fn ordinary_first_row_diagnostic_allowance(
         &&& heap.used()+36 <= crate::mode_transfer::quota()
         &&& point.heap.active()+36 <= 32_000_000
         &&& 6 <= point.heap.size() && point.heap.size()+2 <= crate::buffer_rules::HANDLE_LIMIT+1
-        &&& h.admissible() && h.memory >= 136 && h.memory >= 288 && h.fuel >= 17
+        &&& h.admissible() && h.memory >= 136 && h.memory >= 288 && h.fuel >= 439181239 && h.fuel >= 17
         &&& crate::business_render::decimal(point.slots[4].value) == seq![49u8]
     }),
 {
@@ -10934,7 +10933,7 @@ proof fn ordinary_first_row_diagnostic_allowance(
     let limit = crate::front_guard::line_limit(input, 0);
     crate::front_guard::FieldTrace::ordinary_remaining_nonnegative(input, 0, limit, 0);
     assert(ordinary_line_fields_cost(input, expansion::lit(0)) <= 30*limit+31);
-    assert(h.fuel >= 439181256);
+    assert(h.fuel >= 439181239);
     assert(crate::business_render::decimal(1) == seq![49u8]);
 }
 
