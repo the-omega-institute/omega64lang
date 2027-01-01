@@ -84,6 +84,15 @@ spec fn ordinary_at_input(&self) -> bool {
     &&& !crate::buffer_rules::is_stream_spec(self.mode, handle)
     &&& index < self.view_cells(handle).len() && self.fuel >= 4
 }
+
+spec fn ordinary_same_input(&self) -> bool {
+    let stack = self.stack@;
+    let name = stack[stack.len()-2];
+    let word = stack.last();
+    &&& 2 <= stack.len() <= 16384 && self.ordinary_len_input()
+    &&& self.valid(name) && !crate::buffer_rules::is_stream_spec(0, name)
+    &&& !crate::buffer_rules::is_stream_spec(0, word)
+}
 pub(super) open spec fn ordinary_word_append_input(&self)->bool {
     let s=self.stack@;
     let dst=s[s.len()-2];
@@ -4204,6 +4213,61 @@ pub(super) fn ordinary_lookup_name_read(
     (name, Ghost(steps))
 }
 
+// Compare the selected name and original word on the same physical H.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_lookup_compare_read(
+    h: &mut H, word: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions)>,
+) -> (out: (bool, Ghost<Seq<(Seq<u64>, u64)>>))
+    requires ({
+        let (fs, bytes, files, row, lookup, p) = site;
+        &&& lookup < row < fs.len() && 17 < fs[row as int].code@.len()
+        &&& fs[row as int].code@[17].kind == Kind::Call(lookup)
+        &&& crate::front_guard::lookup_body(fs, row) && procedure::valid_program(fs, PRIMITIVES@)
+        &&& p.located(fs, bytes, lookup, files) && p.at[41].live
+    }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@.len() == 1 && old(h).fuel >= 6,
+        old(h).valid(word) && !crate::buffer_rules::is_stream_spec(0, word),
+        old(h).valid(old(h).stack@.last()) && !crate::buffer_rules::is_stream_spec(0, old(h).stack@.last()),
+    ensures ({
+        let (matched, receipt) = out;
+        let steps = receipt@;
+        let name = old(h).stack@.last();
+        &&& matched == (old(h).heap@[name as int]@ == old(h).heap@[word as int]@)
+        &&& steps.len() == 3
+        &&& steps[0].0 == seq![name, word] && steps[0].1+1 == old(h).fuel
+        &&& steps[1].0 == seq![matched as u64] && steps[1].1+5 == old(h).fuel
+        &&& steps[2] == (final(h).stack@, final(h).fuel)
+        &&& final(h).stack@.len() == 0 && final(h).fuel+6 == old(h).fuel
+        &&& final(h).fault == 0 && old(h).env(final(h)) && final(h).heap@ == old(h).heap@
+        &&& site.5.at[if matched { 44 } else { 48 }].live
+    }),
+{
+    proof {
+        let (fs, bytes, files, row, lookup, p) = site;
+        crate::front_guard::ordinary_lookup_compare_code(fs, row, lookup);
+        render::flow::follow(p, fs, bytes, files, lookup, 41, 42);
+        render::flow::follow(p, fs, bytes, files, lookup, 42, 43);
+        render::flow::follow(p, fs, bytes, files, lookup, 43, 44);
+        render::flow::follow(p, fs, bytes, files, lookup, 43, 47);
+        render::flow::follow(p, fs, bytes, files, lookup, 47, 48);
+        assert forall |pc: int| (41 <= pc <= 43 || pc == 47) implies #[trigger] p.emit[pc] by {
+            assert(pc == 41 || pc == 42 || pc == 43 || pc == 47);
+            render::flow::emitted(p, fs, bytes, files, lookup, pc);
+            ordinary_guard_statement(p, fs, bytes, files, lookup, pc);
+        }
+    }
+    let _ = h.p(word);
+    let ghost loaded = (h.stack@, h.fuel);
+    proof { assert(h.ordinary_same_input()); }
+    let _ = h.op(20);
+    let ghost compared = (h.stack@, h.fuel);
+    let matched = h.take() != 0;
+    let ghost steps = seq![loaded, compared, (h.stack@, h.fuel)];
+    (matched, Ghost(steps))
+}
+
 // The four emitted statements update the cursor on the current receiver.
 // The closing brace has no H operation, including no tick.
 #[verifier::spinoff_prover]
@@ -6784,7 +6848,7 @@ let a=s0;self.table=a;
 }
 let s0=r0;
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<=27,25<=r0<=26 ==> 4<=old(self).stack@.len(),r0==24 ==> old(self).save_ready(),r0==23 ==> (old(self).ready() || old(self).ordinary_fail_input()) && 0<old(self).stack@.len(),r0==19 ==> (old(self).bounded() || old(self).ordinary_slice_input()) && 3<=old(self).stack@.len(),16<=r0<=21 ==> 2<=old(self).stack@.len() && (old(self).bounded() || (r0==16 && old(self).ordinary_word_append_input()) || (r0==19 && old(self).ordinary_slice_input())),13<=r0<=15 ==> arity(r0)<=old(self).stack@.len() && (old(self).ready() || (r0==13 && old(self).ordinary_len_input() && 3<=old(self).fuel) || (r0==14 && old(self).ordinary_at_input())),old(self).fault==0,old(self).stack@.len()<=16384,r0==12 ==> old(self).admissible(),ensures r0==27 ==> old(self).read_mode(final(self)),25<=r0<=26 ==> old(self).changed(final(self),r0),r0==24 ==> old(self).stored(final(self)),r0==23 ==> old(self).halted(final(self)),r0==22 ==> old(self).dropped(final(self)),r0==21 ==> old(self).printed(final(self)),r0==20 ==> old(self).equal_result(final(self)),r0==19 ==> old(self).sliced(final(self)),16<=r0<=18 ==> old(self).edit_result(final(self),r0),r0<=15 ==> old(self).env(final(self)),13<=r0<=15 && old(self).ready() ==> old(self).ran(final(self),r0),r0==13 && old(self).ordinary_len_input() ==> old(self).ordinary_len_read(final(self)),r0==14 && old(self).ordinary_at_input() ==> old(self).ran(final(self),14),r0<12 ==> effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 && old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 ==> final(self).heap@==old(self).heap@ && final(self).memory==old(self).memory,r0==12 ==> old(self).op12(final(self)),out==0,))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<=27,25<=r0<=26 ==> 4<=old(self).stack@.len(),r0==24 ==> old(self).save_ready(),r0==23 ==> (old(self).ready() || old(self).ordinary_fail_input()) && 0<old(self).stack@.len(),r0==19 ==> (old(self).bounded() || old(self).ordinary_slice_input()) && 3<=old(self).stack@.len(),16<=r0<=21 ==> 2<=old(self).stack@.len() && (old(self).bounded() || (r0==16 && old(self).ordinary_word_append_input()) || (r0==19 && old(self).ordinary_slice_input()) || (r0==20 && old(self).ordinary_same_input())),13<=r0<=15 ==> arity(r0)<=old(self).stack@.len() && (old(self).ready() || (r0==13 && old(self).ordinary_len_input() && 3<=old(self).fuel) || (r0==14 && old(self).ordinary_at_input())),old(self).fault==0,old(self).stack@.len()<=16384,r0==12 ==> old(self).admissible(),ensures r0==27 ==> old(self).read_mode(final(self)),25<=r0<=26 ==> old(self).changed(final(self),r0),r0==24 ==> old(self).stored(final(self)),r0==23 ==> old(self).halted(final(self)),r0==22 ==> old(self).dropped(final(self)),r0==21 ==> old(self).printed(final(self)),r0==20 ==> old(self).equal_result(final(self)),r0==19 ==> old(self).sliced(final(self)),16<=r0<=18 ==> old(self).edit_result(final(self),r0),r0<=15 ==> old(self).env(final(self)),13<=r0<=15 && old(self).ready() ==> old(self).ran(final(self),r0),r0==13 && old(self).ordinary_len_input() ==> old(self).ordinary_len_read(final(self)),r0==14 && old(self).ordinary_at_input() ==> old(self).ran(final(self),14),r0<12 ==> effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 && old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 ==> final(self).heap@==old(self).heap@ && final(self).memory==old(self).memory,r0==12 ==> old(self).op12(final(self)),out==0,))]
 fn op(&mut self,mut r0:u64,)->u64{
 proof! { parts(self.stack@); }
 let mut r1=0u64;
