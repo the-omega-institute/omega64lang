@@ -12010,7 +12010,7 @@ fn ordinary_lookup_compare_model(
             &&& (exists |r: expansion::Receipt| #[trigger] expansion::transition(
                 &path.seg[j+2], &path.seg[j+3], expansion::Expansion::Condition(expansion::lit(same as u64)), r)
                 && r.is_ok() && r.unwrap().1.is_some())
-            &&& turns[j+3].vm.frame.pc == if same { 44 } else { 47 }
+            &&& turns[j+3].vm.frame.pc == (if same { 44usize } else { 47usize })
             &&& b == (ModeMachine { vm: b.vm, segment: *final(segment), ..a })
             &&& b.vm.frame == (crate::control::ReplayFrame { pc: if same { 44 } else { 48 }, ..a.vm.frame })
             &&& b.vm.fuel == final(h).fuel && b.vm.stack.len() == 0

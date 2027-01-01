@@ -14561,7 +14561,7 @@ pub(crate) proof fn ordinary_lookup_compare_path(
         &&& seg[j+1] == a.segment && seg[j+2] == a.segment && seg[j+3] == next
         &&& expansion::transition(&seg[j+2], &seg[j+3], expansion::Expansion::Condition(bit),
             Ok((branch.0, Some(branch.1))))
-        &&& turns[j+3].vm.frame.pc == if matched { 44 } else { 47 }
+        &&& turns[j+3].vm.frame.pc == (if matched { 44usize } else { 47usize })
         &&& b == (ModeMachine { vm: b.vm, segment: next, ..a })
         &&& b.vm.frame == (crate::control::ReplayFrame { pc: if matched { 44 } else { 48 }, ..a.vm.frame })
         &&& b.vm.stack.len() == 0 && b.vm.fuel == steps[2].1 && b.vm.fuel+6 == a.vm.fuel
