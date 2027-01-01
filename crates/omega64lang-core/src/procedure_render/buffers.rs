@@ -11397,6 +11397,7 @@ fn ordinary_lookup_slot_prefix_model(
             &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
             &&& a.vm.fuel == old(h).fuel && a.segment == *old(segment)
         }),
+        old(segment).shaped(),
         old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
         old(h).stack@ == seq![first] && old(h).fuel >= 10,
     ensures old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0,
