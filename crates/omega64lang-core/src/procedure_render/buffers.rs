@@ -11990,6 +11990,8 @@ fn ordinary_lookup_compare_model(
         old(h).stack@.len() == 1 && old(h).fuel >= 6,
     ensures old(h).env(final(h)) && final(h).heap@ == old(h).heap@ && final(h).fault == 0,
         final(h).stack@.len() == 0 && final(h).fuel+6 == old(h).fuel && final(segment).shaped(),
+        forall |source: ReplayWord| #[trigger] expansion::sourced(old(segment), source)
+            ==> expansion::sourced(final(segment), source),
         out.is_ok() ==> ({
             let (same, receipt) = out.unwrap();
             let (turns, answers, path) = receipt@;

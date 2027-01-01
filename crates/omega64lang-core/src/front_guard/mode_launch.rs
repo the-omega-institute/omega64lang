@@ -14632,6 +14632,9 @@ pub(crate) proof fn ordinary_lookup_compare_path(
     }
     assert(v[j+1].active.vm == loaded.vm && v[j+2].active.vm == compared.vm);
     assert(extended.seg[j+1] == a.segment && extended.seg[j+2] == a.segment);
+    ordinary_line_project_record_at(fs, bytes, turns, extended, j+3);
+    ordinary_line_project_record_at(fs, bytes, turns, extended, end);
+    assert(decided.segment == next && b.segment == next && extended.seg[end] == extended.seg.last());
     assert(extended.seg[j+3] == next && extended.seg.last() == next);
     ordinary_parse_count_history(fs, bytes, v, j, j+1);
     let p = v[j+1];
