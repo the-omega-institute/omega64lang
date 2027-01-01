@@ -3390,6 +3390,55 @@ pub(super) fn ordinary_parse_empty_rows_read(
     Ghost(Seq::new(7, |i: int| (states[i].stack@, states[i].fuel)))
 }
 
+// Read the original two arguments without invoking the message function.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_unknown_message_args_read(
+    h: &mut H, line: u64, compiler: &[u8], start: usize, end: usize,
+    Ghost(site): Ghost<(Seq<Function>, Output, usize, usize, Positions)>,
+) -> (out: (u64, Ghost<H>))
+    requires ({
+        let (fs, files, row, message, p) = site;
+        &&& crate::front_guard::ordinary_unknown_message_site(fs, compiler@, row, message, start, end)
+        &&& procedure::valid_function(fs, PRIMITIVES@, row as int)
+        &&& p.located(fs, compiler@, row, files) && p.at[22].live
+    }),
+        start<=end<=compiler.len() && end-start==17,
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0 && old(h).stack@.len() == 0,
+        6 <= old(h).heap@.len() <= 2_000_000 && old(h).memory >= 136 && old(h).fuel >= 2,
+    ensures ({
+        let (handle, text) = out;
+        let literal = compiler@.subrange(start as int, end as int);
+        &&& handle == old(h).heap@.len() && text@.stack@ == seq![handle]
+        &&& text@.fault == 0 && text@.fuel+1 == old(h).fuel
+        &&& text@.memory+136 == old(h).memory && text@.heap@.len() == old(h).heap@.len()+1
+        &&& text@.heap@[handle as int]@ == Seq::new(17, |i: int| literal[i] as u64)
+        &&& forall |i:int| 0 <= i < old(h).heap@.len() ==> #[trigger] text@.heap@[i] == old(h).heap@[i]
+        &&& text@.env(final(h)) && final(h).heap == text@.heap
+        &&& final(h).stack@ == seq![handle, line] && final(h).fuel+1 == text@.fuel && final(h).fault == 0
+        &&& final(h).mode == 0 && final(h).table == 0 && final(h).pending == old(h).pending
+        &&& final(h).files == old(h).files && final(h).name == old(h).name
+        &&& final(h).budget == old(h).budget && final(h).bytes == old(h).bytes
+        &&& site.4.at[23].live && site.4.at[24].live
+    }),
+{
+    proof {
+        let (fs, files, row, _, p) = site;
+        render::flow::follow(p, fs, compiler@, files, row, 22, 23);
+        render::flow::follow(p, fs, compiler@, files, row, 23, 24);
+        render::flow::emitted(p, fs, compiler@, files, row, 22);
+        render::flow::emitted(p, fs, compiler@, files, row, 23);
+        ordinary_guard_statement(p, fs, compiler@, files, row, 22);
+        ordinary_guard_statement(p, fs, compiler@, files, row, 23);
+        assert(h.admissible());
+    }
+    let _ = h.text(&compiler[start..end]);
+    let ghost text = *h;
+    let handle = h.stack[0];
+    let _ = h.p(line);
+    proof { assert(h.stack@ =~= seq![handle, line]); }
+    (handle, Ghost(text))
+}
+
 // Materialize and report the parser diagnostic on the original receiver.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_parse_diagnostic_read(
