@@ -10829,6 +10829,8 @@ fn ordinary_first_row_operation_field(
         &&& a.vm.frame == (crate::control::ReplayFrame { pc: 17, base: 0, depth: 4 })
         &&& a.slots.len() == 24
         &&& a.vm.stack == seq![a.slots[2], a.slots[3], expansion::lit(field)]
+        &&& a.slots[0] == scan.0 && a.slots[1] == trace.0.last().slots[2]
+        &&& final(h).heap@[rows as int] == before.heap@[rows as int]
         &&& a.slots[2] == trace.0.last().slots[1]
         &&& a.slots[3] == trace.0.last().slots[7]
         &&& field > scan.0.value && a.slots[4] == trace.0.last().slots[4]
@@ -10866,6 +10868,8 @@ fn ordinary_first_row_operation_field(
         let call = start.0.len() as int-5;
         let child = start.0[call+1];
         assert(child.slots[2] == trace.0.last().slots[1] && read_words[2] == child.slots[2]);
+        assert(child.slots[0] == table && child.slots[1] == trace.0.last().slots[2]);
+        assert(read_words[0] == child.slots[0] && read_words[1] == child.slots[1]);
         assert(read_words[3] == trace.0.last().slots[7]);
         crate::front_guard::source_fields(fs, sites.parse, sites.line, sites.fields, sites.row,
             frame, input, 0, 1, table.value, &trace.2.v.last().heaps.last(), run);
@@ -10891,6 +10895,8 @@ fn ordinary_first_row_operation_field(
     proof {
         ordinary_line_chain(start, ready, selected);
         assert(selected.2.v.last().heaps.last() == field_heap);
+        assert(h.heap@.take(table.value as int) == before.heap@);
+        assert(h.heap@[rows as int] == before.heap@[rows as int]);
         if ordinary_launch_names(trace.2, before.heap@) {
             assert(ordinary_line_extends(trace, start));
             ordinary_line_chain(trace, start, selected);
@@ -10902,10 +10908,9 @@ fn ordinary_first_row_operation_field(
     Ok((field, Ghost(selected)))
 }
 
-// The same scanned heap reaches either missing-operation branch. Its original
-// first-line debit leaves room for the diagnostic with count equal to one.
+// The original first-line debit supplies the same heap bound after lookup.
 #[verifier::spinoff_prover]
-proof fn ordinary_first_row_diagnostic_allowance(
+proof fn ordinary_first_row_allowance(
     fs: Seq<procedure::Function>, bytes: Seq<u8>, input: Seq<u8>, ready: OrdinaryLineTrace,
     run: crate::front_guard::FieldTrace, resumed: OrdinaryLineTrace, h: &H,
 )
@@ -10920,7 +10925,8 @@ proof fn ordinary_first_row_diagnostic_allowance(
             &&& before.used() <= ordinary_initial_replay_charge()+64 && before.words().len() == 44
             &&& crate::front_guard::scan_cost(input, 0, &before, run) && run.log.len() <= 5
             &&& run.heap.last() == resumed.2.v.last().heaps.last()
-            &&& point.vm.frame.pc == 22 && point.slots.len() == 24 && point.slots[4].value == 1
+            &&& (point.vm.frame.pc == 22 || point.vm.frame.pc == 27)
+            &&& point.slots.len() == 24 && point.slots[4].value == 1
             &&& point.heap.words() == h.heap@ && point.heap.free() == h.memory && point.vm.fuel == h.fuel
             &&& h.fault == 0 && h.stack@.len() == 0
             &&& h.fuel + ordinary_line_fields_cost(input, expansion::lit(0)) + ticks + 144 >= 499999768
@@ -10931,9 +10937,10 @@ proof fn ordinary_first_row_diagnostic_allowance(
         &&& heap.used() <= 1574013 && h.heap@.len() == 45+run.log.len() <= 50
         &&& heap.used()+17 <= crate::mode_transfer::quota()
         &&& heap.used()+36 <= crate::mode_transfer::quota()
-        &&& point.heap.active()+36 <= 32_000_000
+        &&& point.heap.active() <= heap.used() && point.heap.active()+36 <= 32_000_000
         &&& 6 <= point.heap.size() && point.heap.size()+2 <= crate::buffer_rules::HANDLE_LIMIT+1
         &&& h.admissible() && h.memory >= 136 && h.memory >= 288 && h.fuel >= 439181239 && h.fuel >= 17
+        &&& h.memory >= 243407896
         &&& crate::business_render::decimal(point.slots[4].value) == seq![49u8]
     }),
 {
@@ -11119,6 +11126,16 @@ spec fn ordinary_index_cells(fs: Seq<procedure::Function>, bytes: Seq<u8>, parse
     Seq::new(payload.len(), |i: int| payload[i] as u64)
 }
 
+// Keep the two original argument words and the first scan's charged heap.
+spec fn ordinary_first_row_resources(h: &H, a: ModeMachine, path: crate::front_guard::DrivePath) -> bool {
+    &&& a.slots.len() == 24 && a.slots[0] == expansion::lit(44) && a.slots[1] == expansion::lit(42)
+    &&& a.heap.valid() && a.heap.balanced() && a.heap.kind() == 0
+    &&& 45 <= a.heap.size() <= 50 && a.heap.active() <= 1_574_013
+    &&& a.heap.words() == h.heap@ && a.heap.free() == h.memory
+    &&& h.heap@[42]@.len() == 0 && h.memory >= 243_407_896
+    &&& path.v.last().heaps.last().used() <= 1_574_013
+}
+
 #[verifier::opaque]
 spec fn ordinary_native_first_visit(
     fs: Seq<procedure::Function>, bytes: Seq<u8>, files: render::Output, root: crate::procedure::ReplayStart,
@@ -11283,6 +11300,7 @@ spec fn ordinary_native_first_visit(
             &&& crate::front_guard::mode_zero_parse_prefix(fs, bytes, w, path)
             &&& a.id == sites.row && a.vm.frame.pc == 27 && a.slots[6] == operation
             &&& a.slots.len() == 24 && a.vm.frame.base == 0
+            &&& ordinary_first_row_resources(h, a, origin.2)
             &&& saved == (ModeMachine { vm: saved.vm, ..a })
             &&& saved.vm.frame == (crate::control::ReplayFrame { pc: 28, ..a.vm.frame })
             &&& saved.vm.stack == seq![operation] && saved.vm.fuel == b.vm.fuel+1
@@ -11333,6 +11351,7 @@ spec fn ordinary_native_first_visit(
             &&& a.id == sites.row && a.vm.frame.pc == next_pc && row_at.at[next_pc as int].live
             &&& a.slots[4] == counted && a.slots[6] == operation && a.vm.stack.len() == 0
             &&& a.vm.frame.base == 0 && a.vm.frame.depth == 4 && a.slots.len() == 24
+            &&& ordinary_first_row_resources(h, a, path)
             &&& h.fuel >= 439181239
             &&& (operation.value == 0 ==> ({
                 &&& a.heap.balanced() && a.heap.size() <= 50
@@ -11486,6 +11505,8 @@ fn ordinary_first_scanned_operation(
         let last = resumed.0.last();
         assert(last.heap.words() == h.heap@ && last.heap.free() == h.memory);
         assert(last.slots[4] == counted);
+        assert(last.slots[0] == table && last.slots[1] == expansion::lit(42));
+        assert(last.heap.balanced() && h.heap@[42]@.len() == 0);
         let limit = crate::front_guard::line_limit(input, 0);
         crate::front_guard::FieldTrace::ordinary_remaining_nonnegative(input, 0, limit, 0);
         assert(ordinary_line_fields_cost(input, expansion::lit(0)) <= 30*limit+31);
@@ -11501,9 +11522,9 @@ fn ordinary_first_scanned_operation(
             assert(indexed.slots.take(3)[2] == indexed.slots[2]);
             assert(indexed.slots[2].value == field);
         }
-        if operation.value == 0 {
-            ordinary_first_row_diagnostic_allowance(fs, compiler@, input, ready, fields, resumed, h);
-        }
+        ordinary_first_row_allowance(fs, compiler@, input, ready, fields, resumed, h);
+        assert(table == expansion::lit(44));
+        assert(ordinary_first_row_resources(h, last, resumed.2));
     }
     Ok(NativeOrdinaryFirstVisit::Operation((
         segment, field, length, operation, comparison, counted, Ghost((resumed, row_at)))))
@@ -11538,6 +11559,7 @@ fn ordinary_native_width_enter(
     let ghost child = choose |p: render::Positions| #[trigger] p.located(fs, compiler@, parser.width, files);
     let (_, Ghost(next)) = ordinary_row_width_call_model(h, &segment, operation, compiler,
         Ghost(fs), Ghost(files), Ghost(parser), Ghost(parent), Ghost(child), Ghost(origin));
+    assert(ordinary_first_row_resources(h, origin.0.last(), origin.2));
     (segment, operation, Ghost((origin, next, parent, child)))
 }
 
@@ -11573,6 +11595,7 @@ fn ordinary_native_width_zero_complete(
             &&& final(h).stack@.len() == 0 && b.vm.stack.len() == 0 && parent.at[30].live
             &&& b.vm.fuel == final(h).fuel && final(h).fuel+9 == old(h).fuel && b.vm.fuel+11 == a.vm.fuel
             &&& segment.shaped() && path.seg.last() == segment && path.v.last().heaps == origin.2.v.last().heaps
+            &&& ordinary_first_row_resources(final(h), b, path)
             &&& crate::front_guard::RowTrace::ordinary_shallower(path.v, origin.0.len() as int+1).index_of_first(true) == Some(6)
         }),
 {
@@ -11643,6 +11666,7 @@ fn ordinary_native_width_complete(
             &&& final(h).stack@.len() == 0 && b.vm.stack.len() == 0 && parent.at[30].live
             &&& b.vm.fuel == final(h).fuel && final(h).fuel+paid == old(h).fuel && b.vm.fuel+paid+2 == a.vm.fuel
             &&& segment.shaped() && path.seg.last() == segment && path.v.last().heaps == origin.2.v.last().heaps
+            &&& ordinary_first_row_resources(final(h), b, path)
         }),
 {
     if entry.1.value == 19 {
@@ -11689,6 +11713,89 @@ fn ordinary_native_width_complete(
     }
     Ok((segment, Ghost(next)))
 }
+
+// Take the accepted row's own width return into its original two header writes.
+#[verifier::spinoff_prover]
+fn ordinary_native_first_row_header(
+    h: &mut H, entry: NativeOrdinaryWidthEntry, compiler: &[u8],
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(root): Ghost<crate::procedure::ReplayStart>, Ghost(sites): Ghost<OrdinaryParseSites>,
+    Ghost(input): Ghost<Seq<u8>>, Ghost(parser): Ghost<crate::front_guard::Parser>,
+    Ghost(between): Ghost<render::Positions>, Ghost(neg): Ghost<render::Positions>,
+) -> (out: Result<(crate::scalar_closure::ReplaySegment, Ghost<OrdinaryLineTrace>), crate::scalar_closure::SealFault>)
+    requires sites.row == parser.row,
+        crate::front_guard::ordinary_width_zero_return_site(fs, parser.row, parser.width),
+        crate::front_guard::parser_code(fs, compiler@, parser), procedure::valid_program(fs, procedure::PRIMITIVES@),
+        crate::front_guard::ordinary_width_first_choice_site(fs, parser.width),
+        crate::front_guard::ordinary_width_between_args_site(fs, parser.width, parser.between, true),
+        crate::front_guard::ordinary_width_between_args_site(fs, parser.width, parser.between, false),
+        crate::front_guard::ordinary_width_fold_site(fs, parser.width, 19, 20),
+        crate::front_guard::ordinary_width_fold_site(fs, parser.width, 23, 32),
+        crate::front_guard::ordinary_width_fold_site(fs, parser.width, 35, 10),
+        crate::front_guard::ordinary_width_fold_site(fs, parser.width, 39, 13),
+        crate::front_guard::ordinary_width_fold_site(fs, parser.width, 43, 33),
+        crate::front_guard::ordinary_width_branch_site(fs, parser.width, true),
+        crate::front_guard::ordinary_width_branch_site(fs, parser.width, false),
+        fs[parser.width as int].code@[18].kind == Kind::Op(8) && fs[parser.width as int].code@[18].depth == 2,
+        crate::front_guard::ordinary_width_nonzero_exit_site(fs, parser.row, parser.width, 1),
+        crate::front_guard::ordinary_width_nonzero_exit_site(fs, parser.row, parser.width, 2),
+        crate::front_guard::ordinary_width_nonzero_exit_site(fs, parser.row, parser.width, 3),
+        30 < fs[parser.row as int].code@.len() <= usize::MAX,
+        between.located(fs, compiler@, parser.between, files),
+        neg.located(fs, compiler@, parser.neg, files) && neg.at[0].live,
+        ordinary_native_first_visit(fs, compiler@, files, root, sites, input, old(h),
+            NativeOrdinaryFirstVisit::WidthEntry(entry)),
+    ensures final(h).fault == 0 && final(h).mode == 0 && final(h).table == 0,
+        out.is_err() ==> 6 <= old(h).fuel-final(h).fuel <= 151,
+        out.is_ok() ==> ({
+            let (origin, width, parent, _) = entry.2@;
+            let (segment, view) = out.unwrap();
+            let (w, o, path) = view@;
+            let a = origin.0.last();
+            let b = w.last();
+            let op = entry.1.value;
+            let expected = crate::business_graph::machine_arity(op);
+            let paid = if expected == 0 { 9int } else if expected == 1 { 86int } else { 153int };
+            let edges = if expected == 0 { 9int } else if expected == 1 { 48int } else { 83int };
+            &&& ordinary_line_extends(origin, view@) && ordinary_line_extends(width, view@)
+            &&& w.len() == origin.0.len()+edges+6 && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& b == (ModeMachine { vm: b.vm, heap: b.heap, slots: a.slots.update(7, expansion::lit(expected)),
+                segment: segment, ..a })
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: 36, ..a.vm.frame })
+            &&& b.vm.stack.len() == 0 && final(h).stack@.len() == 0 && parent.at[36].live
+            &&& b.vm.fuel == final(h).fuel && final(h).fuel+paid+10 == old(h).fuel
+            &&& final(h).fuel >= 439181074 && final(h).memory+16 == old(h).memory
+            &&& final(h).memory >= 243407880 && b.heap.active() <= 1574015
+            &&& a.heap.edited(&b.heap, 42, seq![op, 0u64])
+            &&& b.heap.valid() && b.heap.balanced() && b.heap.kind() == 0 && b.heap.size() <= 50
+            &&& b.heap.words() == final(h).heap@ && b.heap.free() == final(h).memory
+            &&& segment.shaped() && path.seg.last() == segment
+            &&& path.v.last().heaps.last().used() <= 1574015
+        }),
+{
+    reveal(ordinary_native_first_visit);
+    let operation = entry.1.value;
+    let ghost (origin, width, parent, _) = entry.2@;
+    let (segment, Ghost(returned)) = ordinary_native_width_complete(
+        h, entry, compiler, Ghost(fs), Ghost(files), Ghost(root), Ghost(sites), Ghost(input),
+        Ghost(parser), Ghost(between), Ghost(neg))?;
+    proof {
+        crate::buffer_rules::replay_limits();
+        assert(ordinary_first_row_resources(h, returned.0.last(), returned.2));
+        assert(45 <= h.heap@.len() <= 50 && h.heap@[42]@.len() == 0);
+    }
+    let Ghost(next) = ordinary_row_header_model(
+        h, 42, operation, compiler, Ghost(fs), Ghost(files), Ghost(parser), Ghost(parent), Ghost(returned));
+    proof {
+        ordinary_line_chain(origin, returned, next);
+        ordinary_line_chain(width, returned, next);
+        assert(returned.0.last().heap.words()[42]@.push(operation).push(0) =~= seq![operation, 0u64]);
+    }
+    Ok((segment, Ghost(next)))
+}
+
 
 // The admitted empty source reaches the original terminal on its own receiver.
 #[verifier::spinoff_prover]
