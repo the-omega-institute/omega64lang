@@ -3989,6 +3989,33 @@ pub(super) fn ordinary_width_zero_return_read(
     let _ = h.p(0);
 }
 
+// Save the exact width word at the original parse_row Set(7).
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_row_width_store_read(
+    h: &mut H, Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, crate::front_guard::Parser, Positions)>,
+) -> (width: u64)
+    requires ({
+        let (fs, bytes, files, parser, p) = site;
+        &&& crate::front_guard::parser_code(fs, bytes, parser) && procedure::valid_program(fs, PRIMITIVES@)
+        &&& 30 < fs[parser.row as int].code@.len() <= usize::MAX
+        &&& p.located(fs, bytes, parser.row, files) && p.at[29].live
+    }),
+        old(h).fault == 0 && old(h).stack@.len() == 1 && old(h).fuel > 0,
+    ensures width == old(h).stack@.last(), final(h).stack@.len() == 0,
+        final(h).fault == 0 && final(h).fuel+1 == old(h).fuel && site.4.at[30].live,
+        old(h).env(final(h)) && final(h).heap == old(h).heap,
+{
+    proof {
+        let (fs, bytes, files, parser, p) = site;
+        crate::front_guard::ordinary_row_width_code(fs, bytes, parser);
+        reveal(procedure::valid_program);
+        render::flow::follow(p, fs, bytes, files, parser.row, 29, 30);
+        render::flow::emitted(p, fs, bytes, files, parser.row, 29);
+        ordinary_guard_statement(p, fs, bytes, files, parser.row, 29);
+    }
+    h.take()
+}
+
 // Save and reload the word returned by the original lookup call.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_row_name_result_read(

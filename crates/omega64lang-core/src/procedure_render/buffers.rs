@@ -13836,6 +13836,130 @@ fn ordinary_width_zero_return_model(
     (crate::control::literal(0), Ghost(next))
 }
 
+// Carry the original width result into slot 7 before the row header.
+#[verifier::spinoff_prover]
+fn ordinary_row_width_store_model(
+    h: &mut H, segment: &crate::scalar_closure::ReplaySegment, word: ReplayWord,
+    compiler: &[u8], Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(parser): Ghost<crate::front_guard::Parser>, Ghost(p): Ghost<render::Positions>,
+    Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: (u64, Ghost<OrdinaryLineTrace>))
+    requires crate::front_guard::parser_code(fs, compiler@, parser), procedure::valid_program(fs, procedure::PRIMITIVES@),
+        30 < fs[parser.row as int].code@.len() <= usize::MAX,
+        p.located(fs, compiler@, parser.row, files) && p.at[29].live,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& a.id == parser.row && a.vm.frame.pc == 29 && a.vm.frame.base == 0
+            &&& a.vm.stack == seq![word] && a.slots.len() == 24
+            &&& word.value == crate::business_graph::machine_arity(a.slots[6].value)
+            &&& a.vm.fuel == old(h).fuel && a.segment == *segment
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+        }),
+        old(h).fault == 0 && old(h).stack@ == seq![word.value] && 1 <= old(h).fuel <= usize::MAX,
+    ensures out.0 == word.value && p.at[30].live && final(h).stack@.len() == 0,
+        final(h).fault == 0 && final(h).fuel+1 == old(h).fuel && old(h).env(final(h)) && final(h).heap == old(h).heap,
+        ({
+            let (w, o, path) = out.1@;
+            let a = trace.0.last();
+            let b = w.last();
+            &&& ordinary_line_extends(trace, out.1@)
+            &&& w.len() == trace.0.len()+1 && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& b == (ModeMachine { vm: b.vm, slots: a.slots.update(7, word), ..a })
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: 30, ..a.vm.frame })
+            &&& b.vm.stack.len() == 0 && b.vm.fuel == final(h).fuel
+            &&& b.slots[7].value == crate::business_graph::machine_arity(b.slots[6].value)
+            &&& path.v.last().heaps == trace.2.v.last().heaps && path.seg.last() == *segment
+        }),
+{
+    let value = binary::ordinary_row_width_store_read(h, Ghost((fs, compiler@, files, parser, p)));
+    let ghost (w, o, path) = trace;
+    let ghost next = crate::front_guard::ordinary_row_width_store_path(
+        fs, compiler@, parser, w, o, path, h.fuel as usize);
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(fs, compiler@, w, path);
+        assert(ordinary_line_extends(trace, next));
+    }
+    (value, Ghost(next))
+}
+
+// Execute the checked width-zero arm through the original row's saved width slot.
+#[verifier::spinoff_prover]
+fn ordinary_row_width_zero_model(
+    h: &mut H, segment: &mut crate::scalar_closure::ReplaySegment, operation: ReplayWord,
+    compiler: &[u8], Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(files): Ghost<render::Output>,
+    Ghost(parser): Ghost<crate::front_guard::Parser>, Ghost(parent): Ghost<render::Positions>,
+    Ghost(child): Ghost<render::Positions>, Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Result<Ghost<OrdinaryLineTrace>, crate::scalar_closure::SealFault>)
+    requires crate::front_guard::parser_code(fs, compiler@, parser), procedure::valid_program(fs, procedure::PRIMITIVES@),
+        crate::front_guard::ordinary_width_zero_return_site(fs, parser.row, parser.width),
+        30 < fs[parser.row as int].code@.len() <= usize::MAX,
+        parent.located(fs, compiler@, parser.row, files) && parent.at[28].live,
+        child.located(fs, compiler@, parser.width, files) && child.at[0].live,
+        operation.value == 19,
+        ({
+            let (w, o, path) = trace;
+            let saved = w[w.len()-2];
+            let a = w.last();
+            &&& 122 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& saved.id == parser.row && saved.vm.frame.pc == 28 && saved.vm.frame.base == 0
+            &&& saved.slots.len() == 24 && saved.slots[6] == operation && saved.vm.stack == seq![operation]
+            &&& a.id == parser.width && a.vm.frame.pc == 0 && a.vm.frame.base == 0
+            &&& a.vm.stack.len() == 0 && a.slots == seq![operation] && a.vm.fuel+1 == saved.vm.fuel
+            &&& a.callers == saved.callers.push(crate::front_guard::Waiting {
+                id: parser.row, vm: saved.vm, slots: saved.slots })
+            &&& a.vm.fuel == old(h).fuel && a.segment == *old(segment) && a.segment.shaped()
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+        }),
+        old(h).fault == 0 && old(h).stack@.len() == 0 && 9 <= old(h).fuel <= usize::MAX,
+    ensures final(h).fault == 0 && final(h).heap@ == old(h).heap@ && old(h).env(final(h)) && final(segment).shaped(),
+        out.is_err() ==> final(h).fuel+6 == old(h).fuel || final(h).fuel+7 == old(h).fuel,
+        out.is_ok() ==> ({
+            let (w, o, path) = out.unwrap()@;
+            let a = trace.0.last();
+            let call = trace.0.len()-2;
+            let saved = trace.0[call];
+            let b = w.last();
+            &&& ordinary_line_extends(trace, out.unwrap()@)
+            &&& w.len() == trace.0.len()+7 && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::ordinary_after_second_mode(fs, compiler@, w, o, 5, o.len() as int)
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, compiler@, w, path)
+            &&& b == (ModeMachine { id: parser.row, vm: b.vm, slots: saved.slots.update(7, expansion::lit(0)),
+                callers: saved.callers, segment: *final(segment), ..a })
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: 30, ..saved.vm.frame })
+            &&& b.vm.stack.len() == 0 && final(h).stack@.len() == 0
+            &&& b.vm.fuel == final(h).fuel && final(h).fuel+9 == old(h).fuel
+            &&& b.slots[7].value == crate::business_graph::machine_arity(b.slots[6].value)
+            &&& parent.at[30].live && path.v.last().heaps == trace.2.v.last().heaps
+            &&& path.seg.last() == *final(segment) && path.v[call].call(fs, path.v[call+1])
+            &&& crate::front_guard::RowTrace::ordinary_shallower(path.v, call+1).index_of_first(true) == Some(6)
+        }),
+{
+    let (_, Ghost(guarded)) = ordinary_width_zero_test_model(
+        h, segment, operation, compiler, Ghost(fs), Ghost(files), Ghost(parser.width), Ghost(child), Ghost(trace))?;
+    proof {
+        assert(guarded.0[guarded.0.len()-6] == trace.0[trace.0.len()-2]);
+    }
+    let (width, Ghost(returned)) = ordinary_width_zero_return_model(
+        h, segment, compiler, Ghost(fs), Ghost(files), Ghost(parser.row), Ghost(parser.width),
+        Ghost(parent), Ghost(child), Ghost(guarded));
+    let (_, Ghost(next)) = ordinary_row_width_store_model(
+        h, segment, width, compiler, Ghost(fs), Ghost(files), Ghost(parser), Ghost(parent), Ghost(returned));
+    proof {
+        ordinary_line_chain(trace, guarded, returned);
+        ordinary_line_chain(trace, returned, next);
+        crate::front_guard::RowTrace::ordinary_shallower_prefix(returned.2.v, next.2.v, trace.0.len()-1);
+    }
+    Ok(Ghost(next))
+}
+
 // Finish a short lookup and use its original zero as the parent's condition.
 #[verifier::spinoff_prover]
 fn ordinary_operation_lookup_short_case(

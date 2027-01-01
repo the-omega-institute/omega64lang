@@ -14035,6 +14035,54 @@ pub(crate) proof fn ordinary_row_width_code(
 }
 
 #[verifier::spinoff_prover]
+pub(crate) proof fn ordinary_row_width_store_path(
+    fs: Seq<Function>, bytes: Seq<u8>, parser: Parser, w: Seq<ModeMachine>,
+    o: Seq<ModeAnswer>, path: DrivePath, fuel: usize,
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires parser_code(fs, bytes, parser), valid_program(fs, PRIMITIVES@),
+        30 < fs[parser.row as int].code@.len() <= usize::MAX,
+        121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
+        mode_zero_parse_prefix(fs, bytes, w, path), ({
+            let a = w.last();
+            &&& a.id == parser.row && a.vm.frame.pc == 29 && a.vm.frame.base == 0
+            &&& a.vm.stack.len() == 1 && a.slots.len() == 24 && fuel+1 == a.vm.fuel
+        }),
+    ensures ({
+        let (turns, answers, ext) = out;
+        let a = w.last();
+        let b = turns.last();
+        &&& turns.len() == w.len()+1 && answers.len()+1 == turns.len()
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& mode_zero_parse_prefix(fs, bytes, turns, ext)
+        &&& ext.start == path.start && ext.budget == path.budget
+        &&& ext.v.len() == turns.len() && ext.seg.len() == turns.len()
+        &&& ext.v.take(path.v.len() as int) == path.v && ext.seg.take(path.seg.len() as int) == path.seg
+        &&& b == (ModeMachine { vm: b.vm, slots: a.slots.update(7, a.vm.stack.last()), ..a })
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: 30, ..a.vm.frame })
+        &&& b.vm.stack.len() == 0 && b.vm.fuel == fuel
+        &&& ext.v.last().heaps == path.v.last().heaps && ext.seg.last() == a.segment
+    }),
+{
+    ordinary_row_width_code(fs, bytes, parser);
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    let a = w.last();
+    let (b, _) = ordinary_parse_init_store(fs, bytes, a, path.v.last().heaps, 7, fuel);
+    let visit = seq![a, b];
+    assert(mode_turn(fs, bytes, visit[0], visit[1], moved()));
+    assert(projected_parse_kind(fs, bytes, a));
+    let (turns, answers, ext) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
+    let i = w.len()-1;
+    assert(turns.last() == b && turns[i+1] == b);
+    ordinary_line_project_record_at(fs, bytes, turns, ext, i+1);
+    reveal(mode_zero_parse_prefix);
+    assert(ext.v.last() == ext.v[i+1]);
+    ordinary_parse_count_history(fs, bytes, ext.v, i, i+1);
+    (turns, answers, ext)
+}
+
+#[verifier::spinoff_prover]
 pub(crate) proof fn ordinary_row_width_call_path(
     fs: Seq<Function>, bytes: Seq<u8>, parser: Parser,
     w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, fuel: usize, operation: u64,

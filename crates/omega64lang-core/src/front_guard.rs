@@ -46947,6 +46947,30 @@ impl RowTrace {
         Seq::new((v.len()-m) as nat,|j:int| v[m+j].callers.len() < v[m].callers.len())
     }
 
+    // Later actions cannot change the first return already present in the trace.
+    #[verifier::spinoff_prover]
+    pub(crate) proof fn ordinary_shallower_prefix(before: Seq<RowPoint>, after: Seq<RowPoint>, start: int)
+        requires 0 <= start < before.len() <= after.len(),
+            after.take(before.len() as int) == before,
+            Self::ordinary_shallower(before, start).index_of_first(true) is Some,
+        ensures Self::ordinary_shallower(after, start).index_of_first(true)
+            == Self::ordinary_shallower(before, start).index_of_first(true),
+    {
+        let smaller = Self::ordinary_shallower(before, start);
+        let larger = Self::ordinary_shallower(after, start);
+        assert(smaller =~= larger.take(smaller.len() as int));
+        smaller.index_of_first_ensures(true);
+        larger.index_of_first_ensures(true);
+        let first = smaller.index_of_first(true).unwrap();
+        assert(larger[first]);
+        let other = larger.index_of_first(true).unwrap();
+        assert(other == first) by {
+            if other < first {
+                assert(smaller[other] == larger[other]);
+            }
+        }
+    }
+
     // Stack prefixes stay fixed until a frame at that depth returns. Buffer
     // accounting and the publishing footprint are irrelevant to this link.
     #[verifier::spinoff_prover]
@@ -88718,6 +88742,7 @@ pub(crate) use mode_launch::{
     ordinary_message_append_path, ordinary_message_body_range, ordinary_message_text_path,
     ordinary_message_get_path, ordinary_message_resume_path, ordinary_message_fail_path,
     ordinary_row_width_code, ordinary_row_width_call_path,
+    ordinary_row_width_store_path,
     ordinary_width_zero_code, ordinary_width_zero_test_path,
     ordinary_width_zero_return_site, ordinary_width_zero_return_path,
     ordinary_lookup_long_first_code, ordinary_lookup_long_first_start,
