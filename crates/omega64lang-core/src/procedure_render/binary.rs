@@ -4094,6 +4094,41 @@ fn ordinary_three_call_takes(
     out
 }
 
+// Enter the original between child while keeping width's accumulated operand.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_width_between_call_read(
+    h: &mut H,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, crate::front_guard::Parser, Positions, Positions)>,
+    Ghost(pc): Ghost<usize>,
+) -> (out: [u64; 3])
+    requires ({
+        let (fs, bytes, files, parser, p, child) = site;
+        &&& crate::front_guard::parser_code(fs, bytes, parser) && procedure::valid_program(fs, PRIMITIVES@)
+        &&& parser.width < fs.len()
+        &&& matches!(pc, 17 | 34) && pc+1 < fs[parser.width as int].code@.len()
+        &&& fs[parser.width as int].code@[pc as int].kind == Kind::Call(parser.between)
+        &&& p.located(fs, bytes, parser.width, files) && p.at[pc as int].live
+        &&& child.located(fs, bytes, parser.between, files)
+    }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@.len() == (if pc == 17 { 4nat } else { 3nat }),
+        3 <= old(h).fuel <= usize::MAX,
+    ensures out@ == old(h).stack@.skip(old(h).stack@.len()-3),
+        final(h).stack@ == old(h).stack@.take(old(h).stack@.len()-3),
+        final(h).fuel+3 == old(h).fuel && final(h).fault == 0,
+        old(h).env(final(h)) && final(h).heap == old(h).heap,
+        site.4.at[pc as int + 1].live && site.5.at[0].live,
+{
+    let ghost (fs, bytes, files, parser, p, child) = site;
+    proof {
+        crate::front_guard::ordinary_width_between_code(fs, bytes, parser);
+        render::flow::follow(p, fs, bytes, files, parser.width, pc as int, pc as int+1);
+        render::flow::emitted(p, fs, bytes, files, parser.width, pc as int);
+        ordinary_guard_statement(p, fs, bytes, files, parser.width, pc as int);
+    }
+    ordinary_three_call_takes(h, Ghost((fs, bytes, files, parser.between, child)))
+}
+
 // Consume the arguments at the original lookup entry on the same receiver.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_operation_call_enter(
