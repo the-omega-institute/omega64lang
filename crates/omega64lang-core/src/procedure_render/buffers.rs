@@ -2700,7 +2700,9 @@ where
                 let call = ordinary_native_unknown_message_enter(h, prefix, compiler,
                     Ghost(program@), Ghost(files), Ghost(initial), Ghost(sites),
                     Ghost(native_read_bytes(source)), Ghost(parser));
-                NativeOrdinaryFirstVisit::UnknownCall(call)
+                let terminal = ordinary_native_unknown_message_complete(h, call, program, compiler, parse,
+                    Ghost(files), Ghost(initial), Ghost(sites), Ghost(native_read_bytes(source)), Ghost(parser));
+                NativeOrdinaryFirstVisit::UnknownTerminal(terminal)
             } else {
                 NativeOrdinaryFirstVisit::Operation(operation)
             }
@@ -11093,6 +11095,7 @@ enum NativeOrdinaryFirstVisit {
     Operation(NativeOrdinaryFirstOperation),
     UnknownArguments(NativeOrdinaryUnknownPrefix),
     UnknownCall(NativeOrdinaryUnknownCall),
+    UnknownTerminal(NativeOrdinaryUnknownTerminal),
 }
 
 type NativeOrdinaryEmptyRejection = (u64, crate::scalar_closure::ReplaySegment,
@@ -11197,7 +11200,7 @@ spec fn ordinary_native_first_visit(
             &&& h.stack@ == seq![handle, line] && h.fault == 0 && h.mode == 0 && h.table == 0
             &&& b.vm.fuel == h.fuel && h.fuel+2 == a.vm.fuel && h.fuel >= 15
             &&& b.heap.words() == h.heap@ && b.heap.free() == h.memory && b.heap.balanced() && h.memory >= 152
-            &&& h.heap@.len() <= 51
+            &&& 6 <= handle < h.heap@.len() <= 51
             &&& trace.2.v.last().heaps.last().used()+19 <= crate::mode_transfer::quota()
             &&& crate::front_guard::token_bytes(&trace.2.v.last().heaps.last(), handle, crate::front_guard::UNKNOWN@)
         },
@@ -11207,7 +11210,7 @@ spec fn ordinary_native_first_visit(
             let b = trace.0.last();
             &&& 0 < input.len() <= 524288 && args@[1] == 1
             &&& ordinary_line_extends(origin, trace) && trace.0.len() == origin.0.len()+1
-            &&& 121 <= trace.0.len() && trace.0.len() == trace.1.len()+1
+            &&& 121 <= origin.0.len() && 121 <= trace.0.len() && trace.0.len() == trace.1.len()+1
             &&& trace.2.v.len() == trace.0.len() && trace.2.seg.len() == trace.0.len()
             &&& crate::front_guard::mode_zero_parse_prefix(fs, bytes, trace.0, trace.2)
             &&& crate::front_guard::ordinary_after_second_mode(fs, bytes, trace.0, trace.1, 5, trace.1.len() as int)
@@ -11229,9 +11232,35 @@ spec fn ordinary_native_first_visit(
             &&& h.stack@.len() == 0 && h.fault == 0 && h.mode == 0 && h.table == 0
             &&& b.vm.fuel == h.fuel && h.fuel+2 == a.vm.fuel && h.fuel >= 13
             &&& b.heap.words() == h.heap@ && b.heap.free() == h.memory && h.memory >= 152
-            &&& h.heap@.len() <= 51
+            &&& 6 <= args@[0] < h.heap@.len() <= 51
             &&& trace.2.v.last().heaps.last().used()+19 <= crate::mode_transfer::quota()
             &&& crate::front_guard::token_bytes(&trace.2.v.last().heaps.last(), args@[0], crate::front_guard::UNKNOWN@)
+        },
+        NativeOrdinaryFirstVisit::UnknownTerminal((segment, handle, view)) => {
+            let (origin, (w, o, path), parent) = view@;
+            let i = path.v.len()-1;
+            let actual = path.v.last();
+            let a = origin.0.last();
+            let b = w.last();
+            &&& 0 < input.len() <= 524288 && path.start == root && path.budget == 500_000_000
+            &&& path.v.len() == origin.0.len()+9 && path.seg.len() == path.v.len()
+            &&& w.len() == path.v.len()+1 && o.len()+1 == w.len()
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, bytes, w, path)
+            &&& w.take(origin.0.len() as int) == origin.0 && o.take(origin.1.len() as int) == origin.1
+            &&& path.v.take(origin.2.v.len() as int) == origin.2.v
+            &&& path.seg.take(origin.2.seg.len() as int) == origin.2.seg
+            &&& a.id == sites.row && a.vm.frame.pc == 24 && a.slots[4].value == 1
+            &&& a.vm.stack == seq![expansion::lit(handle), a.slots[4]]
+            &&& actual.active.id == sites.row
+            &&& actual.active.vm.frame == (crate::control::ReplayFrame { pc: 25, ..a.vm.frame })
+            &&& actual.active.slots == a.slots && actual.active.vm.stack == seq![expansion::lit(handle)]
+            &&& parent.located(fs, bytes, sites.row, files) && parent.at[25].live
+            &&& h.fault == 23 && h.mode == 0 && h.table == 0 && h.stack@.len() == 0
+            &&& h.fuel+15 == a.vm.fuel && actual.active.vm.fuel == h.fuel+2 && b.vm.fuel == h.fuel
+            &&& b.heap.words() == h.heap@ && b.heap.free() == h.memory && path.seg[i] == segment
+            &&& h.pending@ == crate::front_guard::UNKNOWN@ + crate::front_guard::ON_LINE@ + seq![49u8]
+            &&& o.last().told == crate::front_guard::Answer::Failed(expansion::lit(handle))
+            &&& forall |next: RowPoint| !(#[trigger] actual.vm_step(fs, bytes, next))
         },
         NativeOrdinaryFirstVisit::Operation((segment, field, length, operation, comparison, counted, view)) => {
             let ((w, o, path), row_at) = view@;
@@ -11574,6 +11603,8 @@ fn ordinary_native_unknown_message_prefix(
         assert(a.slots[4].value == line && a.vm.frame.base == 0 && a.vm.frame.depth == 4);
         assert(a.slots.len() == 24 && a.heap.size() <= 50);
         assert(121 <= trace.0.len());
+        crate::front_guard::ordinary_parse_path_heap(program@, compiler@, trace.0, trace.2);
+        assert(a.heap.valid() && a.heap.kind() == 0 && a.heap.size() >= 6);
     }
     let (handle, Ghost(next)) = ordinary_unknown_message_args_model(
         h, &segment, line, compiler, start, end, Ghost(program@), Ghost(files),
@@ -11621,6 +11652,449 @@ fn ordinary_native_unknown_message_enter(
         Ghost(fs), Ghost(files), Ghost(parser), Ghost(p), Ghost(origin));
     let ghost (next, child) = call;
     (segment, args, Ghost((origin, next, p, child)))
+}
+
+// Continue the same message receiver up to Cat with the exact compiler text.
+#[verifier::spinoff_prover]
+fn ordinary_message_text_model(
+    h: &mut H, segment: &crate::scalar_closure::ReplaySegment, handle: u64, id: usize,
+    program: &[procedure::Function], compiler: &[u8],
+    Ghost(files): Ghost<render::Output>, Ghost(parser): Ghost<crate::front_guard::Parser>,
+    Ghost(p): Ghost<render::Positions>, Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: (u64, Ghost<OrdinaryLineTrace>))
+    requires id == parser.message && id < program@.len(),
+        crate::front_guard::parser_code(program@, compiler@, parser),
+        procedure::valid_program(program@, procedure::PRIMITIVES@),
+        program@[id as int].code@.len() <= usize::MAX,
+        p.located(program@, compiler@, id, files) && p.at[0].live,
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0 && old(h).stack@.len() == 0,
+        6 <= handle < old(h).heap@.len() <= crate::buffer_rules::HANDLE_LIMIT,
+        old(h).memory >= 72 && 2 <= old(h).fuel <= usize::MAX,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::mode_zero_parse_prefix(program@, compiler@, w, path)
+            &&& crate::front_guard::ordinary_after_second_mode(program@, compiler@, w, o, 5, o.len() as int)
+            &&& a.id == id && a.vm.frame.pc == 0 && a.vm.frame.base == 0 && a.vm.stack.len() == 0
+            &&& a.slots.len() == 2 && a.slots[0].value == handle && a.segment == *segment
+            &&& a.vm.fuel == old(h).fuel && a.heap.free() == old(h).memory
+            &&& a.heap.words() == old(h).heap@ && a.heap.balanced()
+            &&& path.v.last().heaps.last().used()+9 <= crate::mode_transfer::quota()
+        }),
+    ensures ({
+        let (fresh, receipt) = out;
+        let (w, o, path) = receipt@;
+        let a = trace.0.last();
+        let b = w.last();
+        &&& ordinary_line_extends(trace, receipt@) && w.len() == trace.0.len()+2
+        &&& w.len() == o.len()+1 && path.v.len() == w.len() && path.seg.len() == w.len()
+        &&& crate::front_guard::mode_zero_parse_prefix(program@, compiler@, w, path)
+        &&& crate::front_guard::ordinary_after_second_mode(program@, compiler@, w, o, 5, o.len() as int)
+        &&& b.id == a.id && b.vm.frame == (crate::control::ReplayFrame { pc: 2, ..a.vm.frame })
+        &&& b.slots == a.slots && b.callers == a.callers && b.segment == *segment
+        &&& w[trace.0.len() as int].callers == a.callers
+        &&& b.vm.stack == seq![a.slots[0], expansion::lit(fresh)]
+        &&& final(h).stack@ == seq![handle, fresh] && final(h).fault == 0
+        &&& final(h).mode == 0 && final(h).table == 0 && p.at[2].live
+        &&& b.vm.fuel == final(h).fuel && final(h).fuel+2 == old(h).fuel
+        &&& b.heap.words() == final(h).heap@ && b.heap.free() == final(h).memory && b.heap.balanced()
+        &&& final(h).memory+72 == old(h).memory
+        &&& fresh == old(h).heap@.len() && fresh+1 == final(h).heap@.len()
+        &&& final(h).heap@[fresh as int]@ == Seq::new(9, |i: int| crate::front_guard::ON_LINE@[i] as u64)
+        &&& forall |i: int| 0 <= i < old(h).heap@.len() ==> (#[trigger] final(h).heap@[i]) == old(h).heap@[i]
+        &&& path.v.last().heaps.last().used() <= trace.2.v.last().heaps.last().used()+9
+    }),
+{
+    let ghost span = crate::front_guard::ordinary_message_body_range(program@, compiler@, parser);
+    let (start, end) = match program[id].code[1].kind {
+        Kind::Text { start, end } => (start, end),
+        _ => { assert(false); (0, 0) },
+    };
+    proof { assert((start, end) == span); }
+    let fresh = binary::ordinary_message_text_read(h, handle, compiler, start, end,
+        Ghost((program@, files, id, p)));
+    let ghost a = trace.0.last();
+    let ghost heap = {
+        crate::front_guard::ordinary_parse_path_heap(program@, compiler@, trace.0, trace.2);
+        let replay = trace.2.v.last().heaps.last();
+        assert(replay.active() == a.heap.active() && replay.active() <= replay.used());
+        let literal = compiler@.subrange(start as int, end as int);
+        assert(h.heap@[fresh as int]@ =~= Seq::new(9, |i: int| literal[i] as u64));
+        a.heap.ordinary_text_heap(h.heap, h.memory as usize, literal)
+    };
+    let ghost next = crate::front_guard::ordinary_message_text_path(
+        program@, compiler@, parser, trace.0, trace.1, trace.2, heap, h.fuel as usize);
+    (fresh, Ghost(next))
+}
+
+// Project the write made by the original Cat or Num, using its real operands.
+#[verifier::spinoff_prover]
+fn ordinary_message_append_model(
+    h: &mut H, segment: &crate::scalar_closure::ReplaySegment,
+    operation: u64, destination: u64, argument: u64,
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(bytes): Ghost<Seq<u8>>,
+    Ghost(files): Ghost<render::Output>, Ghost(p): Ghost<render::Positions>, Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Ghost<OrdinaryLineTrace>)
+    requires operation == 17 || operation == 21,
+        procedure::valid_program(fs, procedure::PRIMITIVES@),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@ == seq![destination, argument] && 3 <= old(h).fuel <= usize::MAX,
+        6 <= destination < old(h).heap@.len(),
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            let pc = if operation == 17 { 2int } else { 5int };
+            let cells = if operation == 17 { old(h).heap@[argument as int]@ }
+                else { crate::mode_heap::digits(argument) };
+            let size = old(h).heap@[destination as int]@.len();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, bytes, w, path)
+            &&& crate::front_guard::ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int)
+            &&& a.id < fs.len() && pc+1 < fs[a.id as int].code@.len() <= usize::MAX
+            &&& fs[a.id as int].code@[pc].kind == Kind::Op(operation as usize)
+            &&& fs[a.id as int].code@[pc].depth == 2
+            &&& a.vm.frame.pc == pc && a.vm.frame.base == 0 && a.vm.stack.len() == 2
+            &&& p.located(fs, bytes, a.id, files) && p.at[pc].live
+            &&& old(h).stack@ == values(a.vm.stack) && a.vm.fuel == old(h).fuel
+            &&& a.segment == *segment && a.heap.balanced()
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+            &&& a.heap.active()+cells.len() <= 32_000_000
+            &&& path.v.last().heaps.last().used()+cells.len() <= crate::mode_transfer::quota()
+            &&& 8*cells.len() <= old(h).memory
+            &&& if operation == 17 {
+                &&& 6 <= argument < old(h).heap@.len()
+                &&& size+cells.len() <= usize::MAX
+            } else { size+20 <= usize::MAX }
+        }),
+    ensures ({
+        let (w, o, path) = out@;
+        let a = trace.0.last();
+        let b = w.last();
+        let cells = if operation == 17 { old(h).heap@[argument as int]@ }
+            else { crate::mode_heap::digits(argument) };
+        &&& ordinary_line_extends(trace, out@) && w.len() == trace.0.len()+1
+        &&& w.len() == o.len()+1 && path.v.len() == w.len() && path.seg.len() == w.len()
+        &&& crate::front_guard::mode_zero_parse_prefix(fs, bytes, w, path)
+        &&& crate::front_guard::ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int)
+        &&& b.id == a.id && b.callers == a.callers && b.slots == a.slots && b.segment == *segment
+        &&& b.vm.frame == (crate::control::ReplayFrame { pc: (a.vm.frame.pc+1) as usize, ..a.vm.frame })
+        &&& b.vm.stack.len() == 0 && b.vm.fuel == final(h).fuel && final(h).fuel+3 == old(h).fuel
+        &&& final(h).stack@.len() == 0 && final(h).fault == 0 && final(h).mode == 0 && final(h).table == 0
+        &&& p.at[b.vm.frame.pc as int].live
+        &&& b.heap.words() == final(h).heap@ && b.heap.free() == final(h).memory && b.heap.balanced()
+        &&& final(h).heap@[destination as int]@ == old(h).heap@[destination as int]@ + cells
+        &&& final(h).heap@.len() == old(h).heap@.len()
+        &&& forall |i: int| 0 <= i < old(h).heap@.len() && i != destination ==>
+            (#[trigger] final(h).heap@[i]) == old(h).heap@[i]
+        &&& final(h).memory+8*cells.len() == old(h).memory
+        &&& path.v.last().heaps.last().used() <= trace.2.v.last().heaps.last().used()+cells.len()
+    }),
+{
+    let ghost a = trace.0.last();
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(fs, bytes, trace.0, trace.2);
+        crate::buffer_rules::byte_units();
+        crate::buffer_rules::buffer_bound(a.heap.words(), destination as int, a.heap.size());
+        assert(h.heap@[destination as int]@.len() <= a.heap.active() <= 32_000_000);
+    }
+    binary::ordinary_message_append_read(h, operation, destination, argument,
+        Ghost((fs, bytes, files, a.id, p)));
+    let ghost next = crate::front_guard::ordinary_message_append_path(
+        fs, bytes, trace.0, trace.1, trace.2, operation as usize, h.heap, h.memory as usize, h.fuel as usize);
+    Ghost(next)
+}
+
+#[verifier::spinoff_prover]
+fn ordinary_message_get_model(
+    h: &mut H, segment: &crate::scalar_closure::ReplaySegment, destination: u64, line: u64,
+    with_line: bool, Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(bytes): Ghost<Seq<u8>>,
+    Ghost(files): Ghost<render::Output>, Ghost(parser): Ghost<crate::front_guard::Parser>,
+    Ghost(p): Ghost<render::Positions>, Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Ghost<OrdinaryLineTrace>)
+    requires crate::front_guard::parser_code(fs, bytes, parser), procedure::valid_program(fs, procedure::PRIMITIVES@),
+        fs[parser.message as int].code@.len() <= usize::MAX,
+        p.located(fs, bytes, parser.message, files) && p.at[if with_line { 3int } else { 6int }].live,
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0 && old(h).stack@.len() == 0,
+        (if with_line { 2int } else { 1 }) <= old(h).fuel <= usize::MAX,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, bytes, w, path)
+            &&& crate::front_guard::ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int)
+            &&& a.id == parser.message && a.vm.frame.pc == (if with_line { 3usize } else { 6usize })
+            &&& a.vm.frame.base == 0 && a.vm.stack.len() == 0 && a.vm.fuel == old(h).fuel
+            &&& a.slots.len() == 2 && a.slots[0].value == destination && a.slots[1].value == line
+            &&& a.segment == *segment && a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+        }),
+    ensures old(h).env(final(h)) && final(h).heap == old(h).heap && final(h).fault == 0,
+        final(h).stack@ == if with_line { seq![destination, line] } else { seq![destination] },
+        final(h).fuel + (if with_line { 2int } else { 1 }) == old(h).fuel,
+        p.at[if with_line { 5int } else { 7int }].live,
+        ({
+            let (w, o, path) = out@;
+            let a = trace.0.last();
+            let b = w.last();
+            &&& ordinary_line_extends(trace, out@) && w.len() == trace.0.len()+(if with_line { 2nat } else { 1 })
+            &&& w.len() == o.len()+1 && path.v.len() == w.len() && path.seg.len() == w.len()
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, bytes, w, path)
+            &&& crate::front_guard::ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int)
+            &&& b == (ModeMachine { vm: b.vm, ..a })
+            &&& b.vm.frame == (crate::control::ReplayFrame { pc: if with_line { 5 } else { 7 }, ..a.vm.frame })
+            &&& b.vm.stack == (if with_line { seq![a.slots[0], a.slots[1]] } else { seq![a.slots[0]] })
+            &&& b.vm.fuel == final(h).fuel && path.v.last().heaps == trace.2.v.last().heaps
+            &&& forall |i: int| trace.0.len() <= i < w.len() ==> (#[trigger] w[i]).callers == a.callers
+        }),
+{
+    proof { crate::front_guard::ordinary_message_body_range(fs, bytes, parser); }
+    binary::ordinary_message_get_read(h, destination, line, with_line,
+        Ghost((fs, bytes, files, parser.message, p)));
+    let ghost next = crate::front_guard::ordinary_message_get_path(
+        fs, bytes, parser, trace.0, trace.1, trace.2, with_line, h.fuel as usize);
+    proof {
+        let (w, o, path) = next;
+        crate::front_guard::ordinary_parse_path_heap(fs, bytes, trace.0, trace.2);
+        assert(ordinary_line_extends(trace, next)) by {
+            assert(trace.2.seg.len() == trace.2.v.len() && path.seg.len() >= trace.2.seg.len());
+            assert(w.len() >= trace.0.len() && o.len() >= trace.1.len() && path.v.len() >= trace.2.v.len());
+            assert(w.take(trace.0.len() as int) =~= trace.0);
+            assert(o.take(trace.1.len() as int) =~= trace.1);
+            assert(path.v.take(trace.2.v.len() as int) =~= trace.2.v);
+            assert(path.seg.take(trace.2.seg.len() as int) =~= trace.2.seg);
+        }
+    }
+    Ghost(next)
+}
+
+// Complete the original first-line message body on the already entered child.
+#[verifier::spinoff_prover]
+fn ordinary_first_message_body_model(
+    h: &mut H, segment: &crate::scalar_closure::ReplaySegment, args: [u64; 2], id: usize,
+    program: &[procedure::Function], compiler: &[u8],
+    Ghost(files): Ghost<render::Output>, Ghost(parser): Ghost<crate::front_guard::Parser>,
+    Ghost(p): Ghost<render::Positions>, Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: Ghost<OrdinaryLineTrace>)
+    requires id == parser.message && id < program@.len() && args@[1] == 1,
+        crate::front_guard::parser_code(program@, compiler@, parser),
+        procedure::valid_program(program@, procedure::PRIMITIVES@),
+        program@[id as int].code@.len() <= usize::MAX,
+        p.located(program@, compiler@, id, files) && p.at[0].live,
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0 && old(h).stack@.len() == 0,
+        6 <= args@[0] < old(h).heap@.len() <= crate::buffer_rules::HANDLE_LIMIT,
+        old(h).memory >= 152 && 13 <= old(h).fuel <= usize::MAX,
+        old(h).heap@[args@[0] as int]@ == Seq::new(17, |i: int| crate::front_guard::UNKNOWN@[i] as u64),
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::mode_zero_parse_prefix(program@, compiler@, w, path)
+            &&& crate::front_guard::ordinary_after_second_mode(program@, compiler@, w, o, 5, o.len() as int)
+            &&& a.id == id && a.vm.frame.pc == 0 && a.vm.frame.base == 0 && a.vm.stack.len() == 0
+            &&& a.slots.len() == 2 && values(a.slots) == args@ && a.segment == *segment
+            &&& a.vm.fuel == old(h).fuel && a.heap.free() == old(h).memory
+            &&& a.heap.words() == old(h).heap@ && a.heap.balanced()
+            &&& path.v.last().heaps.last().used()+19 <= crate::mode_transfer::quota()
+        }),
+    ensures ({
+        let (w, o, path) = out@;
+        let a = trace.0.last();
+        let b = w.last();
+        let cells = final(h).heap@[args@[0] as int]@;
+        &&& ordinary_line_extends(trace, out@) && w.len() == trace.0.len()+7
+        &&& w.len() == o.len()+1 && path.v.len() == w.len() && path.seg.len() == w.len()
+        &&& crate::front_guard::mode_zero_parse_prefix(program@, compiler@, w, path)
+        &&& crate::front_guard::ordinary_after_second_mode(program@, compiler@, w, o, 5, o.len() as int)
+        &&& b.id == a.id && b.vm.frame == (crate::control::ReplayFrame { pc: 7, ..a.vm.frame })
+        &&& b.slots == a.slots && b.segment == *segment
+        &&& b.vm.stack == seq![a.slots[0]] && final(h).stack@ == seq![args@[0]]
+        &&& forall |i: int| trace.0.len()-1 <= i < w.len() ==> (#[trigger] w[i]).callers == a.callers
+        &&& b.vm.fuel == final(h).fuel && final(h).fuel+11 == old(h).fuel && p.at[7].live
+        &&& b.heap.words() == final(h).heap@ && b.heap.free() == final(h).memory && b.heap.balanced()
+        &&& final(h).memory+152 == old(h).memory && final(h).heap@.len() == old(h).heap@.len()+1
+        &&& final(h).mode == 0 && final(h).table == 0 && final(h).fault == 0
+        &&& path.v.last().heaps.last().used() <= trace.2.v.last().heaps.last().used()+19
+        &&& cells.len() == 27 && crate::procedure::byte_cells(cells)
+        &&& crate::procedure::byte_values(cells) == crate::front_guard::UNKNOWN@ + crate::front_guard::ON_LINE@ + seq![49u8]
+    }),
+{
+    let destination = args[0];
+    let line = args[1];
+    proof {
+        crate::buffer_rules::byte_units();
+        crate::front_guard::ordinary_message_body_range(program@, compiler@, parser);
+        assert(crate::procedure::valid_function(program@, procedure::PRIMITIVES@, id as int));
+        crate::procedure::next_depth(program@, procedure::PRIMITIVES@, id as int, 0, false, 0, 1);
+        crate::procedure::next_depth(program@, procedure::PRIMITIVES@, id as int, 1, false, 0, 1);
+        crate::procedure::buffer_arity(Kind::Op(17));
+        crate::procedure::next_depth(program@, procedure::PRIMITIVES@, id as int, 2, false, 2, 0);
+        crate::procedure::next_depth(program@, procedure::PRIMITIVES@, id as int, 3, false, 0, 1);
+        crate::procedure::next_depth(program@, procedure::PRIMITIVES@, id as int, 4, false, 0, 1);
+        assert(crate::business_render::decimal(line) == seq![49u8]);
+    }
+    let (tail, Ghost(opened)) = ordinary_message_text_model(h, segment, destination, id, program, compiler,
+        Ghost(files), Ghost(parser), Ghost(p), Ghost(trace));
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(program@, compiler@, opened.0, opened.2);
+        let a = opened.0.last();
+        let heap = opened.2.v.last().heaps.last();
+        assert(heap.used()+10 <= crate::mode_transfer::quota());
+        assert(a.heap.active() == heap.active() <= heap.used());
+        assert(a.heap.active()+9 <= 32_000_000);
+        assert(h.heap@[tail as int]@.len() == 9 && h.heap@[destination as int]@.len() == 17);
+        assert(h.memory >= 80 && 6 <= tail < h.heap@.len());
+        assert(values(a.vm.stack) =~= h.stack@);
+    }
+    let ghost before_cat = *h;
+    let Ghost(cat) = ordinary_message_append_model(h, segment, 17, destination, tail,
+        Ghost(program@), Ghost(compiler@), Ghost(files), Ghost(p), Ghost(opened));
+    let Ghost(reloaded) = ordinary_message_get_model(h, segment, destination, line, true,
+        Ghost(program@), Ghost(compiler@), Ghost(files), Ghost(parser), Ghost(p), Ghost(cat));
+    proof {
+        crate::front_guard::ordinary_parse_path_heap(program@, compiler@, reloaded.0, reloaded.2);
+        let a = reloaded.0.last();
+        let heap = reloaded.2.v.last().heaps.last();
+        assert(heap.used()+1 <= crate::mode_transfer::quota());
+        assert(h.heap@[destination as int]@ == before_cat.heap@[destination as int]@ + before_cat.heap@[tail as int]@);
+        assert(h.heap@[destination as int]@.len() == 26);
+        assert(crate::mode_heap::digits(line).len() == 1 && h.memory >= 8);
+        assert(a.heap.active() == heap.active() <= heap.used());
+        assert(a.heap.active()+1 <= 32_000_000);
+        assert(values(a.vm.stack) =~= h.stack@);
+    }
+    let Ghost(numbered) = ordinary_message_append_model(h, segment, 21, destination, line,
+        Ghost(program@), Ghost(compiler@), Ghost(files), Ghost(p), Ghost(reloaded));
+    let Ghost(end) = ordinary_message_get_model(h, segment, destination, line, false,
+        Ghost(program@), Ghost(compiler@), Ghost(files), Ghost(parser), Ghost(p), Ghost(numbered));
+    proof {
+        ordinary_line_chain(trace, opened, cat);
+        ordinary_line_chain(trace, cat, reloaded);
+        ordinary_line_chain(trace, reloaded, numbered);
+        ordinary_line_chain(trace, numbered, end);
+        ordinary_line_chain(reloaded, numbered, end);
+        ordinary_line_chain(cat, reloaded, end);
+        ordinary_line_chain(opened, cat, end);
+        let j = trace.0.len()-1;
+        let a = trace.0.last();
+        assert forall |i: int| j <= i < end.0.len() implies (#[trigger] end.0[i]).callers == a.callers by {
+            if i == j {
+                assert(end.0[i] == trace.0[i] && trace.0[i] == a);
+            } else if i < opened.0.len() {
+                assert(end.0[i] == opened.0[i]);
+                assert(i == opened.0.len()-2 || i == opened.0.len()-1);
+            } else if i < cat.0.len() {
+                assert(end.0[i] == cat.0.last());
+            } else if i < reloaded.0.len() {
+                assert(end.0[i] == reloaded.0[i]);
+            } else if i < numbered.0.len() {
+                assert(end.0[i] == numbered.0.last());
+            } else {
+                assert(end.0[i] == end.0.last());
+            }
+        };
+        assert(end.0.last().id == a.id && end.0.last().slots == a.slots);
+        assert(end.0.last().vm.frame == (crate::control::ReplayFrame { pc: 7, ..a.vm.frame }));
+        assert(h.memory+152 == old(h).memory && h.fuel+11 == old(h).fuel);
+        let original = Seq::new(17, |i: int| crate::front_guard::UNKNOWN@[i] as u64);
+        let middle = Seq::new(9, |i: int| crate::front_guard::ON_LINE@[i] as u64);
+        let cells = h.heap@[destination as int]@;
+        assert(cells =~= original + middle + seq![49u64]);
+        assert(cells.len() == 27);
+        assert forall |i: int| 0 <= i < cells.len() implies #[trigger] cells[i] <= 255 by {
+            if i < 17 { assert(cells[i] == crate::front_guard::UNKNOWN@[i] as u64); }
+            else if i < 26 { assert(cells[i] == crate::front_guard::ON_LINE@[i-17] as u64); }
+            else { assert(i == 26); }
+        };
+        assert(crate::procedure::byte_values(cells) =~=
+            crate::front_guard::UNKNOWN@ + crate::front_guard::ON_LINE@ + seq![49u8]);
+    }
+    Ghost(end)
+}
+
+type NativeOrdinaryUnknownTerminal = (
+    crate::scalar_closure::ReplaySegment, u64,
+    Ghost<(OrdinaryLineTrace, OrdinaryLineTrace, render::Positions)>,
+);
+
+// Finish the original child and report through the saved parent's Op23.
+#[verifier::spinoff_prover]
+fn ordinary_native_unknown_message_complete(
+    h: &mut H, entered: NativeOrdinaryUnknownCall, program: &[procedure::Function], compiler: &[u8], parse: usize,
+    Ghost(files): Ghost<render::Output>, Ghost(root): Ghost<crate::procedure::ReplayStart>,
+    Ghost(sites): Ghost<OrdinaryParseSites>, Ghost(input): Ghost<Seq<u8>>,
+    Ghost(parser): Ghost<crate::front_guard::Parser>,
+) -> (out: NativeOrdinaryUnknownTerminal)
+    requires parse == sites.parse && parse == parser.parse && sites.row == parser.row
+        && sites.line == parser.line && sites.fields == parser.fields,
+        procedure::valid_program(program@, procedure::PRIMITIVES@),
+        crate::front_guard::parser_code(program@, compiler@, parser),
+        crate::front_guard::field_sites(program@, parse, sites.line, sites.fields, sites.row),
+        program@[parse as int].code@.len() <= usize::MAX
+            && program@[sites.row as int].code@.len() <= usize::MAX,
+        ordinary_native_first_visit(program@, compiler@, files, root, sites, input, old(h),
+            NativeOrdinaryFirstVisit::UnknownCall(entered)),
+    ensures ordinary_native_first_visit(program@, compiler@, files, root, sites, input, final(h),
+        NativeOrdinaryFirstVisit::UnknownTerminal(out)),
+{
+    reveal(ordinary_native_first_visit);
+    let (segment, args, Ghost(view)) = entered;
+    let ghost (origin, child_entry, parent, child) = view;
+    let (row, _, _) = ordinary_native_unknown_message_code(program, compiler, parse, Ghost(parser));
+    proof {
+        crate::buffer_rules::byte_units();
+        crate::front_guard::ordinary_unknown_message_call_code(program@, compiler@, parser);
+        crate::front_guard::ordinary_parse_path_heap(program@, compiler@, child_entry.0, child_entry.2);
+        assert(values(child_entry.0.last().slots) =~= args@);
+        let message = h.heap@[args@[0] as int]@;
+        assert(crate::front_guard::UNKNOWN@.len() == 17);
+        assert(message =~= Seq::new(17, |i: int| crate::front_guard::UNKNOWN@[i] as u64));
+    }
+    let id = match program[row].code[24].kind {
+        Kind::Call(id) => id,
+        _ => { assert(false); 0 },
+    };
+    let child_len = program[id].code.len();
+    proof { assert(child_len == program@[id as int].code@.len()); }
+    let Ghost(body) = ordinary_first_message_body_model(h, &segment, args, id, program, compiler,
+        Ghost(files), Ghost(parser), Ghost(child), Ghost(child_entry));
+    let ghost call = origin.0.len()-1;
+    proof {
+        ordinary_line_chain(origin, child_entry, body);
+        assert(120 <= call && call+8 == body.0.len()-1);
+        assert(body.0[call] == origin.0.last());
+        assert forall |i: int| call+1 <= i < body.0.len() implies (#[trigger] body.0[i]).callers ==
+            origin.0.last().callers.push(crate::front_guard::Waiting {
+                id: row, vm: origin.0.last().vm, slots: origin.0.last().slots
+            }) by {
+            assert(call+1 == child_entry.0.len()-1);
+        };
+    }
+    let ghost returned = crate::front_guard::ordinary_message_resume_path(
+        program@, compiler@, parser, body.0, body.1, body.2, call);
+    let ghost finished = *h;
+    proof {
+        let cells = finished.heap@[args@[0] as int]@;
+        assert(cells.len() == 27);
+    }
+    binary::ordinary_message_fail_read(h, args[0],
+        Ghost((program@, compiler@, files, row, parent)));
+    let ghost terminal = crate::front_guard::ordinary_message_fail_path(
+        program@, compiler@, parser, returned.0, returned.1, returned.2, h.fuel as usize);
+    proof {
+        ordinary_line_chain(origin, body, returned);
+        assert(ordinary_line_extends(returned, terminal)) by {
+            assert(terminal.0.take(returned.0.len() as int) =~= returned.0);
+            assert(terminal.1.take(returned.1.len() as int) =~= returned.1);
+            assert(terminal.2 == returned.2);
+            assert(terminal.2.v.take(returned.2.v.len() as int) =~= returned.2.v);
+            assert(terminal.2.seg.take(returned.2.seg.len() as int) =~= returned.2.seg);
+        }
+        ordinary_line_chain(origin, returned, terminal);
+        crate::front_guard::ordinary_parse_row_frame(
+            program@, compiler@, terminal.0, terminal.2, terminal.2.v.len()-1);
+        assert(h.pending@ == crate::procedure::byte_values(finished.heap@[args@[0] as int]@));
+    }
+    (segment, args[0], Ghost((origin, terminal, parent)))
 }
 
 // Select a verified first visit using the bytes from the original read.

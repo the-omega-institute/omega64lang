@@ -101,6 +101,23 @@ pub(super) open spec fn ordinary_word_append_input(&self)->bool {
     &&& !crate::buffer_rules::is_stream_spec(self.mode,dst)
     &&& self.view_cells(dst).len()<usize::MAX
 }
+
+spec fn ordinary_cat_input(&self) -> bool {
+    let stack = self.stack@;
+    let dst = stack[stack.len()-2];
+    let src = stack.last();
+    &&& self.ordinary_word_append_input()
+    &&& self.valid(src) && !crate::buffer_rules::is_stream_spec(0, src)
+    &&& self.view_cells(dst).len() + self.view_cells(src).len() <= usize::MAX
+}
+
+spec fn ordinary_num_input(&self) -> bool {
+    let stack = self.stack@;
+    let dst = stack[stack.len()-2];
+    &&& self.ordinary_word_append_input()
+    &&& self.view_cells(dst).len()+20 <= usize::MAX
+}
+
 pub(super) open spec fn ordinary_len_read(&self,end:&H)->bool {
     &&& self.env(end) && end.heap==self.heap && end.heap@==self.heap@
     &&& end.fault==0 && end.fuel as int+3==self.fuel
@@ -3556,6 +3573,221 @@ pub(super) fn ordinary_parse_diagnostic_read(
     (handle, Ghost(text))
 }
 
+// Execute Get(0) and Text on the original message child.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_message_text_read(
+    h: &mut H, handle: u64, compiler: &[u8], start: usize, end: usize,
+    Ghost(site): Ghost<(Seq<Function>, Output, usize, Positions)>,
+) -> (text_handle: u64)
+    requires ({
+        let (fs, files, id, p) = site;
+        &&& id < fs.len() && procedure::valid_function(fs, PRIMITIVES@, id as int)
+        &&& 2 < fs[id as int].code@.len()
+        &&& fs[id as int].code@[0].kind == Kind::Local(crate::control::Local::Get(0))
+        &&& fs[id as int].code@[1].kind == (Kind::Text { start, end })
+        &&& p.located(fs, compiler@, id, files) && p.at[0].live
+    }),
+        start <= end <= compiler.len() && end-start == 9,
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0 && old(h).stack@.len() == 0,
+        6 <= handle < old(h).heap@.len() <= crate::buffer_rules::HANDLE_LIMIT,
+        old(h).memory >= 72 && old(h).fuel >= 2,
+    ensures text_handle == old(h).heap@.len() && final(h).heap@.len() == old(h).heap@.len()+1,
+        final(h).stack@ == seq![handle, text_handle] && final(h).fault == 0,
+        final(h).fuel+2 == old(h).fuel && final(h).memory+72 == old(h).memory,
+        final(h).mode == old(h).mode && final(h).table == old(h).table && final(h).bytes == old(h).bytes,
+        final(h).files == old(h).files && final(h).budget == old(h).budget
+            && final(h).name == old(h).name && final(h).pending == old(h).pending,
+        final(h).heap@[text_handle as int]@ == Seq::new(9, |i: int| compiler@[start+i] as u64),
+        forall |i: int| 0 <= i < old(h).heap@.len() ==> (#[trigger] final(h).heap@[i]) == old(h).heap@[i],
+        site.3.at[2].live,
+{
+    proof {
+        crate::buffer_rules::byte_units();
+        let (fs, files, id, p) = site;
+        render::flow::follow(p, fs, compiler@, files, id, 0, 1);
+        render::flow::follow(p, fs, compiler@, files, id, 1, 2);
+        render::flow::emitted(p, fs, compiler@, files, id, 0);
+        render::flow::emitted(p, fs, compiler@, files, id, 1);
+        ordinary_guard_statement(p, fs, compiler@, files, id, 0);
+        ordinary_guard_statement(p, fs, compiler@, files, id, 1);
+    }
+    h.p(handle);
+    proof {
+        assert(h.stack@ =~= seq![handle]);
+        assert(h.admissible());
+    }
+    let _ = h.text(&compiler[start..end]);
+    proof { assert(h.stack@ =~= seq![handle, old(h).heap@.len() as u64]); }
+    h.stack[1]
+}
+
+// Observe the Cat or Num on the message receiver at its original child site.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_message_append_read(
+    h: &mut H, operation: u64, destination: u64, argument: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+)
+    requires operation == 17 || operation == 21,
+        ({
+            let (fs, bytes, files, id, p) = site;
+            let pc = if operation == 17 { 2int } else { 5int };
+            &&& id < fs.len() && procedure::valid_function(fs, PRIMITIVES@, id as int)
+            &&& pc+1 < fs[id as int].code@.len()
+            &&& fs[id as int].code@[pc].kind == Kind::Op(operation as usize)
+            &&& p.located(fs, bytes, id, files) && p.at[pc].live
+        }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@ == seq![destination, argument] && 3 <= old(h).fuel,
+        6 <= destination < old(h).heap@.len() <= crate::buffer_rules::HANDLE_LIMIT+1,
+        old(h).heap@[destination as int]@.len() < usize::MAX,
+        ({
+            let size = old(h).heap@[destination as int]@.len();
+            if operation == 17 {
+                &&& 6 <= argument < old(h).heap@.len()
+                &&& size + old(h).heap@[argument as int]@.len() <= usize::MAX
+                &&& 8*old(h).heap@[argument as int]@.len() <= old(h).memory
+            } else {
+                &&& size+20 <= usize::MAX
+                &&& 8*decimal(argument).len() <= old(h).memory
+            }
+        }),
+    ensures ({
+        let cells = if operation == 17 { old(h).heap@[argument as int]@ }
+            else { crate::mode_heap::digits(argument) };
+        &&& final(h).mode == old(h).mode && final(h).table == old(h).table && final(h).bytes == old(h).bytes
+        &&& final(h).files == old(h).files && final(h).budget == old(h).budget
+        &&& final(h).name == old(h).name && final(h).pending == old(h).pending
+        &&& final(h).heap@.len() == old(h).heap@.len()
+        &&& forall |i: int| 0 <= i < old(h).heap@.len() && i != destination ==>
+            (#[trigger] final(h).heap@[i]) == old(h).heap@[i]
+        &&& final(h).heap@[destination as int]@ == old(h).heap@[destination as int]@ + cells
+        &&& final(h).memory + 8*cells.len() == old(h).memory
+        &&& final(h).stack@.len() == 0 && final(h).fuel+3 == old(h).fuel && final(h).fault == 0
+        &&& site.4.at[if operation == 17 { 3int } else { 6int }].live
+    }),
+{
+    proof {
+        crate::buffer_rules::byte_units();
+        let (fs, bytes, files, id, p) = site;
+        let pc = if operation == 17 { 2int } else { 5int };
+        render::flow::follow(p, fs, bytes, files, id, pc, pc+1);
+        render::flow::emitted(p, fs, bytes, files, id, pc);
+        ordinary_guard_statement(p, fs, bytes, files, id, pc);
+        assert(h.view_cells(destination) == h.heap@[destination as int]@);
+        assert(h.valid(destination));
+        assert(h.ordinary_word_append_input());
+        if operation == 17 {
+            assert(h.view_cells(argument) == h.heap@[argument as int]@);
+            assert(h.valid(argument));
+            assert(h.ordinary_cat_input());
+        } else {
+            assert(h.ordinary_num_input());
+        }
+    }
+    let _ = h.op(operation);
+    proof {
+        let before = old(h).after_args(h);
+        let d = destination;
+        if operation == 17 {
+            let n = old(h).heap@[argument as int]@.len() as int;
+            assert(before.complete(h, d, argument, 0, n));
+            let written = h.view_cells(d).len()-before.view_cells(d).len();
+            if written < n {
+                assert(h.fault == before.first_fault(d, before.view_cells(argument)[written]));
+                assert(h.memory < before.unit_cost(d));
+                assert(h.memory+8*written == before.memory);
+                assert(written+1 <= n);
+                assert(false);
+            }
+            assert(written == n);
+            assert(h.view_cells(d) =~= old(h).view_cells(d) + old(h).view_cells(argument));
+        } else {
+            assert(before.output(h, d, argument));
+            let written = h.view_cells(d).len()-before.view_cells(d).len();
+            assert(h.fault == 0);
+            assert(written == decimal(argument).len());
+            assert(h.view_cells(d) =~= old(h).view_cells(d) + crate::mode_heap::digits(argument));
+        }
+    }
+}
+
+// Reload the original destination and, before Num, the original line word.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_message_get_read(
+    h: &mut H, destination: u64, line: u64, with_line: bool,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+)
+    requires ({
+        let (fs, bytes, files, id, p) = site;
+        let pc = if with_line { 3int } else { 6int };
+        &&& id < fs.len() && 7 < fs[id as int].code@.len()
+        &&& procedure::valid_function(fs, PRIMITIVES@, id as int)
+        &&& fs[id as int].code@[pc].kind == Kind::Local(crate::control::Local::Get(0))
+        &&& with_line ==> fs[id as int].code@[4].kind == Kind::Local(crate::control::Local::Get(1))
+        &&& p.located(fs, bytes, id, files) && p.at[pc].live
+    }),
+        old(h).fault == 0 && old(h).stack@.len() == 0 && (if with_line { 2int } else { 1 }) <= old(h).fuel,
+    ensures old(h).env(final(h)) && final(h).heap == old(h).heap && final(h).fault == 0,
+        final(h).stack@ == if with_line { seq![destination, line] } else { seq![destination] },
+        final(h).fuel + (if with_line { 2int } else { 1 }) == old(h).fuel,
+        site.4.at[if with_line { 5int } else { 7int }].live,
+{
+    proof {
+        let (fs, bytes, files, id, p) = site;
+        let pc = if with_line { 3int } else { 6int };
+        render::flow::follow(p, fs, bytes, files, id, pc, pc+1);
+        render::flow::emitted(p, fs, bytes, files, id, pc);
+        ordinary_guard_statement(p, fs, bytes, files, id, pc);
+        if with_line {
+            render::flow::follow(p, fs, bytes, files, id, 4, 5);
+            render::flow::emitted(p, fs, bytes, files, id, 4);
+            ordinary_guard_statement(p, fs, bytes, files, id, 4);
+        }
+    }
+    h.p(destination);
+    if with_line {
+        h.p(line);
+    }
+}
+
+// Fail on the original parent with the message handle returned by f47.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_message_fail_read(
+    h: &mut H, handle: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+)
+    requires ({
+        let (fs, bytes, files, row, p) = site;
+        &&& row < fs.len() && 25 < fs[row as int].code@.len()
+        &&& procedure::valid_function(fs, PRIMITIVES@, row as int)
+        &&& fs[row as int].code@[25].kind == Kind::Op(23)
+        &&& p.located(fs, bytes, row, files) && p.at[25].live
+    }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@ == seq![handle] && 2 <= old(h).fuel,
+        6 <= handle < old(h).heap@.len() <= crate::buffer_rules::HANDLE_LIMIT+1,
+        old(h).heap@[handle as int]@.len() <= usize::MAX,
+        crate::procedure::byte_cells(old(h).heap@[handle as int]@),
+    ensures final(h).fault == 23 && final(h).stack@.len() == 0 && final(h).fuel+2 == old(h).fuel,
+        final(h).pending@ == crate::procedure::byte_values(old(h).heap@[handle as int]@),
+        final(h).heap == old(h).heap && final(h).memory == old(h).memory,
+        final(h).files == old(h).files && final(h).name == old(h).name && final(h).budget == old(h).budget,
+        final(h).mode == 0 && final(h).table == 0 && final(h).bytes == old(h).bytes,
+{
+    proof {
+        crate::buffer_rules::byte_units();
+        let (fs, bytes, files, row, p) = site;
+        render::flow::emitted(p, fs, bytes, files, row, 25);
+        ordinary_guard_statement(p, fs, bytes, files, row, 25);
+        assert(h.ordinary_fail_input());
+    }
+    let _ = h.op(23);
+    proof {
+        let cells = old(h).heap@[handle as int]@;
+        correspondence(cells, h.pending@, if h.fault == 23 { 0u8 } else { 5u8 });
+    }
+}
+
 // Evaluate the original row-capacity branch with the length just read.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_row_limit_read(
@@ -6978,7 +7210,7 @@ let a=s0;self.table=a;
 }
 let s0=r0;
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<=27,25<=r0<=26 ==> 4<=old(self).stack@.len(),r0==24 ==> old(self).save_ready(),r0==23 ==> (old(self).ready() || old(self).ordinary_fail_input()) && 0<old(self).stack@.len(),r0==19 ==> (old(self).bounded() || old(self).ordinary_slice_input()) && 3<=old(self).stack@.len(),16<=r0<=21 ==> 2<=old(self).stack@.len() && (old(self).bounded() || (r0==16 && old(self).ordinary_word_append_input()) || (r0==19 && old(self).ordinary_slice_input()) || (r0==20 && old(self).ordinary_same_input())),13<=r0<=15 ==> arity(r0)<=old(self).stack@.len() && (old(self).ready() || (r0==13 && old(self).ordinary_len_input() && 3<=old(self).fuel) || (r0==14 && old(self).ordinary_at_input())),old(self).fault==0,old(self).stack@.len()<=16384,r0==12 ==> old(self).admissible(),ensures r0==27 ==> old(self).read_mode(final(self)),25<=r0<=26 ==> old(self).changed(final(self),r0),r0==24 ==> old(self).stored(final(self)),r0==23 ==> old(self).halted(final(self)),r0==22 ==> old(self).dropped(final(self)),r0==21 ==> old(self).printed(final(self)),r0==20 ==> old(self).equal_result(final(self)),r0==19 ==> old(self).sliced(final(self)),16<=r0<=18 ==> old(self).edit_result(final(self),r0),r0<=15 ==> old(self).env(final(self)),13<=r0<=15 && old(self).ready() ==> old(self).ran(final(self),r0),r0==13 && old(self).ordinary_len_input() ==> old(self).ordinary_len_read(final(self)),r0==14 && old(self).ordinary_at_input() ==> old(self).ran(final(self),14),r0<12 ==> effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 && old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 ==> final(self).heap@==old(self).heap@ && final(self).memory==old(self).memory,r0==12 ==> old(self).op12(final(self)),out==0,))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<=27,25<=r0<=26 ==> 4<=old(self).stack@.len(),r0==24 ==> old(self).save_ready(),r0==23 ==> (old(self).ready() || old(self).ordinary_fail_input()) && 0<old(self).stack@.len(),r0==19 ==> (old(self).bounded() || old(self).ordinary_slice_input()) && 3<=old(self).stack@.len(),16<=r0<=21 ==> 2<=old(self).stack@.len() && (old(self).bounded() || (r0==16 && old(self).ordinary_word_append_input()) || (r0==17 && old(self).ordinary_cat_input()) || (r0==19 && old(self).ordinary_slice_input()) || (r0==20 && old(self).ordinary_same_input()) || (r0==21 && old(self).ordinary_num_input())),13<=r0<=15 ==> arity(r0)<=old(self).stack@.len() && (old(self).ready() || (r0==13 && old(self).ordinary_len_input() && 3<=old(self).fuel) || (r0==14 && old(self).ordinary_at_input())),old(self).fault==0,old(self).stack@.len()<=16384,r0==12 ==> old(self).admissible(),ensures r0==27 ==> old(self).read_mode(final(self)),25<=r0<=26 ==> old(self).changed(final(self),r0),r0==24 ==> old(self).stored(final(self)),r0==23 ==> old(self).halted(final(self)),r0==22 ==> old(self).dropped(final(self)),r0==21 ==> old(self).printed(final(self)),r0==20 ==> old(self).equal_result(final(self)),r0==19 ==> old(self).sliced(final(self)),16<=r0<=18 ==> old(self).edit_result(final(self),r0),r0<=15 ==> old(self).env(final(self)),13<=r0<=15 && old(self).ready() ==> old(self).ran(final(self),r0),r0==13 && old(self).ordinary_len_input() ==> old(self).ordinary_len_read(final(self)),r0==14 && old(self).ordinary_at_input() ==> old(self).ran(final(self),14),r0<12 ==> effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 && old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 ==> final(self).heap@==old(self).heap@ && final(self).memory==old(self).memory,r0==12 ==> old(self).op12(final(self)),out==0,))]
 fn op(&mut self,mut r0:u64,)->u64{
 proof! { parts(self.stack@); }
 let mut r1=0u64;
