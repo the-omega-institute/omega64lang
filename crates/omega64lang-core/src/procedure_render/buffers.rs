@@ -2231,6 +2231,8 @@ where
             &&& RowTrace::ordinary_edges(program@, compiler@, path.v, path.seg)
             &&& trace == crate::front_guard::vm_trace(program@, path.v, 120) && trace.from_entry(program@, compiler@)
             &&& scan.ordinary_parse_at(path.v) && scan.render_input(program@, sites.renderer, sites.parse, native_read_bytes(source))
+            &&& ordinary_parse_launch_scan(program@, sites.parse, native_read_bytes(source), path, scan)
+            &&& path.v[119].callers == path.v[120].callers
             &&& path.v[120].active.id == sites.parse && path.v[120].active.vm == turns[120].vm
             &&& path.v[120].active.vm.frame.pc == 1 && path.v[120].active.slots == turns[120].slots
             &&& path.v[120].heaps.last().words() == final(h).heap@ && path.seg[120] == segment
@@ -2322,6 +2324,10 @@ where
         main, names, renderer, parse, sites.parent, sites.caller_pc, sites.line, sites.fields, sites.row, files);
     proof {
         ordinary_parse_setup_capacity(fs, compiler_bytes, parse, path, continued, args.source@, args.extra@);
+        assert(ordinary_parse_launch_scan(fs, parse, args.source@, path, scan)) by {
+            reveal(ordinary_parse_launch_scan);
+            assert(path.v.take(121) =~= path.v);
+        }
     }
     Some((segment, Ghost((positions, rows, states, continued, results, path, trace, scan))))
 }
@@ -2381,8 +2387,39 @@ proof fn ordinary_parse_setup_capacity(
     assert(physical.active() == replay.active());
 }
 
+#[verifier::opaque]
+spec fn ordinary_parse_launch_scan(
+    fs: Seq<procedure::Function>, parse: usize, source: Seq<u8>,
+    path: crate::front_guard::DrivePath, scan: crate::front_guard::ParseLines,
+) -> bool {
+    let launch = path.v.take(121);
+    &&& RowTrace::ordinary_walk_entry(path.v, launch, parse)
+    &&& scan.ordinary_parse_at(launch) && scan.render_input(fs, scan.render.active.id, parse, source)
+}
+
+// The parser launch and its saved caller survive each same-frame prefix.
+#[verifier::spinoff_prover]
+proof fn ordinary_keep_parse_launch_scan(
+    fs: Seq<procedure::Function>, bytes: Seq<u8>, parse: usize, source: Seq<u8>,
+    scan: crate::front_guard::ParseLines, w: Seq<ModeMachine>, path: crate::front_guard::DrivePath,
+    turns: Seq<ModeMachine>, extended: crate::front_guard::DrivePath,
+)
+    requires ordinary_parse_launch_scan(fs, parse, source, path, scan),
+        121 <= w.len() && path.v.len() == w.len() && extended.v.len() == turns.len(),
+        crate::front_guard::mode_zero_parse_prefix(fs, bytes, w, path),
+        crate::front_guard::mode_zero_parse_prefix(fs, bytes, turns, extended),
+        extended.v.take(121) == path.v.take(121) && extended.v.len() >= 121,
+        path.v.last().callers == path.v[119].callers && turns.last().callers == w.last().callers,
+    ensures ordinary_parse_launch_scan(fs, parse, source, extended, scan),
+        extended.v.last().callers == extended.v[119].callers,
+{
+    reveal(ordinary_parse_launch_scan);
+    crate::front_guard::ordinary_parse_path_same_callers(fs, bytes, w, path, turns, extended);
+    assert(extended.v[119] == path.v[119]);
+}
+
 type NativeOrdinaryInitialized = (crate::scalar_closure::ReplaySegment, [u64; 2],
-    Ghost<(OrdinaryLineTrace, render::Positions)>);
+    Ghost<(OrdinaryLineTrace, render::Positions, crate::front_guard::ParseLines)>);
 
 #[verifier::opaque]
 spec fn ordinary_native_initialized(
@@ -2390,7 +2427,7 @@ spec fn ordinary_native_initialized(
     parse: usize, input: Seq<u8>, h: &H, initialized: NativeOrdinaryInitialized,
 ) -> bool {
     let (segment, handles, view) = initialized;
-    let ((turns, answers, path), p) = view@;
+    let ((turns, answers, path), p, scan) = view@;
     let a = turns[125];
     &&& procedure::valid_program(fs, procedure::PRIMITIVES@) && fs[parse as int].code@.len() <= usize::MAX
     &&& segment == a.segment && segment.shaped() && segment.nodes().len() == 16
@@ -2400,6 +2437,8 @@ spec fn ordinary_native_initialized(
     &&& crate::front_guard::mode_zero_parse_prefix(fs, bytes, turns, path)
     &&& path.start == root && path.budget == 500_000_000
     &&& path.v.len() == 126 && path.seg.len() == 126
+    &&& ordinary_parse_launch_scan(fs, parse, input, path, scan)
+    &&& path.v.last().callers == path.v[119].callers
     &&& RowTrace::ordinary_shallower(path.v, 122).index_of_first(true) == Some(2)
     &&& a.id == parse && a.vm.frame == (crate::control::ReplayFrame { pc: 4, base: 0, depth: 3 })
     &&& a.vm.stack.len() == 0
@@ -2465,7 +2504,7 @@ where
     let Some((segment, view)) = launched else {
         return None;
     };
-    let ghost (_, _, _, turns, answers, path, _, _) = view@;
+    let ghost (_, _, _, turns, answers, path, _, scan) = view@;
     let ghost files = render::Output { rust: rust.skip(split as int), nodes };
     proof {
         reveal(ordinary_parse_ready);
@@ -2490,12 +2529,15 @@ where
         let after = view.2.v.last().heaps.last();
         assert(before.words()[1] == after.words()[1]);
         assert(crate::front_guard::token_bytes(&after, 1, native_read_bytes(source)));
+        assert(view.2.v.take(121) =~= path.v.take(121));
+        ordinary_keep_parse_launch_scan(program@, compiler@, parse, native_read_bytes(source),
+            scan, turns, path, view.0, view.2);
     }
-    Some((segment, handles, Ghost((view, p))))
+    Some((segment, handles, Ghost((view, p, scan))))
 }
 
 type NativeOrdinaryGuarded = (crate::scalar_closure::ReplaySegment, [u64; 2], bool,
-    Ghost<(OrdinaryLineTrace, render::Positions)>);
+    Ghost<(OrdinaryLineTrace, render::Positions, crate::front_guard::ParseLines)>);
 
 #[verifier::opaque]
 spec fn ordinary_native_guarded(
@@ -2503,7 +2545,7 @@ spec fn ordinary_native_guarded(
     parse: usize, input: Seq<u8>, h: &H, guarded: NativeOrdinaryGuarded,
 ) -> bool {
     let (segment, handles, at_end, view) = guarded;
-    let ((turns, answers, path), p) = view@;
+    let ((turns, answers, path), p, scan) = view@;
     let a = turns.last();
     &&& input.len() <= 524288 && at_end == (input.len() == 0)
     &&& render::indexed(fs, bytes, files) && p.located(fs, bytes, parse, files)
@@ -2514,6 +2556,8 @@ spec fn ordinary_native_guarded(
     &&& crate::front_guard::ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
     &&& crate::front_guard::mode_zero_parse_prefix(fs, bytes, turns, path)
     &&& path.start == root && path.budget == 500_000_000 && path.v.len() == turns.len() && path.seg.len() == turns.len()
+    &&& ordinary_parse_launch_scan(fs, parse, input, path, scan)
+    &&& path.v.last().callers == path.v[119].callers
     &&& a.id == parse && a.vm.frame == (crate::control::ReplayFrame {
         pc: if at_end { 43 } else { 13 }, base: 0, depth: 3 })
     &&& a.slots.len() == 8 && a.slots[0] == expansion::lit(1) && a.slots[1] == expansion::lit(7)
@@ -2544,7 +2588,7 @@ fn ordinary_guard_initialized_parser(
     reveal(ordinary_native_initialized);
     reveal(ordinary_native_guarded);
     let (mut segment, handles, Ghost(view)) = initialized;
-    let ghost ((turns, answers, path), p) = view;
+    let ghost ((turns, answers, path), p, scan) = view;
     proof {
         let a = turns.last();
         assert(a == turns[125] && a.heap.handle(1));
@@ -2559,8 +2603,11 @@ fn ordinary_guard_initialized_parser(
         crate::front_guard::ordinary_parse_path_heap(fs, compiler@, guarded.0, guarded.2);
         assert(crate::front_guard::token_bytes(&guarded.2.v.last().heaps.last(), 1, input));
         assert(guarded.0.last() == guarded.0[guarded.0.len()-1]);
+        assert(guarded.2.v.take(121) =~= path.v.take(121));
+        ordinary_keep_parse_launch_scan(fs, compiler@, sites.parse, input,
+            scan, turns, path, guarded.0, guarded.2);
     }
-    Ok((segment, handles, at_end, Ghost((guarded, p))))
+    Ok((segment, handles, at_end, Ghost((guarded, p, scan))))
 }
 
 // Continue the admitted startup through the first physical line.
@@ -10737,7 +10784,7 @@ fn ordinary_first_line_from_native_guard(
     ensures out.is_ok() ==> ({
         let (segment, counted, scan, view) = out.unwrap();
         let (ready, before, row_at) = view@;
-        let (admitted, parse_at) = entered.3@;
+        let (admitted, parse_at, _) = entered.3@;
         &&& ordinary_line_extends(admitted, ready) && ready.0.len() >= 121
         &&& before.fuel == 499999768 && before.heap@ == old(h).heap@
         &&& before.heap@[42]@.len() == 0 && counted.value == 1 && expansion::sourced(&segment, counted)
@@ -10752,7 +10799,7 @@ fn ordinary_first_line_from_native_guard(
 {
     reveal(ordinary_native_guarded);
     let (mut segment, handles, _, Ghost(entry)) = entered;
-    let ghost (trace, parse_at) = entry;
+    let ghost (trace, parse_at, _) = entry;
     let ghost space = crate::front_guard::ordinary_field_space_id(fs, sites.fields);
     proof {
         crate::front_guard::ordinary_parse_count_code(fs, sites.parse, sites.line, sites.fields, sites.row);
@@ -10798,7 +10845,7 @@ fn ordinary_first_lf_from_native_guard(
         out.is_ok() ==> ({
             let (segment, at_end, current, counted, view) = out.unwrap();
             let (resumed, scan, parse_at) = view@;
-            let (admitted, original_at) = entered.3@;
+            let (admitted, original_at, _) = entered.3@;
             let a = admitted.0.last();
             let b = resumed.0.last();
             &&& parse_at == original_at && ordinary_line_extends(admitted, resumed)
@@ -10825,7 +10872,7 @@ fn ordinary_first_lf_from_native_guard(
 {
     reveal(ordinary_native_guarded);
     let (mut segment, _, _, Ghost(entry)) = entered;
-    let ghost (trace, parse_at) = entry;
+    let ghost (trace, parse_at, _) = entry;
     proof {
         crate::front_guard::ordinary_parse_count_code(fs, sites.parse, sites.line, sites.fields, sites.row);
         crate::front_guard::ordinary_zero_fields_code(fs, sites.parse, sites.line, sites.fields, sites.row);
@@ -11110,7 +11157,7 @@ fn ordinary_first_visit_from_native_guard(
     if entered.2 {
         return Ok(NativeOrdinaryFirstVisit::End(entered));
     }
-    let ghost (_, at) = entered.3@;
+    let ghost (_, at, _) = entered.3@;
     proof {
         crate::front_guard::ordinary_line_limit_step(input@, 0);
     }

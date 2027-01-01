@@ -6575,6 +6575,7 @@ pub(super) proof fn mode_zero_parse_entry(fs: Seq<Function>, bytes: Seq<u8>, sou
         &&& v[8].active.id == main && v[8].active.vm.frame.pc == 18
         &&& scan.ordinary_parse_at(v) && scan.render_input(fs, render, parse, source)
         &&& v[0] == (RowPoint { heaps: seq![rebased(&h)], ..root.first_point(fs) })
+        &&& v[0].active.vm.fuel + 3 == 500_000_000
         &&& v[115].active.id == main && v[115].active.vm.frame.pc == 22
         &&& v[115].active.kind(fs) == Kind::Call(render)
         &&& v[115].active.vm.stack == seq![arg(1), arg(6), arg(7), arg(41)]
@@ -6677,6 +6678,8 @@ pub(crate) proof fn ordinary_loaded_launch_path(
         &&& path.start == root && path.budget == 500000000 && v.len() == 121
         &&& mode_zero_parse_prefix(fs, bytes, w, path)
         &&& RenderParse::ordinary_parse_result(v, parse)
+        &&& RowTrace::ordinary_walk_entry(v, v, parse)
+        &&& v[119].callers == v[120].callers
         &&& vm_prefix(fs, bytes, v) && RowTrace::ordinary_edges(fs, bytes, v, path.seg)
         &&& trace == vm_trace(fs, v, 120) && trace.from_entry(fs, bytes)
         &&& scan.ordinary_parse_at(v) && scan.render_input(fs, render, parse, source)
@@ -6724,6 +6727,12 @@ pub(crate) proof fn ordinary_loaded_launch_path(
     assert(out.0.v.last() == out.0.v[120]);
     assert(RenderParse::ordinary_parse_result(out.0.v, parse));
     let v = out.0.v;
+    assert(v.take(121) =~= v);
+    reveal(field_sites);
+    reveal(parse_loop_code);
+    assert(v[119].active.kind(fs) == Kind::Op(12));
+    RowTrace::launch_vm_step(fs, bytes, v, 119);
+    assert(v[119].callers == v[120].callers);
     let scan = out.2;
     reveal(ParseLines::ordinary_parse_at);
     assert(scan.entry == v[119] && scan.request == v[115]);
@@ -8098,6 +8107,21 @@ pub(crate) proof fn ordinary_parse_path_heap(
     reveal(projected_launch);
     let i = path.v.len() - 1;
     assert(path.v.last() == path.v[i] && path.seg.last() == path.seg[i]);
+}
+
+pub(crate) proof fn ordinary_parse_path_same_callers(
+    fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, path: DrivePath,
+    turns: Seq<ModeMachine>, extended: DrivePath,
+)
+    requires mode_zero_parse_prefix(fs, bytes, w, path), mode_zero_parse_prefix(fs, bytes, turns, extended),
+        path.v.len() == w.len() && extended.v.len() == turns.len(),
+        w.last().callers == turns.last().callers,
+    ensures path.v.last().callers == extended.v.last().callers,
+{
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    ordinary_parse_path_heap(fs, bytes, turns, extended);
+    reveal(ModeMachine::launch_point);
+    assert(path.v.last().callers =~= extended.v.last().callers);
 }
 
 /// Recover the field-call preface from the ordinary path before the scan runs.
