@@ -12031,7 +12031,10 @@ fn ordinary_lookup_compare_model(
         assert(path.seg.len() == w.len());
         let name = a.vm.stack[0].value;
         assert(a.heap.size() <= crate::buffer_rules::HANDLE_LIMIT+1 <= usize::MAX);
+        crate::buffer_rules::buffer_bound(a.heap.words(), name as int, a.heap.size());
+        crate::buffer_rules::buffer_bound(a.heap.words(), word as int, a.heap.size());
         assert(h.view_cells(name) == h.heap@[name as int]@ && h.view_cells(word) == h.heap@[word as int]@);
+        assert(h.view_cells(name).len() <= a.heap.active() && h.view_cells(word).len() <= a.heap.active());
         assert(h.valid(name) && h.valid(word));
     }
     let (same, Ghost(steps)) = binary::ordinary_lookup_compare_read(
