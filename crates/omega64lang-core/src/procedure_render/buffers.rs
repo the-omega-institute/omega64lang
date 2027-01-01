@@ -9908,6 +9908,7 @@ fn ordinary_field_scan_loop_model(
             &&& a.id == sites.fields && a.vm.frame.pc == 83 && a.vm.frame.base == 0 && a.vm.stack.len() == 0
             &&& a.callers == entry.0.0.last().callers
             &&& a.slots.len() == 7 && a.slots[4] == table && a.heap.handle(table.value as int)
+            &&& a.heap.balanced()
             &&& a.heap.words()[table.value as int]@.len() == run.log.len() <= 5
             &&& a.heap.words() == final(h).heap@ && a.heap.free() == final(h).memory
             &&& final(h).heap@.take(table.value as int) == old(h).heap@.take(table.value as int)
@@ -10080,6 +10081,7 @@ fn ordinary_nonempty_field_scan_model(
             &&& b.id == sites.parse && b.vm.frame == (crate::control::ReplayFrame { pc: 26, ..a.vm.frame })
             &&& b.callers == a.callers && b.slots == a.slots && b.vm.stack == seq![table]
             &&& b.vm.fuel == final(h).fuel && b.heap.words() == final(h).heap@ && b.heap.free() == final(h).memory
+            &&& b.heap.balanced()
             &&& b.heap.handle(table.value as int) && b.heap.words()[table.value as int]@.len() == run.log.len() <= 5
             &&& run.heap.len() > 0 && run.heap.last() == next.2.v.last().heaps.last()
             &&& final(h).heap@.take(table.value as int) == old(h).heap@
@@ -10181,6 +10183,7 @@ spec fn ordinary_line_gate_result(
     &&& b.slots == a.slots.update(5, run.line.end.slots[1]).update(6, table) && b.callers == a.callers
     &&& b.vm.stack.len() == 0 && b.vm.fuel == after.fuel
     &&& b.heap.words() == after.heap@ && b.heap.free() == after.memory && b.segment == *segment
+    &&& b.heap.balanced()
     &&& b.heap.handle(table.value as int) && expansion::sourced(segment, table)
     &&& length == run.log.len() <= 5 && length == handles && length == b.heap.words()[table.value as int]@.len()
     &&& after.heap@.take(table.value as int) == before.heap@
@@ -10323,6 +10326,7 @@ spec fn ordinary_nonempty_line_scan_result(
         let words = crate::front_guard::ordinary_row_call_setup_words(slots);
         let (arguments, rows_length) = actual.unwrap();
         &&& actual is Some && row is Some && j >= trace.0.len()
+        &&& b.heap.balanced()
         &&& parent.id == sites.parse && parent.slots == slots && parent.callers == a.callers
         &&& parent.vm.frame == (crate::control::ReplayFrame { pc: 30, ..a.vm.frame })
         &&& call.id == sites.parse && call.slots == slots
@@ -10809,6 +10813,7 @@ fn ordinary_first_row_operation_field(
         &&& field > scan.0.value && a.slots[4] == trace.0.last().slots[4]
         &&& final(h).stack@ == values(a.vm.stack) && a.vm.fuel == final(h).fuel
         &&& a.heap.words() == final(h).heap@ && a.heap.free() == final(h).memory
+        &&& a.heap.balanced()
         &&& a.segment == *final(segment) && final(segment).shaped()
         &&& ordinary_launch_names(trace.2, before.heap@) ==> {
             &&& ordinary_launch_names(path, final(h).heap@)
@@ -12052,6 +12057,7 @@ fn ordinary_row_call_length_model(
         &&& b == (ModeMachine { vm: b.vm, slots: child.slots.update(5, expansion::lit(length)), ..child })
         &&& b.vm.frame == (crate::control::ReplayFrame { pc: 3, ..child.vm.frame })
         &&& b.vm.stack.len() == 0 && b.vm.fuel == final(h).fuel
+        &&& b.heap == a.heap
         &&& b.heap.words() == final(h).heap@ && b.heap.free() == final(h).memory && b.segment == *segment
         &&& path.v[j+5].call(fs, path.v[j+6])
         &&& path.v[j+5].heaps == path.v[j].heaps && path.v[j+6].heaps == path.v[j].heaps
