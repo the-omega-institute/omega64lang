@@ -3540,15 +3540,17 @@ pub(super) fn ordinary_parse_empty_rows_read(
 
 // The generated message entry consumes slot 1 before slot 0 on this receiver.
 #[verifier::spinoff_prover]
-pub(super) fn ordinary_unknown_message_call_enter(
-    h: &mut H,
+pub(super) fn ordinary_message_call_enter(
+    h: &mut H, Ghost(pc): Ghost<int>,
     Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions)>,
 ) -> (out: ([u64; 2], Ghost<H>))
     requires ({
         let (fs, bytes, files, row, message, parent, child) = site;
-        &&& crate::front_guard::ordinary_unknown_message_call_site(fs, row, message)
+        &&& message < row < fs.len() && 0 <= pc && pc+1 < fs[row as int].code@.len()
+        &&& fs[row as int].code@[pc].kind == Kind::Call(message)
+        &&& fs[message as int].args == 2 && fs[message as int].slots == 2
         &&& procedure::valid_program(fs, PRIMITIVES@)
-        &&& parent.located(fs, bytes, row, files) && parent.at[24].live
+        &&& parent.located(fs, bytes, row, files) && parent.at[pc].live
         &&& child.located(fs, bytes, message, files)
     }),
         old(h).fault == 0 && old(h).stack@.len() == 2 && 2 <= old(h).fuel <= usize::MAX,
@@ -3560,14 +3562,14 @@ pub(super) fn ordinary_unknown_message_call_enter(
         &&& final(h).stack@.len() == 0 && final(h).fuel+1 == first@.fuel && final(h).fault == 0
         &&& old(h).env(final(h)) && final(h).heap == old(h).heap
         &&& render::entry_slots(site.0[site.4 as int], old(h).stack@, 2) == slots@
-        &&& site.5.at[25].live && site.6.at[0].live
+        &&& site.5.at[pc+1].live && site.6.at[0].live
     }),
 {
     proof {
         let (fs, bytes, files, row, message, parent, child) = site;
-        render::flow::follow(parent, fs, bytes, files, row, 24, 25);
-        render::flow::emitted(parent, fs, bytes, files, row, 24);
-        ordinary_guard_statement(parent, fs, bytes, files, row, 24);
+        render::flow::follow(parent, fs, bytes, files, row, pc, pc+1);
+        render::flow::emitted(parent, fs, bytes, files, row, pc);
+        ordinary_guard_statement(parent, fs, bytes, files, row, pc);
         let fuel = h.fuel as usize;
         render::entry_step(child, fs, bytes, files, message, h.stack@, fuel, 0);
         render::entry_step(child, fs, bytes, files, message, h.stack@, fuel, 1);
@@ -3582,6 +3584,56 @@ pub(super) fn ordinary_unknown_message_call_enter(
         assert(render::entry_slots(site.0[site.4 as int], old(h).stack@, 2) =~= slots@);
     }
     (slots, Ghost(first))
+}
+
+// Read the existing operand diagnostic and line before consuming both arguments.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_row_operand_message_enter(
+    h: &mut H, destination: u64, line: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions, Positions)>,
+) -> (out: ([u64; 2], Ghost<Seq<H>>))
+    requires ({
+        let (fs, bytes, files, row, message, parent, child) = site;
+        &&& crate::front_guard::ordinary_row_operand_message_site(fs, row, message)
+        &&& procedure::valid_program(fs, PRIMITIVES@)
+        &&& parent.located(fs, bytes, row, files) && parent.at[48].live
+        &&& child.located(fs, bytes, message, files)
+    }),
+        old(h).fault == 0 && old(h).stack@.len() == 0 && 4 <= old(h).fuel <= usize::MAX,
+    ensures ({
+        let (slots, states) = out;
+        let s = states@;
+        &&& slots@ == seq![destination, line] && s.len() == 3
+        &&& s[0].stack@ == seq![destination] && s[0].fuel+1 == old(h).fuel
+        &&& s[1].stack@ == slots@ && s[1].fuel+1 == s[0].fuel
+        &&& s[2].stack@ == seq![destination] && s[2].fuel+1 == s[1].fuel
+        &&& forall |i: int| 0 <= i < s.len() ==> ({
+            let snapshot = #[trigger] s[i];
+            old(h).env(&snapshot) && snapshot.heap == old(h).heap && snapshot.fault == 0
+        })
+        &&& final(h).stack@.len() == 0 && final(h).fuel+1 == s[2].fuel && final(h).fault == 0
+        &&& old(h).env(final(h)) && final(h).heap == old(h).heap
+        &&& render::entry_slots(site.0[site.4 as int], s[1].stack@, 2) == slots@
+        &&& site.5.at[51].live && site.6.at[0].live
+    }),
+{
+    proof {
+        let (fs, bytes, files, row, _, parent, _) = site;
+        assert(procedure::valid_function(fs, PRIMITIVES@, row as int));
+        render::flow::follow(parent, fs, bytes, files, row, 48, 49);
+        render::flow::emitted(parent, fs, bytes, files, row, 48);
+        ordinary_guard_statement(parent, fs, bytes, files, row, 48);
+        render::flow::follow(parent, fs, bytes, files, row, 49, 50);
+        render::flow::emitted(parent, fs, bytes, files, row, 49);
+        ordinary_guard_statement(parent, fs, bytes, files, row, 49);
+    }
+    h.p(destination);
+    let ghost first_push = *h;
+    h.p(line);
+    let ghost call = *h;
+    let (slots, Ghost(first_take)) = ordinary_message_call_enter(h, Ghost(50int), Ghost(site));
+    let ghost states = seq![first_push, call, first_take];
+    (slots, Ghost(states))
 }
 
 // Read the original two arguments without invoking the message function.

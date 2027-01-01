@@ -12328,6 +12328,85 @@ fn ordinary_row_operand_number_model(
     Ghost(next)
 }
 
+// Enter the existing message callee after Num has updated the original buffer.
+#[verifier::spinoff_prover]
+fn ordinary_row_operand_message_model(
+    h: &mut H, segment: &crate::scalar_closure::ReplaySegment, destination: u64, line: u64,
+    Ghost(fs): Ghost<Seq<procedure::Function>>, Ghost(bytes): Ghost<Seq<u8>>,
+    Ghost(files): Ghost<render::Output>, Ghost(parser): Ghost<crate::front_guard::Parser>, Ghost(p): Ghost<render::Positions>,
+    Ghost(trace): Ghost<OrdinaryLineTrace>,
+) -> (out: ([u64; 2], Ghost<(OrdinaryLineTrace, render::Positions)>))
+    requires crate::front_guard::parser_code(fs, bytes, parser), procedure::valid_program(fs, procedure::PRIMITIVES@),
+        crate::front_guard::ordinary_row_operand_number_site(fs, parser.row),
+        render::indexed(fs, bytes, files) && p.located(fs, bytes, parser.row, files) && p.at[48].live,
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0 && old(h).stack@.len() == 0,
+        4 <= old(h).fuel <= usize::MAX,
+        ({
+            let (w, o, path) = trace;
+            let a = w.last();
+            &&& 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len()
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, bytes, w, path)
+            &&& crate::front_guard::ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int)
+            &&& a.id == parser.row && a.vm.frame.pc == 48 && a.vm.frame.base == 0
+            &&& 1 <= a.vm.frame.depth <= 4 && a.vm.stack.len() == 0 && a.slots.len() == 24
+            &&& a.slots[12].value == destination && a.slots[4].value == line
+            &&& a.vm.fuel == old(h).fuel && a.segment == *segment
+            &&& a.heap.words() == old(h).heap@ && a.heap.free() == old(h).memory
+        }),
+    ensures old(h).env(final(h)) && final(h).heap == old(h).heap && final(h).fault == 0,
+        final(h).stack@.len() == 0 && final(h).fuel+4 == old(h).fuel,
+        ({
+            let (slots, receipt) = out;
+            let (next, q) = receipt@;
+            let (w, o, path) = next;
+            let i = trace.0.len()-1;
+            let a = trace.0.last();
+            let call = w[i+2];
+            let child = w.last();
+            &&& slots@ == seq![destination, line]
+            &&& ordinary_line_extends(trace, next) && w.len() == trace.0.len()+3
+            &&& w.len() == o.len()+1 && path.v.len() == w.len() && path.seg.len() == w.len()
+            &&& crate::front_guard::mode_zero_parse_prefix(fs, bytes, w, path)
+            &&& crate::front_guard::ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int)
+            &&& w[i+1].vm.frame.pc == 49 && w[i+1].vm.stack == seq![a.slots[12]]
+            &&& w[i+1].vm.fuel+1 == a.vm.fuel
+            &&& call == (ModeMachine { vm: call.vm, ..a })
+            &&& call.vm.frame == (crate::control::ReplayFrame { pc: 50, ..a.vm.frame })
+            &&& call.vm.stack == seq![a.slots[12], a.slots[4]] && call.vm.fuel+2 == a.vm.fuel
+            &&& child.id == parser.message && child.vm.frame.pc == 0 && child.vm.frame.base == 0
+            &&& child.vm.frame.depth == a.vm.frame.depth+1 && child.vm.stack.len() == 0
+            &&& child.slots == call.vm.stack && values(child.slots) == slots@
+            &&& child.vm.fuel == final(h).fuel && child.heap == a.heap && child.files == a.files
+            &&& child.segment == *segment && path.seg.last() == *segment
+            &&& path.v.last().heaps == trace.2.v.last().heaps && path.v[i+2].call(fs, path.v.last())
+            &&& child.callers == a.callers.push(crate::front_guard::Waiting {
+                id: parser.row, vm: call.vm, slots: a.slots,
+            })
+            &&& child.callers.last().vm.frame.pc+1 == 51
+            &&& fs[parser.row as int].code@[51].kind == procedure::Kind::Op(22)
+            &&& p.at[51].live && q.located(fs, bytes, parser.message, files) && q.at[0].live
+        }),
+{
+    let ghost (w, o, path) = trace;
+    let ghost a = w.last();
+    proof {
+        crate::front_guard::ordinary_row_operand_message_code(fs, bytes, parser);
+        crate::front_guard::ordinary_parse_path_heap(fs, bytes, w, path);
+        assert(render::has_positions(fs, bytes, files, parser.message));
+    }
+    let ghost q = choose |q: render::Positions| #[trigger] q.located(fs, bytes, parser.message, files);
+    let (slots, Ghost(states)) = binary::ordinary_row_operand_message_enter(
+        h, destination, line, Ghost((fs, bytes, files, parser.row, parser.message, p, q)));
+    proof {
+        assert(values(seq![a.slots[12], a.slots[4]]) =~= states[1].stack@);
+        assert(states[1].stack@ == slots@);
+    }
+    let ghost receipt = crate::front_guard::ordinary_row_operand_message_path(
+        fs, bytes, parser.row, parser.message, w, o, path, h.fuel as usize, slots@);
+    proof { assert(ordinary_line_extends(trace, receipt)); }
+    (slots, Ghost((receipt, q)))
+}
+
 #[verifier::spinoff_prover]
 fn ordinary_message_get_model(
     h: &mut H, segment: &crate::scalar_closure::ReplaySegment, destination: u64, line: u64,
@@ -13967,8 +14046,8 @@ fn ordinary_unknown_message_call_model(
         assert(render::has_positions(fs, compiler@, files, parser.message));
     }
     let ghost q = choose |q: render::Positions| #[trigger] q.located(fs, compiler@, parser.message, files);
-    let (slots, _) = binary::ordinary_unknown_message_call_enter(
-        h, Ghost((fs, compiler@, files, parser.row, parser.message, p, q)));
+    let (slots, _) = binary::ordinary_message_call_enter(
+        h, Ghost(24int), Ghost((fs, compiler@, files, parser.row, parser.message, p, q)));
     let ghost receipt = crate::front_guard::ordinary_unknown_message_call_path(
         fs, compiler@, parser.row, parser.message, w, o, path, h.fuel as usize, slots@);
     proof { assert(ordinary_line_extends(trace, receipt)); }
