@@ -14199,10 +14199,15 @@ pub(crate) proof fn ordinary_lookup_zero_return_code(fs: Seq<Function>, row: usi
             &&& c[49].kind == Kind::Finish && c[49].depth == 1
         }),
 {
-    ordinary_lookup_short_return_code(fs, row, lookup);
+    ordinary_lookup_hit_branch_code(fs, row, lookup);
     reveal(lookup_body);
+    reveal(operation_site);
     assert(lookup == called_at(fs, row, 17));
+    assert(crate::procedure::valid_function(fs, PRIMITIVES@, row as int));
+    let code = fs[lookup as int].code@;
+    assert(code[48].depth == 0 && code[49].kind == Kind::Finish);
     crate::procedure::next_depth(fs, PRIMITIVES@, lookup as int, 48, false, 0, 1);
+    assert(code[49].depth == 1);
 }
 
 // PC48 is also a target of the later name comparison. Require the actual
