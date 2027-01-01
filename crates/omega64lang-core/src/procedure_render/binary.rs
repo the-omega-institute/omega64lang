@@ -3933,6 +3933,45 @@ pub(super) fn ordinary_row_name_result_read(
     Ghost(stored)
 }
 
+// Take a callee's three parameters and retain the suspended caller's stack prefix.
+#[verifier::spinoff_prover]
+fn ordinary_three_call_takes(
+    h: &mut H,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, Positions)>,
+) -> (out: [u64; 3])
+    requires ({
+        let (fs, bytes, files, id, child) = site;
+        &&& id < fs.len() && fs[id as int].args == 3 && 3 <= fs[id as int].slots
+        &&& child.located(fs, bytes, id, files)
+    }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        3 <= old(h).stack@.len() && 3 <= old(h).fuel <= usize::MAX,
+    ensures out@ == old(h).stack@.skip(old(h).stack@.len()-3),
+        final(h).stack@ == old(h).stack@.take(old(h).stack@.len()-3),
+        final(h).fuel+3 == old(h).fuel && final(h).fault == 0,
+        old(h).env(final(h)) && final(h).heap == old(h).heap,
+        site.4.at[0].live,
+{
+    proof {
+        let (fs, bytes, files, id, child) = site;
+        let fuel = h.fuel as usize;
+        render::entry_step(child, fs, bytes, files, id, h.stack@, fuel, 0);
+        render::entry_step(child, fs, bytes, files, id, h.stack@, fuel, 1);
+        render::entry_step(child, fs, bytes, files, id, h.stack@, fuel, 2);
+    }
+    let last = h.take();
+    let middle = h.take();
+    let first = h.take();
+    let out = [first, middle, last];
+    proof {
+        let stack = old(h).stack@;
+        let base = stack.len()-3;
+        assert(h.stack@ =~= stack.take(base));
+        assert(out@ =~= stack.skip(base));
+    }
+    out
+}
+
 // Consume the arguments at the original lookup entry on the same receiver.
 #[verifier::spinoff_prover]
 pub(super) fn ordinary_operation_call_enter(
@@ -3958,19 +3997,14 @@ pub(super) fn ordinary_operation_call_enter(
         site.6.at[0].live,
 {
     proof {
-        let (fs, bytes, files, row, lookup, p, child) = site;
+        let (fs, bytes, files, row, _, p, _) = site;
         render::flow::emitted(p, fs, bytes, files, row, 17);
         ordinary_guard_statement(p, fs, bytes, files, row, 17);
-        let fuel = h.fuel as usize;
-        render::entry_step(child, fs, bytes, files, lookup, h.stack@, fuel, 0);
-        render::entry_step(child, fs, bytes, files, lookup, h.stack@, fuel, 1);
-        render::entry_step(child, fs, bytes, files, lookup, h.stack@, fuel, 2);
     }
-    let word = h.take();
-    let index = h.take();
-    let names = h.take();
-    let out = [names, index, word];
+    let ghost (fs, bytes, files, _, lookup, _, child) = site;
+    let out = ordinary_three_call_takes(h, Ghost((fs, bytes, files, lookup, child)));
     proof {
+        assert(old(h).stack@.skip(0) =~= old(h).stack@);
         assert(ext_equal(out@, old(h).stack@));
         assert(ext_equal(render::entry_slots(site.0[site.4 as int], old(h).stack@, 3),
             out@ + seq![0u64, 0u64, 0u64]));
