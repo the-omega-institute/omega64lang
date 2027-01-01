@@ -3704,6 +3704,60 @@ pub(super) fn ordinary_lookup_long_first_read(
     (first, Ghost(steps))
 }
 
+// Execute the two original arithmetic statements on the same word stack.
+#[verifier::spinoff_prover]
+pub(super) fn ordinary_lookup_slot_prefix_run(
+    h: &mut H, first: u64, length: u64,
+    Ghost(site): Ghost<(Seq<Function>, Seq<u8>, Output, usize, usize, Positions)>,
+) -> (out: Ghost<Seq<(Seq<u64>, u64)>>)
+    requires ({
+        let (fs, bytes, files, row, lookup, p) = site;
+        &&& lookup < row < fs.len() && 17 < fs[row as int].code@.len()
+        &&& fs[row as int].code@[17].kind == Kind::Call(lookup)
+        &&& crate::front_guard::lookup_body(fs, row) && procedure::valid_program(fs, PRIMITIVES@)
+        &&& p.located(fs, bytes, lookup, files) && p.at[13].live
+    }),
+        old(h).mode == 0 && old(h).table == 0 && old(h).fault == 0,
+        old(h).stack@ == seq![first] && old(h).fuel >= 10,
+    ensures ({
+        let steps = out@;
+        &&& steps.len() == 4
+        &&& steps[0].0 == seq![first, length] && steps[0].1+1 == old(h).fuel
+        &&& steps[1].0 == seq![first, length, 12u64] && steps[1].1+2 == old(h).fuel
+        &&& steps[2].0.len() == 2 && steps[2].0[0] == first && steps[2].1+6 == old(h).fuel
+        &&& crate::audit_rules::word_result(2, length, 12, steps[2].0[1])
+        &&& steps[3] == (final(h).stack@, final(h).fuel)
+        &&& steps[3].0.len() == 1 && steps[3].1+10 == old(h).fuel
+        &&& crate::audit_rules::word_result(0, first, steps[2].0[1], steps[3].0[0])
+        &&& final(h).fault == 0 && old(h).env(final(h)) && final(h).heap@ == old(h).heap@
+        &&& site.5.at[17].live
+    }),
+{
+    proof {
+        let (fs, bytes, files, row, lookup, p) = site;
+        crate::front_guard::ordinary_lookup_slot_prefix_code(fs, row, lookup);
+        render::flow::follow(p, fs, bytes, files, lookup, 13, 14);
+        render::flow::follow(p, fs, bytes, files, lookup, 14, 15);
+        render::flow::follow(p, fs, bytes, files, lookup, 15, 16);
+        render::flow::follow(p, fs, bytes, files, lookup, 16, 17);
+        assert forall |pc: int| 13 <= pc < 17 implies #[trigger] p.emit[pc] by {
+            assert(pc == 13 || pc == 14 || pc == 15 || pc == 16);
+            render::flow::emitted(p, fs, bytes, files, lookup, pc);
+            ordinary_guard_statement(p, fs, bytes, files, lookup, pc);
+        }
+    }
+    let _ = h.p(length);
+    let ghost loaded = (h.stack@, h.fuel);
+    let _ = h.p(12);
+    let ghost args = (h.stack@, h.fuel);
+    let _ = h.op(2);
+    let ghost product = (h.stack@, h.fuel);
+    proof { assert(args.0.take(1) =~= seq![first]); }
+    let _ = h.op(0);
+    let ghost steps = seq![loaded, args, product, (h.stack@, h.fuel)];
+    Ghost(steps)
+}
+
 // The four emitted statements update the cursor on the current receiver.
 // The closing brace has no H operation, including no tick.
 #[verifier::spinoff_prover]
