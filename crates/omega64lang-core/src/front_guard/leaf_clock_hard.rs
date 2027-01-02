@@ -10627,6 +10627,25 @@ proof fn ordinary_short_ones_forward_probe(fs: Seq<Function>, bytes: Seq<u8>, pa
     ordinary_short_ones_forward_probe_resume(fs,bytes,path,round,visit,root,original,next,finish,id,neg,used,probe)
 }
 
+/// The three earlier exits share the saved frame and need no probe certificate.
+#[verifier::spinoff_prover]
+proof fn ordinary_short_ones_forward_exit(fs: Seq<Function>, path: DrivePath,
+    round: TrialDispatch, visit: ShortTrialVisit, root: int, original: int, finish: int,
+    id: usize, neg: usize, used: usize, next: int, trace: SlotsOnesTrace)
+    requires visit.on_path(fs,path.v,root,finish,round), original < next == visit.back-1,
+        trace.code.at.len() > 501 && trace.code.at[331] == path.v[original],
+        trace.guard_steps(fs,id,neg), !trace.code.trial_start_taken(346),
+        trace.shifted_steps(round,fs,id,neg),
+        trace.scans_more() ==> trace.top_steps(round,fs,id,neg),
+        trace.scans_more() && !trace.direct() ==> trace.band_steps(round,fs,id,neg),
+        !trace.scans_more() || trace.direct() || !trace.band_more(),
+    ensures ordinary_short_ones_forward_out(fs,path,round,visit,original,id,neg,used,next,trace),
+{
+    reveal(SlotsOnesTrace::past_band);
+    reveal(SlotsOnesTrace::steps);
+    reveal(SlotsOnesTrace::remaining);
+}
+
 #[verifier::spinoff_prover]
 proof fn ordinary_short_ones_forward_band(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
     round: TrialDispatch, visit: ShortTrialVisit, root: int, original: int, first: int, finish: int,
@@ -10646,16 +10665,16 @@ proof fn ordinary_short_ones_forward_band(fs: Seq<Function>, bytes: Seq<u8>, pat
         ordinary_short_ones_forward_out(fs,path,round,visit,original,id,neg,used,next,trace)
     }),
 {
-    reveal(slots_ones_code);
-    reveal(SlotsOnesTrace::past_band);
+    assert(slots_band_code(fs,id,neg) && slots_probe_code(fs,id,neg)) by {
+        reveal(slots_ones_code);
+    }
     let (q644,band) = ordinary_short_ones_band(fs,bytes,path,round,visit,root,first,finish,id,neg,top);
     assert(ordinary_short_ones_kept_prefix(top.code,band.code,540));
     ordinary_short_ones_keep_guard(fs,id,neg,top,band);
     ordinary_short_ones_keep_shifted(fs,round,id,neg,top,band);
     ordinary_short_ones_keep_top(fs,round,id,neg,top,band);
     if !band.band_more() {
-        reveal(SlotsOnesTrace::steps);
-        reveal(SlotsOnesTrace::remaining);
+        ordinary_short_ones_forward_exit(fs,path,round,visit,root,original,finish,id,neg,used,q644,band);
         return (q644,band);
     }
     ordinary_short_ones_forward_probe(fs,bytes,path,round,visit,root,original,q644,finish,id,neg,used,band)
@@ -10685,8 +10704,7 @@ proof fn ordinary_short_ones_forward_top(fs: Seq<Function>, bytes: Seq<u8>, path
     ordinary_short_ones_keep_guard(fs,id,neg,shifted,top);
     ordinary_short_ones_keep_shifted(fs,round,id,neg,shifted,top);
     if top.direct() {
-        reveal(SlotsOnesTrace::steps);
-        reveal(SlotsOnesTrace::remaining);
+        ordinary_short_ones_forward_exit(fs,path,round,visit,root,original,finish,id,neg,used,q540,top);
         return (q540,top);
     }
     ordinary_short_ones_forward_band(fs,bytes,path,round,visit,root,original,q540,finish,id,neg,used,top)
@@ -10721,8 +10739,7 @@ pub(super) proof fn ordinary_short_ones_forward(fs: Seq<Function>, bytes: Seq<u8
     assert(ordinary_short_ones_kept_prefix(guard.code,shifted.code,392));
     ordinary_short_ones_keep_guard(fs,id,neg,guard,shifted);
     if !shifted.scans_more() {
-        reveal(SlotsOnesTrace::steps);
-        reveal(SlotsOnesTrace::remaining);
+        ordinary_short_ones_forward_exit(fs,path,round,visit,root,first,finish,id,neg,used,q501,shifted);
         return (q501,shifted);
     }
     ordinary_short_ones_forward_top(fs,bytes,path,round,visit,root,first,q501,finish,id,neg,used,shifted)
