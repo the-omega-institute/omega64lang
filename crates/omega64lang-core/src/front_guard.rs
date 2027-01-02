@@ -48491,6 +48491,66 @@ impl RowTrace {
         ensures i < last, string_local(fs,v[i].active.id,v[i],v[i+1]),
     { Self::ordinary_recover_local_edge(fs,bytes,v,i,last); }
 
+    // Keep the read and its two comparison operands in the same visit.
+    #[verifier::spinoff_prover]
+    proof fn parse_recover_line_operands(fs:Seq<Function>, bytes:Seq<u8>, v:Seq<RowPoint>,
+        i:int, last:int, s:Seq<u8>, eof:bool) -> (args:Seq<ReplayWord>)
+        requires vm_prefix(fs,bytes,v), 0 <= i <= last < v.len(),
+            matches!(v.index(last).active.kind(fs),Kind::Return | Kind::Finish), ({
+                let a = v[i].active;
+                &&& line_progress::line_code(fs,a.id) && a.vm.frame.pc == if eof {0usize} else {8}
+                &&& a.vm.frame.base == a.vm.stack.len() && a.slots.len() == 2
+                &&& v[i].heaps.len() > 0 && token_bytes(&v[i].heaps.last(),a.slots[0].value,s)
+                &&& if eof { a.slots[1].value <= s.len() } else { a.slots[1].value < s.len() }
+            }),
+        ensures i+4 < last, ({
+            let a = v[i];
+            let b = v[i+4];
+            let p = a.active.slots[1].value as int;
+            &&& b.active.id == a.active.id && b.callers == a.callers
+            &&& b.heaps.len() > 0 && b.heaps.last() == a.heaps.last()
+            &&& b.active.slots == a.active.slots
+            &&& b.active.vm.frame.base == a.active.vm.frame.base
+            &&& b.active.vm.frame.depth == a.active.vm.frame.depth
+            &&& b.active.vm.frame.pc == if eof {4usize} else {12}
+            &&& b.active.vm.fuel+(if eof {6int} else {7int}) == a.active.vm.fuel
+            &&& args.len() == 2 && b.active.vm.stack == a.active.vm.stack + args
+            &&& args[0].value == if eof {p as u64} else {s[p] as u64}
+            &&& args[1].value == if eof {s.len() as u64} else {10}
+        }),
+    {
+        let a = v[i];
+        let l = a.active.slots;
+        let h = a.heaps.last();
+        let x = a.active.vm.stack;
+        let p = l[1].value as int;
+        if eof {
+            Self::parse_recover_line_control(fs,bytes,v,i,last);
+            Self::parse_recover_line_local(fs,bytes,v,i+1,last);
+            Self::parse_recover_line_local(fs,bytes,v,i+2,last);
+            assert(i+3 < last);
+            Self::launch_vm_step(fs,bytes,v,i+3);
+            Self::parse_recover_line_value(fs,bytes,v[i+3],v[i+4],&h,13,seq![l[0]]);
+            assert(i+4 < last);
+            let args = seq![l[1],arg(s.len() as u64)];
+            assert(ext_equal(v[i+4].active.vm.stack,x + args));
+            args
+        } else {
+            Self::parse_recover_line_local(fs,bytes,v,i,last);
+            Self::parse_recover_line_local(fs,bytes,v,i+1,last);
+            assert(i+2 < last);
+            Self::launch_vm_step(fs,bytes,v,i+2);
+            Self::parse_recover_line_value(fs,bytes,v[i+2],v[i+3],&h,14,seq![l[0],l[1]]);
+            let word = v[i+3].active.vm.stack.last();
+            assert(word.value == s[p]);
+            Self::parse_recover_line_local(fs,bytes,v,i+3,last);
+            assert(i+4 < last);
+            let args = seq![word,arg(10)];
+            assert(ext_equal(v[i+4].active.vm.stack,x + args));
+            args
+        }
+    }
+
     #[verifier::spinoff_prover]
     proof fn parse_recover_line_test(fs:Seq<Function>, bytes:Seq<u8>, v:Seq<RowPoint>,
         i:int, last:int, s:Seq<u8>, eof:bool)
@@ -48517,36 +48577,11 @@ impl RowTrace {
             } else if s[p] == 10 {14usize} else {16}
         }),
     {
-        let a = v[i];
-        let l = a.active.slots;
-        let h = a.heaps.last();
-        let x = a.active.vm.stack;
-        let p = l[1].value as int;
-        if eof {
-            Self::parse_recover_line_control(fs,bytes,v,i,last);
-            Self::parse_recover_line_local(fs,bytes,v,i+1,last);
-            Self::parse_recover_line_local(fs,bytes,v,i+2,last);
-            assert(i+3 < last);
-            Self::launch_vm_step(fs,bytes,v,i+3);
-            Self::parse_recover_line_value(fs,bytes,v[i+3],v[i+4],&h,13,seq![l[0]]);
-            assert(v[i+4].active.vm.stack == x.push(l[1]).push(arg(s.len() as u64)));
-            assert(i+4 < last);
-            Self::launch_vm_step(fs,bytes,v,i+4);
-            Self::parse_recover_line_value(fs,bytes,v[i+4],v[i+5],&h,10,
-                seq![l[1],arg(s.len() as u64)]);
-        } else {
-            Self::parse_recover_line_local(fs,bytes,v,i,last);
-            Self::parse_recover_line_local(fs,bytes,v,i+1,last);
-            assert(i+2 < last);
-            Self::launch_vm_step(fs,bytes,v,i+2);
-            Self::parse_recover_line_value(fs,bytes,v[i+2],v[i+3],&h,14,seq![l[0],l[1]]);
-            let word = v[i+3].active.vm.stack.last();
-            assert(word.value == s[p]);
-            Self::parse_recover_line_local(fs,bytes,v,i+3,last);
-            assert(i+4 < last);
-            Self::launch_vm_step(fs,bytes,v,i+4);
-            Self::parse_recover_line_value(fs,bytes,v[i+4],v[i+5],&h,10,seq![word,arg(10)]);
-        }
+        let args = Self::parse_recover_line_operands(fs,bytes,v,i,last,s,eof);
+        let h = v[i].heaps.last();
+        let x = v[i].active.vm.stack;
+        Self::launch_vm_step(fs,bytes,v,i+4);
+        Self::parse_recover_line_value(fs,bytes,v[i+4],v[i+5],&h,10,args);
         Self::parse_recover_line_control(fs,bytes,v,i+5,last);
         assert(ext_equal(v[i+6].active.vm.stack,x));
     }
