@@ -4657,6 +4657,34 @@ proof fn body_select(fs: Seq<Function>, bytes: Seq<u8>, b: Plain, t: u64, i: u64
 }
 
 #[verifier::spinoff_prover]
+proof fn body_pair_arguments(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, t: u64, i: u64) -> (a: Plain)
+    requires body_scan_code(fs), p.id == 27, p.pc == 142, p.l.len() == 30, p.x == Words::Empty,
+        t == p.l[5], i == p.l[6],
+    ensures p.run(fs,bytes,3) == Turn::Go(a),
+        a == (Plain { pc: 145, paid: p.paid+3,
+            x: Words::Put(i,Box::new(Words::Put(t,Box::new(Words::Empty)))), ..p }),
+{
+    let a = Plain { pc: 145, paid: p.paid+3,
+        x: Words::Put(i,Box::new(Words::Put(t,Box::new(Words::Empty)))), ..p };
+    assert(p.run(fs,bytes,3) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,4); }
+    a
+}
+
+#[verifier::spinoff_prover]
+proof fn body_pair_advance(fs: Seq<Function>, bytes: Seq<u8>, d: Plain, pos: u64) -> (q: Plain)
+    requires body_scan_code(fs), d.id == 27, d.pc == 153, d.l.len() == 30, d.x == Words::Empty,
+        d.l[7] == pos, d.l[6] + 2 <= u64::MAX,
+    ensures d.run(fs,bytes,5) == Turn::Go(q),
+        q == (Plain { pc: 158, l: d.l.update(6,(d.l[6]+2) as u64), paid: d.paid+8,
+            x: Words::Put(pos,Box::new(Words::Empty)), ..d }),
+{
+    let q = Plain { pc: 158, l: d.l.update(6,(d.l[6]+2) as u64), paid: d.paid+8,
+        x: Words::Put(pos,Box::new(Words::Empty)), ..d };
+    assert(d.run(fs,bytes,5) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,6); }
+    q
+}
+
+#[verifier::spinoff_prover]
 proof fn body_pair(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, t: u64, i: u64) -> (q: Plain)
     requires body_scan_code(fs), native_token_code(fs), super::neg_code(fs,0),
         p.id == 27, p.pc == 142, p.depth == 4, p.l.len() == 30, p.x == Words::Empty,
@@ -4668,15 +4696,11 @@ proof fn body_pair(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, t: u64, i: u64) 
             x: Words::Put(pos,Box::new(Words::Empty)), paid: p.paid+49, ..p })
     }),
 {
-    let e = Words::Empty;
-    let a = Plain { pc: 145, paid: p.paid+3, x: Words::Put(i,Box::new(Words::Put(t,Box::new(e)))), ..p };
-    assert(p.run(fs,bytes,3) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,4); }
+    let a = body_pair_arguments(fs,bytes,p,t,i);
     let b = header_token(fs,bytes,a,t,i);
     let pos = p.h[t as int][i as int];
     let d = body_select(fs,bytes,b,t,i,pos);
-    let q = Plain { pc: 158, l: d.l.update(6,(i+2) as u64), paid: d.paid+8,
-        x: Words::Put(pos,Box::new(e)), ..d };
-    assert(d.run(fs,bytes,5) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,6); }
+    let q = body_pair_advance(fs,bytes,d,pos);
     b.chain(fs,bytes,7,d,5);
     a.chain(fs,bytes,15,b,12);
     p.chain(fs,bytes,3,a,27);
@@ -7838,21 +7862,14 @@ pub(super) open spec fn control_need(k: u64) -> u64 {
     if k == 0 || k == 4 || k == 6 { 1 } else { 0 }
 }
 
-/// The stack comparison precedes the nest check, even when both would fail.
 #[verifier::spinoff_prover]
-proof fn control_height(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+proof fn control_height_test(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (f: Plain)
     requires body_scan_code(fs), semi_code(fs,bytes), super::neg_code(fs,0),
         p.id == 27, p.pc == 211, p.depth == 4, p.l.len() == 30, p.x == Words::Empty,
         p.l[19] < 7,
-    ensures (if p.l[18] == control_need(p.l[19]) {
-        p.run(fs,bytes,25) == Turn::Go(q)
-            && q == (Plain { pc:235, paid:p.paid+48, l:p.l.update(18,0), ..p })
-    } else {
-        p.run(fs,bytes,25) == Turn::Fail(p.l[16],q)
-            && p.run(fs,bytes,24) == Turn::Go(before_control_fail(q))
-            && before_control_fail(q).turn(fs,bytes) == Turn::Fail(p.l[16],q)
-            && q == (Plain { pc:231, paid:p.paid+49, ..p })
-    }),
+    ensures p.run(fs,bytes,22) == Turn::Go(f),
+        f == (Plain { pc:229, paid:p.paid+45,
+            x:Words::Put(if p.l[18] == control_need(p.l[19]) { 0 } else { 1 },Box::new(Words::Empty)), ..p }),
 {
     let e = Words::Empty;
     let a = Plain { pc:215, paid:p.paid+7, ..p };
@@ -7873,6 +7890,32 @@ proof fn control_height(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plai
         reveal_with_fuel(top,2);
         reveal_with_fuel(Plain::run,6);
     }
+    d.chain(fs,bytes,5,f,0);
+    c.chain(fs,bytes,5,d,5);
+    b.chain(fs,bytes,4,c,10);
+    a.chain(fs,bytes,4,b,14);
+    p.chain(fs,bytes,4,a,18);
+    f
+}
+
+/// The stack comparison precedes the nest check, even when both would fail.
+#[verifier::spinoff_prover]
+proof fn control_height(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires body_scan_code(fs), semi_code(fs,bytes), super::neg_code(fs,0),
+        p.id == 27, p.pc == 211, p.depth == 4, p.l.len() == 30, p.x == Words::Empty,
+        p.l[19] < 7,
+    ensures (if p.l[18] == control_need(p.l[19]) {
+        p.run(fs,bytes,25) == Turn::Go(q)
+            && q == (Plain { pc:235, paid:p.paid+48, l:p.l.update(18,0), ..p })
+    } else {
+        p.run(fs,bytes,25) == Turn::Fail(p.l[16],q)
+            && p.run(fs,bytes,24) == Turn::Go(before_control_fail(q))
+            && before_control_fail(q).turn(fs,bytes) == Turn::Fail(p.l[16],q)
+            && q == (Plain { pc:231, paid:p.paid+49, ..p })
+    }),
+{
+    let f = control_height_test(fs,bytes,p);
+    let ok = p.l[18] == control_need(p.l[19]);
     let q;
     if ok {
         q = Plain { pc:235, paid:f.paid+3, l:p.l.update(18,0), ..p };
@@ -7882,18 +7925,10 @@ proof fn control_height(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plai
         assert(f.run(fs,bytes,2) == Turn::Go(before_control_fail(q))) by {
             reveal_with_fuel(Plain::run,3);
         }
-        d.chain(fs,bytes,5,f,2);
-        c.chain(fs,bytes,5,d,7);
-        b.chain(fs,bytes,4,c,12);
-        a.chain(fs,bytes,4,b,16);
-        p.chain(fs,bytes,4,a,20);
+        p.chain(fs,bytes,22,f,2);
         assert(f.run(fs,bytes,3) == Turn::Fail(p.l[16],q)) by { reveal_with_fuel(Plain::run,4); }
     }
-    d.chain(fs,bytes,5,f,3);
-    c.chain(fs,bytes,5,d,8);
-    b.chain(fs,bytes,4,c,13);
-    a.chain(fs,bytes,4,b,17);
-    p.chain(fs,bytes,4,a,21);
+    p.chain(fs,bytes,22,f,3);
     q
 }
 
@@ -15118,6 +15153,7 @@ pub(super) open spec fn mixed_sum(s: Seq<u8>, i: int, d: u64, m: int, ops: Seq<B
     }
 }
 
+#[verifier::spinoff_prover]
 proof fn mixed_tail(p: Plain, q: Plain, s: Seq<u8>, i: int, d: u64, m: int, ops: Seq<BodyStep>)
     requires walk_frame(p,s), walk_saved(p,q), mixed_plan(p,s,i,d,m,ops),
     ensures mixed_plan(q,s,i,d,m,ops),
@@ -15127,6 +15163,7 @@ proof fn mixed_tail(p: Plain, q: Plain, s: Seq<u8>, i: int, d: u64, m: int, ops:
     hide(mixed_valid);
     hide(walk_frame);
     hide(walk_saved);
+    reveal_with_fuel(mixed_plan, 1);
     if ops.len() != 0 {
         mixed_keep(p,q,s,i,d,ops[0]);
         mixed_tail(p,q,s,i+1,body_change(s,i,d,m,ops[0]).height,m,ops.drop_first());

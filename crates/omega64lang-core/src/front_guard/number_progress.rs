@@ -367,7 +367,36 @@ proof fn lookup_enter(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, x:
     a
 }
 
+/// Read the two ends and retain the partial sum underneath the last byte.
+#[verifier::spinoff_prover]
+proof fn lookup_slot_ends(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, a: Plain, s: Seq<u8>, v0: u64)
+    -> (c: Plain)
+    requires lookup_code(fs, bytes, w), looking(a, w, 10), held(a.h, a.l[2]),
+        a.h[a.l[2] as int] == cells(s), 2 <= s.len() <= u64::MAX, a.l[3] == s.len(),
+        exists |v2: u64| numeric(2, s.len() as u64, 12) == Some(v2)
+            && numeric(0, s[0] as u64, v2) == Some(v0),
+        numeric(1, s.len() as u64, 1) == Some((s.len() - 1) as u64),
+    ensures a.leads(fs, bytes, Turn::Go(c)),
+        c == (Plain { pc: 22, x: Words::Put(s.last() as u64,
+            Box::new(Words::Put(v0, Box::new(Words::Empty)))), paid: a.paid + 27, ..a }),
+{
+    hide(numeric);
+    let e = Words::Empty;
+    let n = s.len() as u64;
+    assert(cells(s).len() == s.len() && cells(s)[0] == s[0] as u64 && cells(s)[n - 1] == s.last() as u64);
+    let last = s.last() as u64;
+    let v2 = choose |v2: u64| numeric(2, s.len() as u64, 12) == Some(v2)
+        && numeric(0, s[0] as u64, v2) == Some(v0);
+    let b = Plain { pc: 17, x: Words::Put(v0, Box::new(e)), paid: a.paid + 16, ..a };
+    assert(a.run(fs, bytes, 7) == Turn::Go(b)) by { reveal_with_fuel(Plain::run, 8); }
+    let c = Plain { pc: 22, x: Words::Put(last, Box::new(b.x)), paid: b.paid + 11, ..b };
+    assert(b.run(fs, bytes, 5) == Turn::Go(c)) by { reveal_with_fuel(Plain::run, 6); }
+    a.follow(fs, bytes, b, Turn::Go(c));
+    c
+}
+
 /// Slot of a name from its ends and its length.
+#[verifier::spinoff_prover]
 proof fn lookup_slot(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, a: Plain, s: Seq<u8>) -> (d: Plain)
     requires lookup_code(fs, bytes, w), looking(a, w, 10), held(a.h, a.l[2]),
         a.h[a.l[2] as int] == cells(s), 2 <= s.len() <= u64::MAX, a.l[3] == s.len(),
@@ -376,15 +405,8 @@ proof fn lookup_slot(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, a: Plain, s: 
 {
     hide(numeric);
     let e = Words::Empty;
-    let n = s.len() as u64;
-    assert(cells(s).len() == s.len() && cells(s)[0] == s[0] as u64 && cells(s)[n - 1] == s.last() as u64);
-    let last = s.last() as u64;
     let (v2, v0, v1) = slot_steps(s);
-    let b = Plain { pc: 17, x: Words::Put(v0, Box::new(e)), paid: a.paid + 16, ..a };
-    assert(a.run(fs, bytes, 7) == Turn::Go(b)) by { reveal_with_fuel(Plain::run, 8); }
-    let c = Plain { pc: 22, x: Words::Put(last, Box::new(b.x)), paid: b.paid + 11, ..b };
-    assert(b.run(fs, bytes, 5) == Turn::Go(c)) by { reveal_with_fuel(Plain::run, 6); }
-    a.follow(fs, bytes, b, Turn::Go(c));
+    let c = lookup_slot_ends(fs, bytes, w, a, s, v0);
     let d = Plain { pc: 28, x: e, l: a.l.update(4, front_slot(s)), paid: c.paid + 15, ..c };
     assert(c.run(fs, bytes, 6) == Turn::Go(d)) by { reveal_with_fuel(Plain::run, 7); }
     a.follow(fs, bytes, c, Turn::Go(d));
