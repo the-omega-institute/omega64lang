@@ -9612,21 +9612,23 @@ proof fn assign_height(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain
 
 /// The index on the left is the lookup result. The temporary on the
 /// right is numbered by the already decremented stack height.
+pub(super) open spec fn assign_prefix(j: u64, t: u64) -> Seq<u64> {
+    seq![114u64]+cells(decimal(j))+seq![61u64,115]+cells(decimal(t))
+}
+
 pub(super) open spec fn assign_text(j: u64, t: u64) -> Seq<u64> {
-    seq![114u64]+cells(decimal(j))+seq![61u64,115]+cells(decimal(t))+seq![59u64,10]
+    assign_prefix(j,t)+seq![59u64,10]
 }
 
 #[verifier::spinoff_prover]
-proof fn assign_emit(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
-    requires assign_emit_code(fs,bytes), nt_helpers(fs), p.id == 27, p.pc == 421,
+proof fn assign_emit_prefix(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (f: Plain)
+    requires assign_emit_code(fs,bytes), p.id == 27, p.pc == 421,
         p.depth == 4, p.x == Words::Empty, p.l.len() == 30, p.l[1] == 41,
         p.l[18] < 128, 41 < p.h.len() < u64::MAX,
-    ensures p.run(fs,bytes,47) == Turn::Go(q),
-        q == (Plain { pc:142,
-            h:p.h.push(seq![59u64]).update(41,p.h[41]+assign_text(p.l[20],p.l[18])),
-            used:p.used+6+decimal(p.l[20]).len()+decimal(p.l[18]).len(), paid:p.paid+61, ..p }),
+    ensures p.run(fs,bytes,22) == Turn::Go(f),
+        f == (Plain { pc:450, h:p.h.update(41,p.h[41]+assign_prefix(p.l[20],p.l[18])),
+            used:p.used+3+decimal(p.l[20]).len()+decimal(p.l[18]).len(), paid:p.paid+32, ..p }),
 {
-    hide(nt_helpers);
     let t = p.l[18];
     let j = p.l[20];
     let a = Plain { pc:424, h:p.h.update(41,p.h[41].push(114)),
@@ -9644,17 +9646,35 @@ proof fn assign_emit(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
     let e = emit_read_s(fs,bytes,d,t);
     let f = Plain { pc:450, x:Words::Empty, paid:e.paid+2, ..e };
     assert(e.run(fs,bytes,2) == Turn::Go(f)) by { reveal_with_fuel(Plain::run,3); }
+    assert(ext_equal(f.h[41],p.h[41]+assign_prefix(j,t)));
+    assert(ext_equal(f.h,p.h.update(41,f.h[41])));
+    d.chain(fs,bytes,9,e,2);
+    c.chain(fs,bytes,2,d,11);
+    b.chain(fs,bytes,3,c,13);
+    a.chain(fs,bytes,3,b,16);
+    p.chain(fs,bytes,3,a,19);
+    f
+}
+
+#[verifier::spinoff_prover]
+proof fn assign_emit(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires assign_emit_code(fs,bytes), nt_helpers(fs), p.id == 27, p.pc == 421,
+        p.depth == 4, p.x == Words::Empty, p.l.len() == 30, p.l[1] == 41,
+        p.l[18] < 128, 41 < p.h.len() < u64::MAX,
+    ensures p.run(fs,bytes,47) == Turn::Go(q),
+        q == (Plain { pc:142,
+            h:p.h.push(seq![59u64]).update(41,p.h[41]+assign_text(p.l[20],p.l[18])),
+            used:p.used+6+decimal(p.l[20]).len()+decimal(p.l[18]).len(), paid:p.paid+61, ..p }),
+{
+    let t = p.l[18];
+    let j = p.l[20];
+    let f = assign_emit_prefix(fs,bytes,p);
     let g = emit_read_line(fs,bytes,f);
     let q = emit_read_loop(fs,bytes,g);
     assert(ext_equal(q.h,p.h.push(seq![59u64]).update(41,q.h[41])));
     assert(ext_equal(q.h[41],p.h[41]+assign_text(j,t)));
     f.chain(fs,bytes,17,g,8);
-    e.chain(fs,bytes,2,f,25);
-    d.chain(fs,bytes,9,e,27);
-    c.chain(fs,bytes,2,d,36);
-    b.chain(fs,bytes,3,c,38);
-    a.chain(fs,bytes,3,b,41);
-    p.chain(fs,bytes,3,a,44);
+    p.chain(fs,bytes,22,f,25);
     q
 }
 }
