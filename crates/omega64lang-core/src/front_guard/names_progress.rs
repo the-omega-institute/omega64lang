@@ -9612,12 +9612,12 @@ proof fn assign_height(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain
 
 /// The index on the left is the lookup result. The temporary on the
 /// right is numbered by the already decremented stack height.
-pub(super) open spec fn assign_prefix(j: u64, t: u64) -> Seq<u64> {
+spec fn assign_prefix(j: u64, t: u64) -> Seq<u64> {
     seq![114u64]+cells(decimal(j))+seq![61u64,115]+cells(decimal(t))
 }
 
 pub(super) open spec fn assign_text(j: u64, t: u64) -> Seq<u64> {
-    assign_prefix(j,t)+seq![59u64,10]
+    seq![114u64]+cells(decimal(j))+seq![61u64,115]+cells(decimal(t))+seq![59u64,10]
 }
 
 #[verifier::spinoff_prover]
