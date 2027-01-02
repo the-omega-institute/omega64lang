@@ -789,12 +789,142 @@ pub proof fn covered_step(kind: Kind, bytes: Seq<u8>, r: &ReplayHeap, r2: &Repla
 
 #[cfg(verus_keep_ghost)]
 verus! {
+/// The native ordinary entry already has these six buffers. Give those
+/// same words their initial proof counters.
+pub(crate) proof fn ordinary_entry_heap(buffers: Vec<Vec<u64>>, free: usize) -> (h: ModeHeap)
+    requires buffers@.len() == 6,
+        buffers@[0]@.len() == 0 && buffers@[3]@.len() == 0
+            && buffers@[4]@.len() == 0 && buffers@[5]@.len() == 0,
+        free + 8 * (buffers@[1]@.len() + buffers@[2]@.len()) == 256_000_000,
+    ensures h.kind() == 0 && h.valid() && h.balanced(),
+        h.words() == buffers@ && h.free() == free,
+        h.active() == buffers@[1]@.len() + buffers@[2]@.len() <= 32_000_000,
+{
+    byte_units();
+    let n = buffers@[1]@.len() + buffers@[2]@.len();
+    assert(cell_sum(buffers@, 6) == n) by { reveal_with_fuel(cell_sum, 7); }
+    assert(held(0, buffers@, 6) == 8 * n) by { reveal_with_fuel(held, 7); }
+    assert forall |k: int, i: int| 0 <= k < 6 && streamed(0, k) && 0 <= i < buffers@[k]@.len()
+        implies #[trigger] buffers@[k]@[i] <= 255 by {
+        assert(k == 4 || k == 5);
+    }
+    ModeHeap { mode: 0, buffers, left: free, live: n as usize, peak: n as usize }
+}
+
 impl ModeHeap {
     pub closed spec fn store(&self) -> Vec<Vec<u64>> { self.buffers }
+
+    // Reconstruct counters for the ordinary receiver's completed allocation.
+    proof fn ordinary_open_words(&self, buffers: Vec<Vec<u64>>, free: usize,
+        cells: Seq<u64>) -> (next: ModeHeap)
+        requires self.valid(), self.balanced(), self.kind() == 0, 6 <= self.size() <= HANDLE_LIMIT,
+            self.active() + cells.len() <= 32_000_000,
+            free + 8 * cells.len() == self.free(), buffers@.len() == self.size() + 1,
+            buffers@[self.size() as int]@ == cells,
+            forall |i: int| 0 <= i < self.size() ==> #[trigger] buffers@[i] == self.words()[i],
+        ensures next.valid(), next.balanced(), next.kind() == 0,
+            next.words() == buffers@ && next.free() == free,
+            self.opened(&next, cells) && self.paid(&next, self.size() as int, cells.len() as int),
+    {
+        byte_units();
+        let live = (self.active() + cells.len()) as usize;
+        let peak = if live > self.high() { live } else { self.high() };
+        let next = ModeHeap { mode: 0, buffers, left: free, live, peak };
+        assert(self.opened(&next, cells));
+        assert(self.paid(&next, self.size() as int, cells.len() as int));
+        self.preserve_open(&next, cells);
+        next
+    }
+
+    // The source range is the one consumed by the native receiver.
+    pub(crate) proof fn ordinary_slice_heap(&self, buffers: Vec<Vec<u64>>, free: usize,
+        src: usize, start: u64, count: u64) -> (next: ModeHeap)
+        requires self.valid(), self.balanced(), self.kind() == 0, 6 <= self.size() <= HANDLE_LIMIT,
+            self.handle(src as int), start + count <= self.words()[src as int]@.len(),
+            self.active() + count <= 32_000_000,
+            free + 8 * count == self.free(), buffers@.len() == self.size() + 1,
+            buffers@[self.size() as int]@ == self.words()[src as int]@.subrange(start as int, start + count),
+            forall |i: int| 0 <= i < self.size() ==> #[trigger] buffers@[i] == self.words()[i],
+        ensures next.valid(), next.balanced(), next.kind() == 0,
+            next.words() == buffers@ && next.free() == free,
+            next.active() == self.active() + count,
+            self.slice_effect(&next, src as int, start, count, Ok(self.size() as usize)),
+    {
+        byte_units();
+        let cells = self.words()[src as int]@.subrange(start as int, start + count);
+        let next = self.ordinary_open_words(buffers, free, cells);
+        assert(cells.take(count as int) =~= cells);
+        assert(self.stopped(self.size() as int, cells, count as int, Ok(())));
+        assert(self.slice_effect(&next, src as int, start, count, Ok(self.size() as usize)));
+        next
+    }
+
+    // Only the proof counters are reconstructed. The new words are the
+    // receiver's own allocation, after the successful literal write.
+    pub(crate) proof fn ordinary_text_heap(&self, buffers: Vec<Vec<u64>>, free: usize,
+        bytes: Seq<u8>) -> (next: ModeHeap)
+        requires self.valid(), self.balanced(), self.kind() == 0, 6 <= self.size() <= HANDLE_LIMIT,
+            self.active() + bytes.len() <= 32_000_000,
+            free + 8 * bytes.len() == self.free(), buffers@.len() == self.size() + 1,
+            buffers@[self.size() as int]@ == Seq::new(bytes.len(), |i: int| bytes[i] as u64),
+            forall |i: int| 0 <= i < self.size() ==> #[trigger] buffers@[i] == self.words()[i],
+        ensures next.valid(), next.balanced(), next.kind() == 0,
+            next.words() == buffers@ && next.free() == free,
+            next.active() == self.active() + bytes.len(),
+            self.text_effect(&next, bytes, Ok(self.size() as usize)),
+    {
+        let cells = Seq::new(bytes.len(), |i: int| bytes[i] as u64);
+        self.ordinary_open_words(buffers, free, cells)
+    }
 
     pub proof fn stored(&self)
         ensures self.store()@ == self.words(),
     {}
+
+    // Reconstruct the counters from the receiver after a successful append.
+    pub(crate) proof fn ordinary_append_heap(&self, buffers: Vec<Vec<u64>>,
+        free: usize, destination: int, cells: Seq<u64>) -> (next: ModeHeap)
+        requires self.valid(), self.balanced(), self.kind() == 0, self.handle(destination),
+            !streamed(self.kind(), destination),
+            self.active() + cells.len() <= 32_000_000,
+            buffers@.len() == self.size(), free + 8*cells.len() == self.free(),
+            buffers@[destination]@ == self.words()[destination]@ + cells,
+            forall |i: int| 0 <= i < self.size() && i != destination ==> #[trigger] buffers@[i] == self.words()[i],
+        ensures next.valid(), next.balanced(), next.kind() == 0,
+            next.words() == buffers@ && next.free() == free,
+            next.active() == self.active() + cells.len(),
+            self.appended(&next, destination, cells, Ok(())),
+    {
+        byte_units();
+        let live = (self.active() + cells.len()) as usize;
+        let peak = if live > self.high() { live } else { self.high() };
+        let next = ModeHeap { mode: 0, buffers, left: free, live, peak };
+        let n = cells.len() as int;
+        assert(self.stopped(destination, cells, n, Ok(())));
+        assert(self.paid(&next, destination, n));
+        assert(cells.take(n) =~= cells);
+        assert(self.edited(&next, destination, self.words()[destination]@ + cells.take(n)));
+        assert(self.appended(&next, destination, cells, Ok(())));
+        self.preserve_append(&next, destination, cells, Ok(()));
+        next
+    }
+
+    pub(crate) proof fn ordinary_word_append_heap(&self, buffers: Vec<Vec<u64>>,
+        free: usize, destination: int, word: u64) -> (next: ModeHeap)
+        requires self.valid(), self.balanced(), self.kind() == 0, self.handle(destination),
+            !streamed(self.kind(), destination),
+            self.active() + 1 <= 32_000_000,
+            buffers@.len() == self.size(), free + 8 == self.free(),
+            buffers@[destination]@ == self.words()[destination]@.push(word),
+            forall |i: int| 0 <= i < self.size() && i != destination ==> #[trigger] buffers@[i] == self.words()[i],
+        ensures next.valid(), next.balanced(), next.kind() == 0,
+            next.words() == buffers@ && next.free() == free,
+            next.active() == self.active() + 1,
+            self.appended(&next, destination, seq![word], Ok(())),
+    {
+        assert(self.words()[destination]@ + seq![word] =~= self.words()[destination]@.push(word));
+        self.ordinary_append_heap(buffers, free, destination, seq![word])
+    }
 
     // A new buffer lies above both streams.
     proof fn preserve_open(&self, next: &Self, cells: Seq<u64>)

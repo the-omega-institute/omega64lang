@@ -490,7 +490,7 @@ impl ReplayHeap {
 #[cfg_attr(verus_keep_ghost, verus_spec(
     ensures final(out)@ == old(out)@ + Seq::new(bytes@.len(), |i: int| bytes@[i] as u64),
 ))]
-fn append_bytes(out: &mut Vec<u64>, bytes: &[u8]) {
+pub(crate) fn append_bytes(out: &mut Vec<u64>, bytes: &[u8]) {
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i <= bytes.len(),

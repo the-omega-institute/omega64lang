@@ -777,6 +777,7 @@ pub open spec fn lookup_agrees(index: Seq<u8>, table: Seq<Seq<u8>>, word: Seq<u8
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok ==> index.len() == 64 && names.len() == 33 &&
         catalogue_index(index@,catalogue(names@)) &&
+        (forall |slot: int| 0 <= slot < 64 ==> (#[trigger] index@[slot] as u64).wrapping_sub(48) <= 33) &&
         forall |word: Seq<u8>| #[trigger] lookup_agrees(index@, catalogue(names@), word),
 ))]
 pub fn check_operation_index(index: &[u8], names: &[&[u8]]) -> bool {

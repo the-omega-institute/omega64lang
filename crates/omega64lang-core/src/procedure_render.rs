@@ -1,6 +1,8 @@
 //! Canonical user functions and v2 node records consumed by the self audit.
 //! Ghost prefixes retain the PC of an omitted statement as well as live lines.
+use alloc::string::String;
 use alloc::vec::Vec;
+use crate::audit_rules::{RuntimeMark, scan_runtime_markers};
 use crate::business_render::{append, write_decimal};
 use crate::control::Reach;
 use crate::procedure::{Function, Kind};
@@ -10,13 +12,17 @@ use crate::{business_render::decimal, procedure::Instruction};
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::assert_seqs_equal;
+#[cfg(verus_keep_ghost)]
+use vstd::utf8::encode_utf8;
 
 pub mod flow;
 pub mod statement;
 #[cfg(verus_keep_ghost)]
-mod binary;
-#[cfg(verus_keep_ghost)]
 mod buffers;
+#[cfg(verus_keep_ghost)]
+pub use buffers::{HStateProjection, erased_step, erased_file_step, erased_prefix, erased_root, audited_erasure, saved_replay_erasure};
+#[cfg(verus_keep_ghost)]
+use buffers::{prove_audited_erasure, prove_saved_replay_erasure};
 
 pub const USER_FUNCTIONS: &[u8; 22] = b"// o64 user functions\n";
 
@@ -267,6 +273,23 @@ pub open spec fn has_positions(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
 
 pub open spec fn indexed(fs: Seq<Function>, bytes: Seq<u8>, files: Output) -> bool {
     forall |id: usize| id < fs.len() ==> #[trigger] has_positions(fs, bytes, files, id)
+}
+
+// Index the function named by the actual generated main on the same split
+// accepted by the runtime checker.
+#[verifier::spinoff_prover]
+proof fn indexed_root(fs: Seq<Function>, bytes: Seq<u8>, files: Output, id: usize)
+    requires id + 1 == fs.len() <= usize::MAX, indexed(fs, bytes, files),
+        encoded(fs, bytes, files.rust, files.nodes),
+    ensures has_positions(fs, bytes, files, id),
+        files.rust.skip(files.rust.len() - entry(fs.len()).len())
+            == b"fn main(){run(f"@ + decimal(id as u64) + b");}\n"@,
+{
+    assert(has_positions(fs, bytes, files, id));
+    let part = choose |out: Output| #[trigger] functions(fs, bytes, fs.len(), out)
+        && files.rust == out.rust + entry(fs.len()) && files.nodes == out.nodes;
+    assert(files.rust.len() - entry(fs.len()).len() == part.rust.len());
+    assert_seqs_equal!(files.rust.skip(part.rust.len() as int), entry(fs.len()));
 }
 
 proof fn index_files(fs: Seq<Function>, bytes: Seq<u8>, files: Output)
@@ -821,6 +844,33 @@ proof fn entry_done_proof(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
             else { assert((args+zeros)[j] == 0u64); }
         });
     }
+}
+
+// The ordinary main-to-render call uses the indexed callee's four takes.
+#[verifier::spinoff_prover]
+pub(crate) proof fn indexed_ordinary_main_call(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    v: Seq<RowPoint>, main: usize, render: usize)
+    requires indexed(fs, bytes, files), crate::front_guard::vm_prefix(fs, bytes, v),
+        116 < v.len(), v[0].active.id == main, v[115].active.id == main,
+        main < fs.len(), 22 < fs[main as int].code@.len(),
+        v[115].active.vm.frame.pc == 22 && v[115].active.kind(fs) == Kind::Call(render),
+        render < fs.len(), fs[render as int].args == 4,
+        values(v[115].active.vm.stack) == seq![1u64, 6u64, 7u64, 41u64],
+    ensures entry_done(fs, bytes, files, v[115], v[116]),
+        values(v[116].active.slots).take(4) == seq![1u64, 6u64, 7u64, 41u64],
+        v[116].callers == v[115].callers.push(v[115].active),
+{
+    let q = v[115];
+    let r = v[116];
+    assert(q.vm_step(fs, bytes, r));
+    flow::prove_action(fs, bytes, q, r);
+    entry_done_proof(fs, bytes, files, q, r);
+    let slots = values(r.active.slots);
+    let args = values(q.active.vm.stack);
+    assert_seqs_equal!(slots.take(4), args, i => {
+        assert(slots[i] == entry_slots(fs[render as int], args, 4)[i]);
+        assert(slots[i] == args[i]);
+    });
 }
 
 /// Frame rejection precedes every take. Exhaustion stops exactly at k=fuel
@@ -2089,14 +2139,15 @@ proof fn bootstrap_stopped(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
 /// Consume the very witness returned by drive_failed. The active frame
 /// in a nested instruction error differs from the restored root frame.
 pub open spec fn failed_outcome(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
-    start: ReplayStart, end: ReplayStart, budget: usize, fault: DriveFault) -> bool {
+    start: ReplayStart, end: ReplayStart, budget: usize, fault: DriveFault, before: Option<usize>) -> bool {
     let state = Stopped { stack: end.stack@, fuel: end.fuel, heap: end.heap,
         segment: end.segment, files: end.files.view() };
     match fault {
-        DriveFault::Finish(f) => exists |p: DrivePath|
+        DriveFault::Finish(f) => before.is_none() && exists |p: DrivePath|
             #[trigger] root_outcome(fs, bytes, files, p, end, Err(f))
             && p.start == start && p.budget == budget,
         _ => exists |p: DrivePath| #[trigger] p.failed(fs, bytes, state, fault)
+            && before == Some(p.v.last().active.vm.fuel)
             && p.start == start && p.budget == budget
             && projected(fs, bytes, files, p)
             && instruction_stop(fs, bytes, files, p, state, fault),
@@ -2105,10 +2156,10 @@ pub open spec fn failed_outcome(fs: Seq<Function>, bytes: Seq<u8>, files: Output
 
 #[verifier::spinoff_prover]
 proof fn prove_failed_outcome(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
-    start: ReplayStart, end: ReplayStart, budget: usize, fault: DriveFault)
+    start: ReplayStart, end: ReplayStart, budget: usize, fault: DriveFault, before: Option<usize>)
     requires indexed(fs, bytes, files),
-        crate::front_guard::drive_failed(&start, &end, fs, bytes, budget, fault),
-    ensures failed_outcome(fs, bytes, files, start, end, budget, fault),
+        crate::front_guard::drive_failed_at(&start, &end, fs, bytes, budget, fault, before),
+    ensures failed_outcome(fs, bytes, files, start, end, budget, fault, before),
 {
     let state = Stopped { stack: end.stack@, fuel: end.fuel, heap: end.heap,
         segment: end.segment, files: end.files.view() };
@@ -2128,7 +2179,8 @@ proof fn prove_failed_outcome(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
         prove_root_outcome(fs, bytes, files, p, end, Err(f));
     } else {
         let p = choose |p: DrivePath| #[trigger] p.failed(fs, bytes, state, fault)
-            && p.start == start && p.budget == budget;
+            && p.start == start && p.budget == budget
+            && before == Some(p.v.last().active.vm.fuel);
         project(fs, bytes, files, p);
         stopped_instruction(fs, bytes, files, p, state, fault);
     }
@@ -2149,12 +2201,35 @@ pub enum AuditError {
     Marker,
     Binding(BindingFault),
     Start(StartFault),
-    Drive(DriveFault, crate::buffer_rules::ReplayHeap, usize),
+    Drive(DriveFault, crate::buffer_rules::ReplayHeap, usize, Option<usize>),
     Files(crate::procedure::ReplayOutputs),
 }
 
 #[cfg(verus_keep_ghost)]
 verus! {
+pub enum SavedDiscrepancy {
+    RustMissing,
+    RustBytes,
+    NodesMissing,
+    NodesBytes,
+}
+
+/// The first discrepancy in the order used by the file audit.
+pub open spec fn first_saved_discrepancy(saved: crate::procedure::ReplayFiles,
+    rust: Seq<u8>, nodes: Seq<u8>) -> Option<SavedDiscrepancy> {
+    if saved.rust.is_none() {
+        Some(SavedDiscrepancy::RustMissing)
+    } else if saved.rust != Some(rust) {
+        Some(SavedDiscrepancy::RustBytes)
+    } else if saved.nodes.is_none() {
+        Some(SavedDiscrepancy::NodesMissing)
+    } else if saved.nodes != Some(nodes) {
+        Some(SavedDiscrepancy::NodesBytes)
+    } else {
+        None
+    }
+}
+
 /// Projection applies to the actual prefix in drive_failed, including the
 /// last fetched instruction. A failed attempt does not append an edge.
 pub open spec fn rejected(fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, split: usize,
@@ -2178,12 +2253,12 @@ pub open spec fn rejected(fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, spli
                 && budget < 3
                 && bytes.len() <= crate::buffer_rules::MEMORY_BYTES / crate::buffer_rules::WORD_BYTES,
         },
-        AuditError::Drive(fault, heap, number) => {
+        AuditError::Drive(fault, heap, number, before) => {
             &&& bound
             &&& exists |start: ReplayStart, end: ReplayStart|
-                #[trigger] crate::front_guard::drive_failed(&start, &end, fs, bytes, budget, fault)
+                #[trigger] crate::front_guard::drive_failed_at(&start, &end, fs, bytes, budget, fault, before)
                 && start.initial(fs, bytes, budget) && end.heap == heap && end.segment.number() == number
-                && failed_outcome(fs, bytes, files, start, end, budget, fault)
+                && failed_outcome(fs, bytes, files, start, end, budget, fault, before)
             &&& forall |path: DrivePath| #[trigger] record_run(fs, bytes, path.v, path.seg)
                 ==> projected(fs, bytes, files, path)
             &&& forall |path: DrivePath, end: Stopped| #[trigger] path.failed(fs, bytes, end, fault)
@@ -2197,6 +2272,33 @@ pub open spec fn rejected(fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, spli
                 && path.budget == budget && root_outcome(fs, bytes, files, path, end, Ok(seal))
                 && end.files == saved
         },
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+#[verifier::spinoff_prover]
+proof fn project_failed_audit(fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>,
+    split: usize, nodes: Seq<u8>, budget: usize, start: ReplayStart, end: ReplayStart,
+    fault: DriveFault, before: Option<usize>)
+    requires split <= rust.len(),
+        encoded(fs, bytes, rust.skip(split as int), nodes),
+        indexed(fs, bytes, Output { rust: rust.skip(split as int), nodes }),
+        start.initial(fs, bytes, budget),
+        crate::front_guard::drive_failed_at(&start, &end, fs, bytes, budget, fault, before),
+    ensures rejected(fs, bytes, rust, split, nodes, budget,
+        AuditError::Drive(fault, end.heap, end.segment.number(), before)),
+{
+    let files = Output { rust: rust.skip(split as int), nodes };
+    prove_failed_outcome(fs, bytes, files, start, end, budget, fault, before);
+    assert forall |path: DrivePath| #[trigger] record_run(fs, bytes, path.v, path.seg)
+        implies projected(fs, bytes, files, path) by {
+        project(fs, bytes, files, path);
+    }
+    assert forall |path: DrivePath, state: Stopped| #[trigger] path.failed(fs, bytes, state, fault)
+        implies instruction_stop(fs, bytes, files, path, state, fault) by {
+        stopped_instruction(fs, bytes, files, path, state, fault);
     }
 }
 }
@@ -2226,24 +2328,14 @@ pub fn audit<O: ReplayObserver>(fs: &[Function], bytes: &[u8], limit: usize, rus
     };
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost start = root; }
-    let seal = match crate::front_guard::drive_replay(fs, bytes, budget, &mut root, observe) {
+    let seal = match crate::front_guard::drive_replay_with_fault_fuel(fs, bytes, budget, &mut root, observe) {
         Ok(s) => s,
-        Err(e) => {
+        Err((e, before)) => {
             #[cfg(verus_keep_ghost)]
             proof! {
-                let files = Output { rust: user@, nodes: nodes@ };
-                assert forall |path: DrivePath| #[trigger] record_run(fs@, bytes@, path.v, path.seg)
-                    implies projected(fs@, bytes@, files, path) by {
-                    project(fs@, bytes@, files, path);
-                }
-                assert(crate::front_guard::drive_failed(&start, &root, fs@, bytes@, budget, e));
-                prove_failed_outcome(fs@, bytes@, files, start, root, budget, e);
-                assert forall |path: DrivePath, end: Stopped| #[trigger] path.failed(fs@, bytes@, end, e)
-                    implies instruction_stop(fs@, bytes@, files, path, end, e) by {
-                    stopped_instruction(fs@, bytes@, files, path, end, e);
-                }
+                project_failed_audit(fs@, bytes@, rust@, split, nodes@, budget, start, root, e, before);
             }
-            return Err(AuditError::Drive(e, root.heap, root.segment.ordinal()));
+            return Err(AuditError::Drive(e, root.heap, root.segment.ordinal(), before));
         },
     };
     #[cfg(verus_keep_ghost)]
@@ -2256,5 +2348,862 @@ pub fn audit<O: ReplayObserver>(fs: &[Function], bytes: &[u8], limit: usize, rus
     if first_difference(r, rust).is_some() { return Err(AuditError::Files(root.files)); }
     let Some(ref n) = root.files.nodes else { return Err(AuditError::Files(root.files)); };
     if first_difference(n, nodes).is_some() { return Err(AuditError::Files(root.files)); }
+    Ok((root, seal))
+}
+
+pub enum RuntimeAuditError<E> {
+    Core(AuditError),
+    Runtime(E),
+    Run(RuntimeRun, usize),
+}
+
+/// The run bytes produced after checking the earlier runtime sections.
+pub struct RuntimeRun {
+    pub line: usize,
+    pub start: usize,
+    pub bytes: Vec<u8>,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Bind the compared methods, publication and launch to the same prefix
+/// which will subsequently be compared with the returned run.
+pub open spec fn prepared_runtime_sections(
+    prefix: Seq<u8>, run: RuntimeRun, marks: Seq<crate::audit_rules::RuntimeMark>,
+    methods: Seq<String>, publication: Seq<u8>, launch: Seq<u8>,
+) -> bool {
+    let publish_start = crate::audit_rules::runtime_method_boundary(prefix, marks, 14);
+    let launch_start = publish_start + publication.len();
+    &&& crate::audit_rules::checked_marks(prefix, marks)
+    &&& marks.len() == 19 && methods.len() == 14
+    &&& forall |i: int| 0 <= i < 14 ==>
+        #[trigger] crate::audit_rules::runtime_method_matched(prefix, marks, methods, i)
+    &&& 0 <= publish_start <= launch_start <= run.start <= prefix.len()
+    &&& prefix.subrange(publish_start, launch_start) == publication
+    &&& prefix.subrange(launch_start, run.start as int) == launch
+}
+
+/// Connect the selected section bytes to the host projections that supplied them.
+#[verifier::prophetic]
+pub open spec fn runtime_prepared<'a, E, A, P>(
+    prefix: Seq<u8>, run: RuntimeRun, approve: A, project: P,
+) -> bool
+where
+    A: FnOnce(&'a [u8], (usize, usize), &[RuntimeMark]) -> Result<[String; 14], E>,
+    P: FnOnce() -> Result<(String, String), E>,
+{
+    exists |input: &'a [u8], reference: (usize, usize), marks: &[RuntimeMark],
+            methods: [String; 14], startup: (String, String)|
+        #[trigger] approve.ensures((input, reference, marks), Ok(methods))
+        && #[trigger] project.ensures((), Ok(startup))
+        && input@ == prefix
+        && prepared_runtime_sections(prefix, run, marks@, methods@,
+            encode_utf8(startup.0@), encode_utf8(startup.1@))
+        && crate::audit_rules::native_entry_projected(encode_utf8(startup.1@), run.bytes@)
+}
+
+/// Identify the original constructor projection on the startup sections
+/// compared in this prefix.
+#[verifier::prophetic]
+#[verifier::opaque]
+pub open spec fn runtime_constructor_projected<E, P, F>(
+    prefix: Seq<u8>, run: RuntimeRun, project: P, make_run: F,
+) -> bool
+where
+    P: FnOnce() -> Result<(String, String), E>,
+    F: FnOnce(usize, &str, &str) -> Result<(usize, Vec<u8>), E>,
+{
+    exists |marks: Seq<RuntimeMark>, startup: (String, String), publication: &str, launch: &str| {
+        let publish_start = crate::audit_rules::runtime_method_boundary(prefix, marks, 14);
+        let launch_start = publish_start + encode_utf8(publication@).len();
+        &&& crate::audit_rules::checked_marks(prefix, marks) && marks.len() == 19
+        &&& #[trigger] project.ensures((), Ok(startup))
+        &&& publication@ == startup.0@ && launch@ == startup.1@
+        &&& 0 <= publish_start <= launch_start <= run.start <= prefix.len()
+        &&& prefix.subrange(publish_start, launch_start) == encode_utf8(publication@)
+        &&& prefix.subrange(launch_start, run.start as int) == encode_utf8(launch@)
+        &&& #[trigger] make_run.ensures((marks[18].line, publication, launch), Ok((run.line, run.bytes)))
+    }
+}
+
+// Use the renderer's first live instruction interval rather than a
+// second spelling of the generated Op27 line.
+pub open spec fn native_first_op27_source(
+    fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, split: usize, nodes: Seq<u8>, id: usize,
+) -> bool {
+    let files = Output { rust: rust.skip(split as int), nodes };
+    let f = fs[id as int];
+    &&& id < fs.len() && split <= rust.len()
+    &&& exists |p: Positions| {
+        &&& #[trigger] p.located(fs, bytes, id, files)
+        &&& f.args == 0 && f.code@.len() > 0 && f.code@[0].kind == Kind::Op(27) ==> {
+            let head = split as int + p.before.rust.len();
+            let pc0 = split as int + p.at[0].out.rust.len();
+            let pc1 = split as int + p.at[1].out.rust.len();
+            &&& split <= head < pc0 < pc1 <= rust.len()
+            &&& p.at[0].live && p.emit[0]
+            &&& rust.subrange(head, pc0) == header(id, f)
+            &&& rust.subrange(pc0, pc1) == statement::rust_line(f.code@[0], bytes, true)
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn prove_native_first_op27_source(
+    fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, split: usize, nodes: Seq<u8>, id: usize,
+)
+    requires id < fs.len(), split <= rust.len(),
+        has_positions(fs, bytes, Output { rust: rust.skip(split as int), nodes }, id),
+    ensures native_first_op27_source(fs, bytes, rust, split, nodes, id),
+{
+    let files = Output { rust: rust.skip(split as int), nodes };
+    let p = choose |p: Positions| #[trigger] p.located(fs, bytes, id, files);
+    let f = fs[id as int];
+    if f.args == 0 && f.code@.len() > 0 && f.code@[0].kind == Kind::Op(27) {
+        let first = p.at[0];
+        let next = p.at[1];
+        let head = p.before.rust.len() as int;
+        let pc0 = first.out.rust.len() as int;
+        let pc1 = next.out.rust.len() as int;
+        let op = f.code@[0];
+        assert(pops(0, 0) == Seq::<u8>::empty());
+        assert(first.out.rust == p.before.rust + header(id, f));
+        assert(first.live);
+        assert(interval(first, op, bytes, p.emit[0], next, files));
+        assert(flow::step(first.blocks, first.live, op.kind, next.blocks, p.emit[0], next.live));
+        assert(p.emit[0]);
+        let text = statement::rust_line(op, bytes, true);
+        assert(next.out.rust == first.out.rust + text);
+        assert(header(id, f).len() > 0 && text.len() > 0);
+        assert(0 <= head < pc0 < pc1 <= files.rust.len());
+        assert(files.rust.subrange(head, pc0) == header(id, f));
+        assert(files.rust.subrange(pc0, pc1) == text);
+        assert_seqs_equal!(rust.subrange(split + head, split + pc0), files.rust.subrange(head, pc0));
+        assert_seqs_equal!(rust.subrange(split + pc0, split + pc1), files.rust.subrange(pc0, pc1));
+    }
+    assert(native_first_op27_source(fs, bytes, rust, split, nodes, id));
+}
+
+/// The original run projection, its two call lines in the audited Rust
+/// artifact, and the indexed root named by that artifact's main.
+#[verifier::prophetic]
+#[verifier::opaque]
+pub open spec fn audited_native_entry<'a, E, A, P>(
+    fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, split: usize, nodes: Seq<u8>,
+    id: usize, run: RuntimeRun, approve: A, project: P,
+) -> bool
+where
+    A: FnOnce(&'a [u8], (usize, usize), &[RuntimeMark]) -> Result<[String; 14], E>,
+    P: FnOnce() -> Result<(String, String), E>,
+{
+    use crate::audit_rules::{native_entry_shape, runtime_method_boundary, ENTRY_CALL, LAUNCH_CALL};
+    use vstd::string::StringSliceAdditionalSpecFns;
+
+    let prefix = rust.take(split as int);
+    let files = Output { rust: rust.skip(split as int), nodes };
+    let main = entry((id + 1) as nat);
+    &&& run.start <= split <= rust.len()
+    &&& rust.subrange(run.start as int, split as int) == run.bytes@
+    &&& id + 1 == fs.len() && native_first_op27_source(fs, bytes, rust, split, nodes, id)
+    &&& main.len() <= files.rust.len() && rust.skip(rust.len() - main.len()) == main
+    &&& exists |input: &'a [u8], reference: (usize, usize), marks: &[RuntimeMark],
+        methods: [String; 14], startup: (String, String), calls: (usize, usize)| {
+        let publication = encode_utf8(startup.0@);
+        let launch = encode_utf8(startup.1@);
+        let begin = runtime_method_boundary(prefix, marks@, 14) + publication.len();
+        let entry_at = begin + calls.0;
+        let launch_at = run.start + calls.1;
+        let entry_line = ENTRY_CALL.spec_bytes();
+        let launch_line = LAUNCH_CALL.spec_bytes();
+        &&& #[trigger] approve.ensures((input, reference, marks), Ok(methods))
+        &&& #[trigger] project.ensures((), Ok(startup))
+        &&& input@ == prefix
+        &&& prepared_runtime_sections(prefix, run, marks@, methods@, publication, launch)
+        &&& 0 <= begin <= run.start
+        &&& rust.subrange(begin, run.start as int) == launch
+        &&& #[trigger] native_entry_shape(encode_utf8(startup.1@), run.bytes@, calls.0 as int, calls.1 as int)
+        &&& rust.subrange(entry_at, entry_at + entry_line.len()) == entry_line
+        &&& rust.subrange(launch_at, launch_at + launch_line.len()) == launch_line
+    }
+}
+
+// Lift the exact bytes of a section's checked line to the artifact.
+proof fn native_entry_line_in_artifact(rust: Seq<u8>, begin: int, end: int, line: Seq<u8>, at: int)
+    requires 0 <= begin <= end <= rust.len(),
+        crate::audit_rules::runtime_line_at(rust.subrange(begin, end), line, at),
+    ensures rust.subrange(begin + at, begin + at + line.len()) == line,
+{
+    let section = rust.subrange(begin, end);
+    assert(rust.subrange(begin + at, begin + at + line.len()) =~= section.subrange(at, at + line.len()));
+}
+
+#[verifier::spinoff_prover]
+proof fn native_entry_indexed_tail(
+    fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, split: usize, nodes: Seq<u8>,
+    budget: usize, root: ReplayStart, seal: Option<Seal>,
+)
+    requires fs.len() <= usize::MAX, audited(fs, bytes, rust, split, nodes, budget, root, seal),
+    ensures ({
+        let main = entry((root.id + 1) as nat);
+        &&& root.id + 1 == fs.len()
+        &&& has_positions(fs, bytes, Output { rust: rust.skip(split as int), nodes }, root.id)
+        &&& main.len() <= rust.len() - split
+        &&& rust.skip(rust.len() - main.len()) == main
+    }),
+{
+    let files = Output { rust: rust.skip(split as int), nodes };
+    let path = choose |path: DrivePath| #[trigger] drive_delivered(path, &root, fs, bytes, seal)
+        && path.budget == budget && root_outcome(fs, bytes, files, path, root, Ok(seal));
+    assert(path.start.initial(fs, bytes, path.budget) && path.start.id == root.id);
+    indexed_root(fs, bytes, files, root.id);
+    let main = entry(fs.len());
+    let part = choose |p: Output| #[trigger] functions(fs, bytes, fs.len(), p)
+        && files.rust == p.rust + main && files.nodes == p.nodes;
+    assert(files.rust.len() == part.rust.len() + main.len());
+    assert(main.len() <= files.rust.len());
+    assert(files.rust.skip(files.rust.len() - main.len()) =~= rust.skip(rust.len() - main.len()));
+}
+
+#[verifier::spinoff_prover]
+proof fn prove_audited_native_entry<'a, E, A, P>(
+    fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, split: usize, nodes: Seq<u8>,
+    budget: usize, root: ReplayStart, seal: Option<Seal>, run: RuntimeRun, approve: A, project: P,
+)
+where
+    A: FnOnce(&'a [u8], (usize, usize), &[RuntimeMark]) -> Result<[String; 14], E>,
+    P: FnOnce() -> Result<(String, String), E>,
+    requires fs.len() <= usize::MAX, audited(fs, bytes, rust, split, nodes, budget, root, seal),
+        runtime_prepared(rust.take(split as int), run, approve, project), run.start <= split,
+        rust.subrange(run.start as int, split as int) == run.bytes@,
+    ensures audited_native_entry(fs, bytes, rust, split, nodes, root.id, run, approve, project),
+{
+    use crate::audit_rules::{native_entry_projected, native_entry_shape, runtime_method_boundary, ENTRY_CALL, LAUNCH_CALL};
+    use vstd::string::StringSliceAdditionalSpecFns;
+
+    native_entry_indexed_tail(fs, bytes, rust, split, nodes, budget, root, seal);
+    prove_native_first_op27_source(fs, bytes, rust, split, nodes, root.id);
+    let prefix = rust.take(split as int);
+    let (input, reference, marks, methods, startup) = choose |
+        input: &'a [u8], reference: (usize, usize), marks: &[RuntimeMark],
+        methods: [String; 14], startup: (String, String)|
+        #[trigger] approve.ensures((input, reference, marks), Ok(methods))
+        && #[trigger] project.ensures((), Ok(startup))
+        && input@ == prefix
+        && prepared_runtime_sections(prefix, run, marks@, methods@,
+            encode_utf8(startup.0@), encode_utf8(startup.1@))
+        && native_entry_projected(encode_utf8(startup.1@), run.bytes@);
+    let publication = encode_utf8(startup.0@);
+    let launch = encode_utf8(startup.1@);
+    let begin = runtime_method_boundary(prefix, marks@, 14) + publication.len();
+    let calls = choose |pair: (usize, usize)| #[trigger]
+        native_entry_shape(launch, run.bytes@, pair.0 as int, pair.1 as int);
+    assert(rust.subrange(begin, run.start as int) =~= prefix.subrange(begin, run.start as int));
+    native_entry_line_in_artifact(rust, begin, run.start as int, ENTRY_CALL.spec_bytes(), calls.0 as int);
+    native_entry_line_in_artifact(rust, run.start as int, split as int, LAUNCH_CALL.spec_bytes(), calls.1 as int);
+    reveal(audited_native_entry);
+    assert(audited_native_entry(fs, bytes, rust, split, nodes, root.id, run, approve, project));
+}
+
+
+#[verifier::spinoff_prover]
+proof fn audited_native_entry_witness<'a, E, A, P>(
+    fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, split: usize, nodes: Seq<u8>,
+    budget: usize, root: ReplayStart, seal: Option<Seal>, run: RuntimeRun, approve: A, project: P,
+)
+where
+    A: FnOnce(&'a [u8], (usize, usize), &[RuntimeMark]) -> Result<[String; 14], E>,
+    P: FnOnce() -> Result<(String, String), E>,
+    requires fs.len() <= usize::MAX, audited(fs, bytes, rust, split, nodes, budget, root, seal),
+        runtime_prepared(rust.take(split as int), run, approve, project),
+        run.start <= split && rust.subrange(run.start as int, split as int) == run.bytes@,
+    ensures audited_native_entry(fs, bytes, rust, split, nodes, root.id, run, approve, project),
+        audited_native_load_sites(rust, split, run, approve, project),
+{
+    prove_audited_native_entry(fs, bytes, rust, split, nodes, budget, root, seal, run, approve, project);
+    prove_audited_native_load_sites(fs, bytes, rust, split, nodes, root.id, run, approve, project);
+}
+
+
+// The scalar fields are copied by the constructor projection. Require
+// their actual initialization as well as the already checked run shape.
+pub open spec fn ordinary_native_run_bytes() -> Seq<u8> {
+    crate::business_runtime::projected_run_bytes(crate::business_runtime::ordinary_constructor_body())
+}
+
+pub open spec fn ordinary_native_initial() -> HStateProjection {
+    HStateProjection {
+        mode: 0, table: 0, fault: 0, fuel: 0, memory: 0, budget: 0,
+        heap: seq![Seq::<u64>::empty()], stack: Seq::empty(),
+        files: crate::procedure::ReplayFiles { rust: None, nodes: None },
+        bytes: (Seq::empty(), Seq::empty()), pending: Seq::empty(), name: Seq::empty(),
+    }
+}
+
+pub open spec fn native_read_projection(
+    before: HStateProjection, dst: int, bytes: Seq<u8>,
+) -> HStateProjection {
+    HStateProjection {
+        heap: before.heap.update(dst, before.heap[dst] + Seq::new(bytes.len(), |i: int| bytes[i] as u64)),
+        memory: (before.memory as int - 8 * bytes.len()) as u64,
+        ..before
+    }
+}
+
+pub open spec fn native_read_appended(
+    before: HStateProjection, after: HStateProjection, dst: int, bytes: Seq<u8>,
+) -> bool {
+    &&& before.fault == 0 && bytes.len() <= 524288
+    &&& 0 < dst < before.heap.len() && 8 * bytes.len() <= before.memory
+    &&& after == native_read_projection(before, dst, bytes)
+}
+
+pub open spec fn ordinary_native_source_open() -> HStateProjection {
+    HStateProjection {
+        fuel: 499_999_997, memory: 256_000_000, budget: 50_331_648,
+        heap: seq![Seq::<u64>::empty(), Seq::<u64>::empty()],
+        ..ordinary_native_initial()
+    }
+}
+
+pub open spec fn ordinary_native_ready_after_reads(table_after: HStateProjection) -> HStateProjection {
+    let empty = Seq::<u64>::empty();
+    HStateProjection { heap: table_after.heap.push(empty).push(empty).push(empty), ..table_after }
+}
+
+// The two successful reads preserve the borrow. The source gets the
+// fresh handle 1. The next fresh handle is also the table's destination;
+// only after both reads return does launch make the three empty handles.
+#[verifier::opaque]
+pub open spec fn ordinary_native_load_states(source: Seq<u8>, table: Seq<u8>)
+    -> (HStateProjection, HStateProjection, HStateProjection, HStateProjection)
+{
+    let empty = Seq::<u64>::empty();
+    let read_source = native_read_projection(ordinary_native_source_open(), 1, source);
+    let opening_table = HStateProjection { heap: read_source.heap.push(empty), ..read_source };
+    let read_table = native_read_projection(opening_table, 2, table);
+    (ordinary_native_initial(), read_source, read_table, ordinary_native_ready_after_reads(read_table))
+}
+
+// This is the state effect of the already selected mode-zero branch on
+// two successful bounded Read returns. Compiler source bytes are absent
+// from the state effect.
+#[verifier::spinoff_prover]
+pub proof fn ordinary_native_load_state_effect(source: Seq<u8>, table: Seq<u8>)
+    requires source.len() <= 524288, table.len() <= 524288,
+    ensures ({
+        let (init, first, second, entry) = ordinary_native_load_states(source, table);
+        let empty = Seq::<u64>::empty();
+        let source_words = Seq::new(source.len(), |i: int| source[i] as u64);
+        let table_words = Seq::new(table.len(), |i: int| table[i] as u64);
+        &&& init == ordinary_native_initial()
+        &&& first == (HStateProjection {
+            fuel: 499_999_997, budget: 50_331_648, heap: seq![empty, source_words],
+            memory: (256_000_000 - 8 * source.len()) as u64, ..init
+        })
+        &&& second == (HStateProjection {
+            heap: first.heap.push(table_words),
+            memory: (256_000_000 - 8 * (source.len() + table.len())) as u64, ..first
+        })
+        &&& entry == (HStateProjection { heap: second.heap.push(empty).push(empty).push(empty), ..second })
+        &&& entry.heap == seq![empty, source_words, table_words, empty, empty, empty]
+        &&& 8 * source.len() <= 256_000_000 && 8 * table.len() <= first.memory
+    }),
+{
+    reveal(ordinary_native_load_states);
+    let (init, first, second, entry) = ordinary_native_load_states(source, table);
+    let empty = Seq::<u64>::empty();
+    let source_words = Seq::new(source.len(), |i: int| source[i] as u64);
+    let table_words = Seq::new(table.len(), |i: int| table[i] as u64);
+    assert(first.heap =~= seq![empty, source_words]);
+    assert(second.heap =~= first.heap.push(table_words));
+    assert(entry.heap =~= seq![empty, source_words, table_words, empty, empty, empty]);
+}
+
+/// The startup code slices approved by the original production audit.
+#[verifier::prophetic]
+#[verifier::opaque]
+pub open spec fn audited_native_load_sites<'a, E, A, P>(
+    rust: Seq<u8>, split: usize, run: RuntimeRun, approve: A, project: P,
+) -> bool
+where
+    A: FnOnce(&'a [u8], (usize, usize), &[RuntimeMark]) -> Result<[String; 14], E>,
+    P: FnOnce() -> Result<(String, String), E>,
+{
+    let prefix = rust.take(split as int);
+    exists |input: &'a [u8], reference: (usize, usize), marks: &[RuntimeMark],
+            methods: [String; 14], startup: (String, String), ranges: Seq<(int, int)>, parts: Seq<Seq<u8>>| {
+            &&& #[trigger] approve.ensures((input, reference, marks), Ok(methods))
+            &&& #[trigger] project.ensures((), Ok(startup))
+            &&& input@ == prefix
+            &&& prepared_runtime_sections(prefix, run, marks@, methods@,
+                encode_utf8(startup.0@), encode_utf8(startup.1@))
+            &&& crate::audit_rules::native_entry_projected(encode_utf8(startup.1@), run.bytes@)
+            &&& ranges.len() == 7 && parts.len() == 7
+            &&& #[trigger] ranges[6] == (run.start as int, split as int)
+            &&& parts[6] == run.bytes@
+            &&& ranges[5].1 == run.start
+            &&& (forall |i: int| 0 <= i < 7 ==> ({
+                let (begin, end) = #[trigger] ranges[i];
+                0 <= begin <= end <= split && rust.subrange(begin, end) == parts[i]
+            }))
+            &&& (forall |i: int| 0 <= i < 5 ==> ({
+                let (begin, end) = #[trigger] ranges[i];
+                &&& begin == crate::audit_rules::runtime_method_boundary(prefix, marks@, i+1)
+                &&& end == crate::audit_rules::runtime_method_boundary(prefix, marks@, i+2)
+                &&& parts[i] == encode_utf8(methods[i+1]@)
+            }))
+            &&& ranges[5].0 == crate::audit_rules::runtime_method_boundary(prefix, marks@, 14)
+                + encode_utf8(startup.0@).len()
+            &&& #[trigger] parts[5] == encode_utf8(startup.1@)
+        }
+}
+
+// Keep the five methods through read_into and both call bodies in the artifact that was
+// checked. This proof does not run the constructor or a reader.
+#[verifier::spinoff_prover]
+proof fn prove_audited_native_load_sites<'a, E, A, P>(
+    fs: Seq<Function>, compiler: Seq<u8>, rust: Seq<u8>, split: usize, nodes: Seq<u8>,
+    id: usize, run: RuntimeRun, approve: A, project: P,
+)
+where
+    A: FnOnce(&'a [u8], (usize, usize), &[RuntimeMark]) -> Result<[String; 14], E>,
+    P: FnOnce() -> Result<(String, String), E>,
+    requires audited_native_entry(fs, compiler, rust, split, nodes, id, run, approve, project),
+    ensures audited_native_load_sites(rust, split, run, approve, project),
+{
+    use crate::audit_rules::{native_entry_shape, runtime_method_boundary, runtime_method_matched};
+    use vstd::string::StringSliceAdditionalSpecFns;
+
+    reveal(audited_native_entry);
+    let prefix = rust.take(split as int);
+    let (input, reference, marks, methods, startup, calls) = choose |
+        input: &'a [u8], reference: (usize, usize), marks: &[RuntimeMark],
+        methods: [String; 14], startup: (String, String), calls: (usize, usize)| {
+        let publication = encode_utf8(startup.0@);
+        let launch = encode_utf8(startup.1@);
+        let begin = runtime_method_boundary(prefix, marks@, 14) + publication.len();
+        let entry_at = begin + calls.0;
+        let launch_at = run.start + calls.1;
+        let entry_line = crate::audit_rules::ENTRY_CALL.spec_bytes();
+        let launch_line = crate::audit_rules::LAUNCH_CALL.spec_bytes();
+        &&& #[trigger] approve.ensures((input, reference, marks), Ok(methods))
+        &&& #[trigger] project.ensures((), Ok(startup))
+        &&& input@ == prefix
+        &&& prepared_runtime_sections(prefix, run, marks@, methods@, publication, launch)
+        &&& 0 <= begin <= run.start && rust.subrange(begin, run.start as int) == launch
+        &&& #[trigger] native_entry_shape(encode_utf8(startup.1@), run.bytes@, calls.0 as int, calls.1 as int)
+        &&& rust.subrange(entry_at, entry_at + entry_line.len()) == entry_line
+        &&& rust.subrange(launch_at, launch_at + launch_line.len()) == launch_line
+    };
+    let launch = runtime_method_boundary(prefix, marks@, 14) + encode_utf8(startup.0@).len();
+    let ranges = Seq::new(7, |i: int| {
+        if i < 5 {
+            (runtime_method_boundary(prefix, marks@, i+1), runtime_method_boundary(prefix, marks@, i+2))
+        } else if i == 5 { (launch, run.start as int) }
+        else { (run.start as int, split as int) }
+    });
+    let parts = Seq::new(7, |i: int| if i < 5 { encode_utf8(methods[i+1]@) }
+        else if i == 5 { encode_utf8(startup.1@) } else { run.bytes@ });
+    assert forall |i: int| 0 <= i < 7 implies ({
+        let (begin, end) = #[trigger] ranges[i];
+        0 <= begin <= end <= split && rust.subrange(begin, end) == parts[i]
+    }) by {
+        if i < 5 {
+            assert(runtime_method_matched(prefix, marks@, methods@, i+1));
+            let (begin, end) = ranges[i];
+            assert(rust.subrange(begin, end) =~= prefix.subrange(begin, end));
+        }
+    }
+    assert(ranges[5] == (launch, run.start as int) && ranges[6] == (run.start as int, split as int));
+    assert(parts[5] == encode_utf8(startup.1@) && parts[6] == run.bytes@);
+    assert(crate::audit_rules::native_entry_projected(encode_utf8(startup.1@), run.bytes@));
+    reveal(audited_native_load_sites);
+    assert(audited_native_load_sites(rust, split, run, approve, project));
+}
+
+// Couple the fixed constructor to the successful ordinary load
+// calculation. Invoking the checked sections on one borrow remains
+// the host step.
+#[verifier::spinoff_prover]
+pub proof fn audited_ordinary_native_load<'a, E, A, P>(
+    fs: Seq<Function>, compiler: Seq<u8>, rust: Seq<u8>, split: usize, nodes: Seq<u8>,
+    id: usize, run: RuntimeRun, approve: A, project: P, source: Seq<u8>, table: Seq<u8>,
+)
+where
+    A: FnOnce(&'a [u8], (usize, usize), &[RuntimeMark]) -> Result<[String; 14], E>,
+    P: FnOnce() -> Result<(String, String), E>,
+    requires audited_native_entry(fs, compiler, rust, split, nodes, id, run, approve, project),
+        run.bytes@ == ordinary_native_run_bytes(),
+        source.len() <= 524288, table.len() <= 524288,
+    ensures audited_native_load_sites(rust, split, run, approve, project), ({
+        let (init, first, second, entry) = ordinary_native_load_states(source, table);
+        let source_words = Seq::new(source.len(), |i: int| source[i] as u64);
+        let table_words = Seq::new(table.len(), |i: int| table[i] as u64);
+        &&& init == ordinary_native_initial()
+        &&& first.heap == seq![Seq::<u64>::empty(), source_words]
+        &&& second.heap == first.heap.push(table_words)
+        &&& entry.heap == second.heap.push(Seq::empty()).push(Seq::empty()).push(Seq::empty())
+        &&& entry.fuel == 499_999_997 && entry.budget == 50_331_648
+        &&& entry.memory as int + 8 * (source.len() + table.len()) == 256_000_000
+    }),
+{
+    prove_audited_native_load_sites(fs, compiler, rust, split, nodes, id, run, approve, project);
+    ordinary_native_load_state_effect(source, table);
+}
+
+/// The host preparation and the final comparison concern one prefix and run.
+/// A caller may instantiate the relation with its own verified preparation
+/// facts about that same pair.
+#[verifier::prophetic]
+pub open spec fn runtime_checked_with<'a, E, C: FnOnce(&'a [u8]) -> Result<RuntimeRun, E>>(
+    rust: Seq<u8>, split: usize, check: C, prepared: spec_fn(Seq<u8>, RuntimeRun) -> bool,
+) -> bool {
+    &&& split <= rust.len()
+    &&& exists |prefix: &'a [u8], run: RuntimeRun| #[trigger] check.ensures((prefix,), Ok(run))
+        && prefix@ == rust.take(split as int) && run.start <= split
+        && rust.subrange(run.start as int, split as int) == run.bytes@
+        && prepared(prefix@, run)
+}
+
+/// The base audit accepts host callbacks that only prepare the run suffix.
+#[verifier::prophetic]
+pub open spec fn runtime_checked<'a, E, C: FnOnce(&'a [u8]) -> Result<RuntimeRun, E>>(
+    rust: Seq<u8>, split: usize, check: C,
+) -> bool {
+    runtime_checked_with(rust, split, check, |_, _| true)
+}
+}
+
+/// Compare the run at the original cursor, through the end of this prefix.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures match result {
+        Ok(()) => run.start <= prefix.len()
+            && prefix@.subrange(run.start as int, prefix.len() as int) == run.bytes@,
+        Err(first) => first <= run.bytes.len()
+            && (run.start <= prefix.len() ==> first <= prefix.len() - run.start),
+    },
+))]
+pub fn compare_runtime_run(prefix: &[u8], run: &RuntimeRun) -> Result<(), usize> {
+    if run.start > prefix.len() {
+        return Err(0);
+    }
+    crate::audit_rules::compare_next(prefix, run.start, prefix.len(), &run.bytes)?;
+    Ok(())
+}
+
+/// Check both groups of sections before producing the run used by the audit.
+/// The host supplies expected projections and the original diagnostic line.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires crate::audit_rules::checked_marks(prefix@, marks@),
+        project.requires(()),
+        forall |line: usize, publication: &str, launch: &str|
+            #[trigger] make_run.requires((line, publication, launch)),
+    ensures match out {
+        Ok(run) => {
+            &&& exists |text: (String, String)| #[trigger] project.ensures((), Ok(text))
+                && prepared_runtime_sections(prefix@, run, marks@, methods@,
+                    encode_utf8(text.0@), encode_utf8(text.1@))
+                && crate::audit_rules::native_entry_projected(encode_utf8(text.1@), run.bytes@)
+            &&& runtime_constructor_projected(prefix@, run, project, make_run)
+        },
+        Err(_) => true,
+    },
+))]
+fn prepare_runtime_sections<E, P, F>(
+    prefix: &[u8], marks: &[RuntimeMark], methods: &[String; 14],
+    project: P, make_run: F,
+) -> Result<RuntimeRun, RuntimeSectionFault<E>>
+where
+    P: FnOnce() -> Result<(String, String), E>,
+    F: FnOnce(usize, &str, &str) -> Result<(usize, Vec<u8>), E>,
+{
+    let publish = match crate::audit_rules::compare_runtime_methods(prefix, marks, methods) {
+        Ok(publish) => publish,
+        Err(e) => return Err(RuntimeSectionFault::Method(e)),
+    };
+    let publish_marker = "fn publish(&mut self,)->u64{\n".as_bytes();
+    if marks.len() != 19 || prefix.len() - publish < publish_marker.len()
+        || crate::audit_rules::first_difference(
+            publish_marker, &prefix[publish..publish + publish_marker.len()],
+        ).is_some()
+    {
+        return Err(RuntimeSectionFault::PublishBoundary(publish));
+    }
+    let result = project();
+    let (publication, launch) = match result {
+        Ok(text) => text,
+        Err(e) => return Err(RuntimeSectionFault::Projection(e)),
+    };
+    let start = match crate::audit_rules::compare_launch_sections(
+        prefix, publish, publication.as_str().as_bytes(), launch.as_str().as_bytes(),
+    ) {
+        Ok(start) => start,
+        Err(error) => return Err(RuntimeSectionFault::Launch { publish, publication, launch, error }),
+    };
+    let publication_text = publication.as_str();
+    let launch_text = launch.as_str();
+    let (line, bytes) = match make_run(marks[18].line, publication_text, launch_text) {
+        Ok(out) => out,
+        Err(e) => return Err(RuntimeSectionFault::Projection(e)),
+    };
+    let run = RuntimeRun { line, start, bytes };
+    let Some(_entry) = crate::audit_rules::native_entry_offsets(launch.as_str().as_bytes(), &run.bytes) else {
+        // The successful preparation is compared by the joint audit. On
+        // this early failure, report its original suffix discrepancy first.
+        return match compare_runtime_run(prefix, &run) {
+            Ok(()) => Err(RuntimeSectionFault::EntryProjection),
+            Err(first) => Err(RuntimeSectionFault::Run(run, first)),
+        };
+    };
+    #[cfg(verus_keep_ghost)]
+    vstd::prelude::proof! {
+        assert(project.ensures((), Ok((publication, launch))));
+        assert(prepared_runtime_sections(prefix@, run, marks@, methods@,
+            encode_utf8(publication@), encode_utf8(launch@)));
+        assert(crate::audit_rules::native_entry_shape(
+            encode_utf8(launch@), run.bytes@, _entry.0 as int, _entry.1 as int));
+        assert(crate::audit_rules::native_entry_projected(encode_utf8(launch@), run.bytes@));
+        assert(make_run.ensures((marks[18].line, publication_text, launch_text), Ok((line, run.bytes))));
+        reveal(runtime_constructor_projected);
+        assert(runtime_constructor_projected(prefix@, run, project, make_run));
+    }
+    Ok(run)
+}
+
+pub enum RuntimeSectionFault<E> {
+    Method(crate::audit_rules::RuntimeMethodFault),
+    PublishBoundary(usize),
+    Launch {
+        publish: usize,
+        publication: String,
+        launch: String,
+        error: crate::audit_rules::LaunchSectionFault,
+    },
+    Projection(E),
+    EntryProjection,
+    Run(RuntimeRun, usize),
+}
+
+pub enum RuntimePreparationFault<E> {
+    Reference(E),
+    Markers(usize),
+    Approval(E),
+    Sections(RuntimeSectionFault<E>, Vec<RuntimeMark>, [String; 14]),
+}
+
+/// Prepare the original runtime on the exact slice supplied by the audit.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires read_reference.requires((prefix,)),
+        forall |reference: (usize, usize), marks: &[RuntimeMark]|
+            #[trigger] approve.requires((prefix, reference, marks)),
+        project.requires(()),
+        forall |line: usize, publication: &str, launch: &str|
+            #[trigger] make_run.requires((line, publication, launch)),
+    ensures match out {
+        Ok(run) => runtime_prepared(prefix@, run, approve, project)
+            && runtime_constructor_projected(prefix@, run, project, make_run),
+        Err(_) => true,
+    },
+))]
+pub fn prepare_runtime<'a, E, N, A, P, F>(
+    prefix: &'a [u8], read_reference: N, approve: A, project: P, make_run: F,
+) -> Result<RuntimeRun, RuntimePreparationFault<E>>
+where
+    N: FnOnce(&'a [u8]) -> Result<(usize, usize), E>,
+    A: FnOnce(&'a [u8], (usize, usize), &[RuntimeMark]) -> Result<[String; 14], E>,
+    P: FnOnce() -> Result<(String, String), E>,
+    F: FnOnce(usize, &str, &str) -> Result<(usize, Vec<u8>), E>,
+{
+    let reference = match read_reference(prefix) {
+        Ok(value) => value,
+        Err(error) => return Err(RuntimePreparationFault::Reference(error)),
+    };
+    let marks = match scan_runtime_markers(prefix) {
+        Ok(value) => value,
+        Err(first) => return Err(RuntimePreparationFault::Markers(first)),
+    };
+    let marked = marks.as_slice();
+    let methods = match approve(prefix, reference, marked) {
+        Ok(value) => value,
+        Err(error) => return Err(RuntimePreparationFault::Approval(error)),
+    };
+    match prepare_runtime_sections(prefix, marked, &methods, project, make_run) {
+        Ok(run) => {
+            #[cfg(verus_keep_ghost)]
+            vstd::prelude::proof! {
+                assert(approve.ensures((prefix, reference, marked), Ok(methods)));
+                assert(runtime_prepared(prefix@, run, approve, project));
+            }
+            Ok(run)
+        },
+        Err(error) => Err(RuntimePreparationFault::Sections(error, marks, methods)),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures match out {
+        Ok((root, seal)) => audited(fs@, bytes@, rust@, split, nodes@, budget, root, seal),
+        Err(e) => {
+            &&& rejected(fs@, bytes@, rust@, split, nodes@, budget, e)
+            &&& if let AuditError::Files(saved) = &e {
+                bytes@.len() <= 524288 && budget == 500000000 ==>
+                    saved_replay_erasure(fs@, bytes@, rust@, split, nodes@, budget, saved.view())
+            } else { true }
+        },
+    },
+))]
+fn audit_before_runtime<O: ReplayObserver>(
+    fs: &[Function], bytes: &[u8], limit: usize, rust: &[u8], split: usize, nodes: &[u8],
+    budget: usize, observe: &mut O,
+) -> Result<(ReplayStart, Option<Seal>), AuditError> {
+    let out = audit(fs, bytes, limit, rust, split, nodes, budget, observe);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if bytes@.len() <= 524288 && budget == 500000000 {
+            if let Err(AuditError::Files(saved)) = &out {
+                prove_saved_replay_erasure(fs@, bytes@, rust@, split, nodes@, *saved);
+            }
+        }
+    }
+    out
+}
+
+/// Prepare the runtime and compare its final run on the core audit's split.
+/// A core rejection takes priority over any runtime discrepancy.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires forall |prefix: &'a [u8]| #[trigger] check_runtime.requires((prefix,)),
+    ensures match out {
+        Ok((root, seal)) => {
+            &&& audited(fs@, bytes@, rust@, split, nodes@, budget, root, seal)
+            &&& runtime_checked(rust@, split, check_runtime)
+            &&& forall |prepared: spec_fn(Seq<u8>, RuntimeRun) -> bool|
+                (forall |prefix: &'a [u8], run: RuntimeRun|
+                    #[trigger] check_runtime.ensures((prefix,), Ok(run)) ==> prepared(prefix@, run))
+                ==> #[trigger] runtime_checked_with(rust@, split, check_runtime, prepared)
+            &&& bytes@.len() <= 524288 && budget == 500000000 ==>
+                audited_erasure(fs@, bytes@, rust@, split, nodes@, budget, root, seal)
+        },
+        Err(RuntimeAuditError::Core(e)) => {
+            &&& rejected(fs@, bytes@, rust@, split, nodes@, budget, e)
+            &&& if let AuditError::Files(saved) = &e {
+                bytes@.len() <= 524288 && budget == 500000000 ==>
+                    saved_replay_erasure(fs@, bytes@, rust@, split, nodes@, budget, saved.view())
+            } else { true }
+        },
+        Err(RuntimeAuditError::Runtime(_)) => true,
+        Err(RuntimeAuditError::Run(_, _)) => true,
+    },
+))]
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+pub fn audit_with_runtime<'a, O: ReplayObserver, E, C: FnOnce(&'a [u8]) -> Result<RuntimeRun, E>>(
+    fs: &[Function], bytes: &[u8], limit: usize, rust: &'a [u8], split: usize, nodes: &[u8],
+    budget: usize, observe: &mut O, check_runtime: C,
+) -> Result<(ReplayStart, Option<Seal>), RuntimeAuditError<E>> {
+    let (root, seal) = match audit_before_runtime(fs, bytes, limit, rust, split, nodes, budget, observe) {
+        Ok(result) => result,
+        Err(e) => return Err(RuntimeAuditError::Core(e)),
+    };
+    let prefix = &rust[..split];
+    let checked = check_runtime(prefix);
+    match checked {
+        Ok(run) => {
+            if let Err(first) = compare_runtime_run(prefix, &run) {
+                return Err(RuntimeAuditError::Run(run, first));
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(prefix@ == rust@.take(split as int));
+                assert_seqs_equal!(
+                    prefix@.subrange(run.start as int, prefix.len() as int),
+                    rust@.subrange(run.start as int, split as int)
+                );
+                assert(check_runtime.ensures((prefix,), Ok(run)));
+                assert(runtime_checked(rust@, split, check_runtime));
+                assert forall |prepared: spec_fn(Seq<u8>, RuntimeRun) -> bool|
+                    (forall |input: &'a [u8], candidate: RuntimeRun|
+                        #[trigger] check_runtime.ensures((input,), Ok(candidate))
+                        ==> prepared(input@, candidate))
+                    implies #[trigger] runtime_checked_with(rust@, split, check_runtime, prepared) by {
+                    assert(prepared(prefix@, run));
+                    assert(runtime_checked_with(rust@, split, check_runtime, prepared));
+                }
+                if bytes@.len() <= 524288 && budget == 500000000 {
+                    prove_audited_erasure(fs@, bytes@, rust@, split, nodes@, root, seal);
+                }
+            }
+            Ok((root, seal))
+        },
+        Err(e) => Err(RuntimeAuditError::Runtime(e)),
+    }
+}
+
+/// Audit a bootstrap whose approved runtime projections come from the host.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires forall |prefix: &'a [u8]| #[trigger] read_reference.requires((prefix,)),
+        forall |prefix: &'a [u8], reference: (usize, usize), marks: &[RuntimeMark]|
+            #[trigger] approve.requires((prefix, reference, marks)),
+        project.requires(()),
+        forall |line: usize, publication: &str, launch: &str|
+            #[trigger] make_run.requires((line, publication, launch)),
+    ensures match out {
+        Ok((root, seal)) => {
+            &&& audited(fs@, bytes@, rust@, split, nodes@, budget, root, seal)
+            &&& split <= rust.len()
+            &&& exists |run: RuntimeRun| #[trigger]
+                runtime_prepared(rust@.take(split as int), run, approve, project)
+                && runtime_constructor_projected(rust@.take(split as int), run, project, make_run)
+                && run.start <= split
+                && rust@.subrange(run.start as int, split as int) == run.bytes@
+                && audited_native_entry(fs@, bytes@, rust@, split, nodes@, root.id, run, approve, project)
+                && audited_native_load_sites(rust@, split, run, approve, project)
+            &&& bytes@.len() <= 524288 && budget == 500000000 ==>
+                audited_erasure(fs@, bytes@, rust@, split, nodes@, budget, root, seal)
+        },
+        Err(RuntimeAuditError::Core(e)) => {
+            &&& rejected(fs@, bytes@, rust@, split, nodes@, budget, e)
+            &&& if let AuditError::Files(saved) = &e {
+                bytes@.len() <= 524288 && budget == 500000000 ==>
+                    saved_replay_erasure(fs@, bytes@, rust@, split, nodes@, budget, saved.view())
+            } else { true }
+        },
+        Err(_) => true,
+    },
+))]
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+pub fn audit_with_runtime_projections<'a, O: ReplayObserver, E, N, A, P, F>(
+    fs: &[Function], bytes: &[u8], limit: usize, rust: &'a [u8], split: usize, nodes: &[u8],
+    budget: usize, observe: &mut O, read_reference: N, approve: A, project: P, make_run: F,
+) -> Result<(ReplayStart, Option<Seal>), RuntimeAuditError<RuntimePreparationFault<E>>>
+where
+    N: FnOnce(&'a [u8]) -> Result<(usize, usize), E>,
+    A: FnOnce(&'a [u8], (usize, usize), &[RuntimeMark]) -> Result<[String; 14], E> + Copy,
+    P: FnOnce() -> Result<(String, String), E> + Copy,
+    F: FnOnce(usize, &str, &str) -> Result<(usize, Vec<u8>), E>,
+{
+    let (root, seal) = match audit_before_runtime(fs, bytes, limit, rust, split, nodes, budget, observe) {
+        Ok(result) => result,
+        Err(e) => return Err(RuntimeAuditError::Core(e)),
+    };
+    let prefix = &rust[..split];
+    let run = match prepare_runtime(prefix, read_reference, approve, project, make_run) {
+        Ok(run) => run,
+        Err(RuntimePreparationFault::Sections(RuntimeSectionFault::Run(run, first), _, _)) =>
+            return Err(RuntimeAuditError::Run(run, first)),
+        Err(e) => return Err(RuntimeAuditError::Runtime(e)),
+    };
+    if let Err(first) = compare_runtime_run(prefix, &run) {
+        return Err(RuntimeAuditError::Run(run, first));
+    }
+    #[cfg(verus_keep_ghost)]
+    vstd::prelude::proof! {
+        assert(prefix@ == rust@.take(split as int));
+        assert(rust@.subrange(run.start as int, split as int)
+            =~= prefix@.subrange(run.start as int, prefix.len() as int));
+        assert(fs.len() <= usize::MAX);
+        audited_native_entry_witness(fs@, bytes@, rust@, split, nodes@, budget, root, seal, run, approve, project);
+        if bytes@.len() <= 524288 && budget == 500000000 {
+            prove_audited_erasure(fs@, bytes@, rust@, split, nodes@, root, seal);
+        }
+    }
     Ok((root, seal))
 }

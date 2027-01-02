@@ -2661,6 +2661,39 @@ proof fn header_read(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
 }
 
 verus! {
+/// The declaration only extends the heap. Keep the original word handles and
+/// the actual read price separate from the witness for the whole execution.
+#[verifier::spinoff_prover]
+proof fn ordinary_declaration_read(fs: Seq<Function>, bytes: Seq<u8>, a: Plain, b: Plain,
+    source: Seq<u8>) -> (q: Plain)
+    requires syntax_code(fs,bytes), read_head_code(fs,bytes),
+        tokens_ready(a,b,source), row_alphabet(source), declaration_head(source),
+        0 < a.h.len(), a.l.len() == 30, a.l[6] == 0,
+        b.id == 27, b.depth == 4, a.x == Words::Empty,
+        42 < b.h.len(), b.h.len()+13 <= u64::MAX, a.l[0] < a.h.len(),
+        named_at(b.h,7,names()),
+    ensures b.leads(fs,bytes,Turn::Go(q)), declaration_ready(b,q),
+        q.id == b.id, q.pc == 44, q.depth == b.depth, q.x == Words::Empty,
+        q.l[0] == b.l[0], q.l[1] == b.l[1], q.l[5] == b.l[5], q.l[8] == a.h.len()+2,
+        first_table(q.h,q.l[5]), named_at(q.h,7,names()),
+        q.h[q.l[0] as int] == b.h[b.l[0] as int], q.h[41] == b.h[41], q.h[42] == b.h[42],
+        q.h[1] == b.h[1], q.h[2] == b.h[2], q.h[4] == b.h[4], q.h[5] == b.h[5],
+        q.paid == b.paid+142, q.used == b.used+61, q.h.len() == b.h.len()+13,
+{
+    hide(syntax_code);
+    hide(read_head_code);
+    hide(named_at);
+    header_table(a,b,source);
+    let q = header_read(fs,bytes,b);
+    assert(q.paid == b.paid+142);
+    let t = b.l[5] as int;
+    assert(q.h[t] == b.h[t]);
+    assert(q.h[b.h[t][1] as int] == b.h[b.h[t][1] as int]);
+    assert(q.h[b.h[t][3] as int] == b.h[b.h[t][3] as int]);
+    preserved_names(b.h,q.h,7,names());
+    q
+}
+
 /// Same prepared execution through the first name load. The bytes
 /// constrain the embedded template, not the business program s.
 #[verifier::spinoff_prover]
@@ -2701,24 +2734,28 @@ pub(super) proof fn ordinary_declaration(fs: Seq<Function>, bytes: Seq<u8>, s: S
             && p.run(fs,bytes,r.0+373+r.3) == Turn::Go(r.4)
             && p.run(fs,bytes,r.0+373+r.3+r.5) == Turn::Go(r.6),
 {
+    hide(mode_block);
+    hide(loaded);
+    hide(legal_source);
+    hide(lexical_code);
+    hide(read_head_code);
+    hide(syntax_code);
+    hide(tokens_ready);
+    hide(declaration_ready);
+    hide(first_table);
+    hide(named_at);
+    hide(entries);
+    hide(poised);
+    hide(Plain::run);
+    hide(surely);
     let (k,m,a,ns,b) = ordinary_tokens(fs,bytes,s,table,root,heap,h,v,out,w,main,id,ordered,
         render,parent,pc,nodes,obs,views,source,wrapper,header);
-    header_table(a,b,source+wrapper);
-    assert(a.l[6] == 0);
-    let q = header_read(fs,bytes,b);
+    let q = ordinary_declaration_read(fs,bytes,a,b,source+wrapper);
     let n = choose |n:nat| #[trigger] b.run(fs,bytes,n) == Turn::Go(q);
     let p = choose |p: Plain| poised(fs,500_000_000,v[8],p)
         && #[trigger] p.run(fs,bytes,k) == Turn::Go(m)
         && p.run(fs,bytes,k+373) == Turn::Go(a)
         && p.run(fs,bytes,k+373+ns) == Turn::Go(b);
-    let t = b.l[5] as int;
-    assert(q.h[t] == b.h[t]);
-    assert(q.h[b.h[t][1] as int] == b.h[b.h[t][1] as int]);
-    assert(q.h[b.h[t][3] as int] == b.h[b.h[t][3] as int]);
-    assert(q.h[b.l[0] as int] == b.h[b.l[0] as int]);
-    assert(q.h[41] == b.h[41]);
-    assert(q.h[42] == b.h[42]);
-    preserved_names(b.h,q.h,7,names());
     crate::business_bounds::genesis_table_fits();
     assert(within(500_000_000,q));
     p.chain(fs,bytes,k+373+ns,b,n);
