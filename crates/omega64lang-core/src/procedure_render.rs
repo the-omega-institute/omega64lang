@@ -3197,8 +3197,10 @@ where
     #[cfg(verus_keep_ghost)]
     vstd::prelude::proof! {
         assert(prefix@ == rust@.take(split as int));
-        assert(rust@.subrange(run.start as int, split as int)
-            =~= prefix@.subrange(run.start as int, prefix.len() as int));
+        assert(ext_equal(
+            rust@.subrange(run.start as int, split as int),
+            prefix@.subrange(run.start as int, prefix.len() as int),
+        ));
         assert(fs.len() <= usize::MAX);
         audited_native_entry_witness(fs@, bytes@, rust@, split, nodes@, budget, root, seal, run, approve, project);
         if bytes@.len() <= 524288 && budget == 500000000 {

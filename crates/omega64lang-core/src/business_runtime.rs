@@ -673,7 +673,7 @@ pub fn project_run_fields(body: &[u8]) -> Result<Vec<u8>, &'static str> {
                 assert(replacement == expected_replacement
                     && replacement.spec_bytes() == RUN_FIELDS@[i as int].1.spec_bytes());
                 run_line_replaces(input, i as int);
-                assert(out@ =~= previous + run_line_bytes(input));
+                assert(ext_equal(out@, previous + run_line_bytes(input)));
                 assert forall |j: int| 0 <= j < i implies
                     !#[trigger] contains_run_field(input, j) by {
                     assert(!contains_run_field(line@, j));
@@ -693,7 +693,7 @@ pub fn project_run_fields(body: &[u8]) -> Result<Vec<u8>, &'static str> {
             #[cfg(verus_keep_ghost)]
             proof! {
                 assert(run_line_bytes(line@) == line@.push(b'\n'));
-                assert(out@ =~= previous + run_line_bytes(line@));
+                assert(ext_equal(out@, previous + run_line_bytes(line@)));
                 assert(out@.take(previous.len() as int) == previous);
                 advance_run_fields(body@, previous, out@, spans, cursor as int, after as int, None);
             }
@@ -702,8 +702,10 @@ pub fn project_run_fields(body: &[u8]) -> Result<Vec<u8>, &'static str> {
         proof! {
             let input = body@.subrange(cursor as int, end as int);
             projected_run_body_step(body@, cursor as int, end as int, after as int);
-            assert((previous + run_line_bytes(input)) + projected_run_body(body@, after as int)
-                =~= previous + (run_line_bytes(input) + projected_run_body(body@, after as int)));
+            assert(ext_equal(
+                (previous + run_line_bytes(input)) + projected_run_body(body@, after as int),
+                previous + (run_line_bytes(input) + projected_run_body(body@, after as int)),
+            ));
             assert(out@.take(RUN_HEAD.spec_bytes().len() as int) == previous.take(RUN_HEAD.spec_bytes().len() as int));
         }
         cursor = after;
@@ -719,7 +721,7 @@ pub fn project_run_fields(body: &[u8]) -> Result<Vec<u8>, &'static str> {
         assert(projected_run_body(body@, body@.len() as int) == Seq::<u8>::empty()) by {
             reveal_with_fuel(projected_run_body, 1);
         }
-        assert(out@ =~= projected_run_bytes(body@));
+        assert(ext_equal(out@, projected_run_bytes(body@)));
         assert(out@.take(body_out.len() as int) == body_out);
         assert(out@.skip(body_out.len() as int) == RUN_TAIL.spec_bytes());
         assert(out@.take(RUN_HEAD.spec_bytes().len() as int) == RUN_HEAD.spec_bytes());

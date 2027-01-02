@@ -6648,7 +6648,6 @@ proof fn ordinary_launch_tail_open(
 // The stack is already the whole argument group. The epilogue resumes
 // from this exact caller, not a new copy with its arguments removed.
 #[verifier::spinoff_prover]
-#[verifier::spinoff_prover]
 proof fn ordinary_launch_call_with_prefix(
     fs: Seq<Function>, bytes: Seq<u8>, a: ModeMachine, heaps: Seq<ReplayHeap>,
     callee: usize, fuel: usize,
