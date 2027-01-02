@@ -44002,21 +44002,11 @@ impl RenderParse {
         }),
     {
         reveal(RenderParse::recovered_parse_cost);
-        reveal(RowTrace::parse_call_debits);
         let scan = self.scan;
         let w = self.writes;
-        reveal(RowTrace::parse_recovery_sites);
         let cuts = self.recovered_parse_calls(whole);
         let mids = Seq::new(cuts.len(), |i:int| cuts[i].0);
-        assert forall |i:int| 0 <= i < scan.visits.len() implies {
-            let v = #[trigger] scan.visits[i];
-            let previous = if i == 0 { 0 } else { scan.visits[i-1].store };
-            &&& 0 <= previous <= v.inc+6
-            &&& w.parse_visit_debits(v,mids[i])
-        } by {
-            assert(w.parse_recover_site(fs,scan,scan.visits[i],source));
-            self.render_parse_recover_debit(fs,whole,i);
-        }
+        self.render_parse_recover_ordered_debits(fs,whole,source,mids);
         w.parse_recover_cost_suffix(fs,bytes,t,scan,mids,0);
     }
 
