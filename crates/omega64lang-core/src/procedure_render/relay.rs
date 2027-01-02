@@ -1608,6 +1608,36 @@ proof fn erase_completed_root(fs: Seq<Function>, bytes: Seq<u8>, files: Output, 
     assert(values(end.stack@) =~= seq![0u64]);
 }
 
+/// A fixed audit path determines each projection, including the root return.
+#[verifier::spinoff_prover]
+proof fn erased_prefix_agrees(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    through: int, a: Seq<HStateProjection>, b: Seq<HStateProjection>, i: int)
+    requires erased_prefix(fs,bytes,path,through,a), erased_prefix(fs,bytes,path,through,b),
+        0 <= i <= through,
+    ensures a[i] == b[i],
+    decreases i,
+{
+    if i > 0 {
+        erased_prefix_agrees(fs,bytes,path,through,a,b,i-1);
+        assert(erased_step(fs,path,i-1,a[i-1],a[i]));
+        assert(erased_step(fs,path,i-1,b[i-1],b[i]));
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn erased_root_agrees(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: DrivePath,
+    end: ReplayStart, seal: Option<Seal>, a: Seq<HStateProjection>, first: HStateProjection,
+    b: Seq<HStateProjection>, second: HStateProjection)
+    requires erased_root(fs,bytes,files,path,end,seal,a,first),
+        erased_root(fs,bytes,files,path,end,seal,b,second),
+    ensures first == second,
+{
+    reveal(erased_root);
+    let n = path.v.len()-1;
+    erased_prefix_agrees(fs,bytes,path,n,a,b,n);
+    assert(a.last() == b.last());
+}
+
 /// The successful core audit has a mathematical execution on the same source
 /// and artifacts, ending with a generated request to publish both full files.
 pub open spec fn audited_erasure(fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, split: usize,
@@ -1618,6 +1648,7 @@ pub open spec fn audited_erasure(fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8
         && crate::front_guard::drive_delivered(path,&end,fs,bytes,seal)
         && erased_prefix(fs,bytes,path,path.v.len()-1,states)
         && path.budget == budget
+        && (budget == 500000000 ==> path == audit_path(fs,bytes,rust,split,nodes,end,seal))
         && finish.fault == 0 && finish.stack.len() == 0
         && finish.files.rust == Some(rust) && finish.files.nodes == Some(nodes)
         && finish.budget + rust.len() + nodes.len() == 50331648
@@ -1675,6 +1706,9 @@ fn complete(fs:&[Function],bytes:&[u8],end:&ReplayStart,
         machine.files.view()==end.files.view(),machine.fuel==end.fuel,
         matched(&machine,&end.heap),machine.budget+rust.len()+nodes.len()==50331648,
         3+crate::front_guard::vm_spent(fs@,path.v,(path.v.len()-1) as nat)+machine.fuel==500000000,
+        forall |states: Seq<HStateProjection>, finish: HStateProjection|
+            #[trigger] erased_root(fs@,bytes@,Output{rust:rust.skip(split as int),nodes},path,*end,seal,states,finish)
+            ==> finish == h_projection(&machine),
         exists |states: Seq<H>| #[trigger]
             completed_prefix(fs@,bytes@,Output{rust:rust.skip(split as int),nodes},path,path.v.len()-1,states)
             && root_return(&states.last(),&machine,true)
@@ -1691,12 +1725,20 @@ fn complete(fs:&[Function],bytes:&[u8],end:&ReplayStart,
     let request=h.launch_self_return();
     assert(request);
     assert(root_return(&states.last(),&h,request));
-    proof { erase_completed_root(fs@,bytes@,files,path,*end,seal,states,&h); }
+    proof {
+        erase_completed_root(fs@,bytes@,files,path,*end,seal,states,&h);
+        let projected = Seq::new(states.len(), |i: int| h_projection(&states[i]));
+        assert forall |s: Seq<HStateProjection>, finish: HStateProjection|
+            #[trigger] erased_root(fs@,bytes@,files,path,*end,seal,s,finish)
+            implies finish == h_projection(&h) by {
+            erased_root_agrees(fs@,bytes@,files,path,*end,seal,projected,h_projection(&h),s,finish);
+        }
+    }
     h
 }
 
 // The audit fixes the witness. The running frame determines each operand.
-spec fn audit_path(fs:Seq<Function>,bytes:Seq<u8>,rust:Seq<u8>,split:usize,
+pub closed spec fn audit_path(fs:Seq<Function>,bytes:Seq<u8>,rust:Seq<u8>,split:usize,
         nodes:Seq<u8>,end:ReplayStart,seal:Option<Seal>)->DrivePath
     recommends render::audited(fs,bytes,rust,split,nodes,500000000,end,seal),
 {
@@ -1729,6 +1771,9 @@ fn from_audit<'a,E,C:FnOnce(&'a [u8])->Result<render::RuntimeRun,E>>(fs:&[Functi
                 && root_return(&states.last(),&machine,true)
                 && erased_root(fs@,bytes@,files,path,*end,seal,
                     Seq::new(states.len(), |i: int| h_projection(&states[i])),h_projection(&machine))
+            &&& forall |states: Seq<HStateProjection>, finish: HStateProjection|
+                #[trigger] erased_root(fs@,bytes@,files,path,*end,seal,states,finish)
+                ==> finish == h_projection(&machine)
             &&& 3+crate::front_guard::vm_spent(fs@,path.v,(path.v.len()-1) as nat)+machine.fuel==500000000
         }),
 {

@@ -2851,6 +2851,12 @@ where
     ordinary_native_load_state_effect(source, table);
 }
 
+/// Bind the actual run to the checked prefix of this particular artifact.
+pub open spec fn runtime_run_matches(rust: Seq<u8>, split: usize, prefix: Seq<u8>, run: RuntimeRun) -> bool {
+    &&& split <= rust.len() && prefix == rust.take(split as int)
+    &&& run.start <= split && rust.subrange(run.start as int, split as int) == run.bytes@
+}
+
 /// The host preparation and the final comparison concern one prefix and run.
 /// A caller may instantiate the relation with its own verified preparation
 /// facts about that same pair.
@@ -2858,10 +2864,8 @@ where
 pub open spec fn runtime_checked_with<'a, E, C: FnOnce(&'a [u8]) -> Result<RuntimeRun, E>>(
     rust: Seq<u8>, split: usize, check: C, prepared: spec_fn(Seq<u8>, RuntimeRun) -> bool,
 ) -> bool {
-    &&& split <= rust.len()
     &&& exists |prefix: &'a [u8], run: RuntimeRun| #[trigger] check.ensures((prefix,), Ok(run))
-        && prefix@ == rust.take(split as int) && run.start <= split
-        && rust.subrange(run.start as int, split as int) == run.bytes@
+        && runtime_run_matches(rust, split, prefix@, run)
         && prepared(prefix@, run)
 }
 
@@ -3152,8 +3156,7 @@ pub fn audit_with_runtime<'a, O: ReplayObserver, E, C: FnOnce(&'a [u8]) -> Resul
             &&& exists |run: RuntimeRun| #[trigger]
                 runtime_prepared(rust@.take(split as int), run, approve, project)
                 && runtime_constructor_projected(rust@.take(split as int), run, project, make_run)
-                && run.start <= split
-                && rust@.subrange(run.start as int, split as int) == run.bytes@
+                && runtime_run_matches(rust@, split, rust@.take(split as int), run)
                 && audited_native_entry(fs@, bytes@, rust@, split, nodes@, root.id, run, approve, project)
                 && audited_native_load_sites(rust@, split, run, approve, project)
             &&& bytes@.len() <= 524288 && budget == 500000000 ==>
@@ -3201,6 +3204,7 @@ where
             rust@.subrange(run.start as int, split as int),
             prefix@.subrange(run.start as int, prefix.len() as int),
         ));
+        assert(runtime_run_matches(rust@, split, prefix@, run));
         assert(fs.len() <= usize::MAX);
         audited_native_entry_witness(fs@, bytes@, rust@, split, nodes@, budget, root, seal, run, approve, project);
         if bytes@.len() <= 524288 && budget == 500000000 {
