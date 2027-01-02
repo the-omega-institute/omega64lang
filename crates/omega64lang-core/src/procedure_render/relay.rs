@@ -545,6 +545,21 @@ pub(in super::super) closed spec fn h_projection(h: &H) -> HStateProjection {
     }
 }
 
+pub(in super::super) proof fn ordinary_read_point(h: &H, point: HStateProjection)
+    requires
+        h.launch_clear(), h.mode == 0, h.table == 0, h.fault == 0,
+        h.fuel == 499_999_997, h.budget == 50_331_648,
+        point == (HStateProjection {
+            heap: h.words(), memory: h.memory, ..render::ordinary_native_source_open()
+        }),
+    ensures h_projection(h) == point,
+{
+    let actual = h_projection(h);
+    assert(actual.stack =~= point.stack);
+    assert(actual.bytes.0 =~= point.bytes.0 && actual.bytes.1 =~= point.bytes.1);
+    assert(actual.name =~= point.name && actual.pending =~= point.pending);
+}
+
 #[verifier::spinoff_prover]
 pub(in super::super) proof fn project_read_append(
     before: &H, after: &H, dst: u64, data: Seq<u8>,

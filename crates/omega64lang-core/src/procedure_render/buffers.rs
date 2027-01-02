@@ -1017,6 +1017,8 @@ struct Arguments<'a> {
     source: &'a [u8],
     aux_error: bool,
     extra: &'a [u8],
+    #[cfg(verus_keep_ghost)]
+    reads: Ghost<(Option<(HStateProjection, HStateProjection)>, Option<(HStateProjection, HStateProjection)>)>,
 }
 
 verus! {
@@ -1028,7 +1030,52 @@ proof fn neither(a: u64, b: u64)
 
 impl Arguments<'_> {
     spec fn bounded(&self) -> bool {
-        self.tag <= 3 && self.source@.len() <= 524289 && self.extra@.len() <= 524289
+        &&& self.tag <= 3 && self.source@.len() <= 524289 && self.extra@.len() <= 524289
+        &&& self.mode() == 0 && self.status() == 0 ==> self.ordinary_reads()
+    }
+
+    spec fn ordinary_reads(&self) -> bool {
+        let (source, table) = self.reads@;
+        &&& source.is_some() && table.is_some()
+        &&& source.unwrap().0 == render::ordinary_native_source_open()
+        &&& render::native_read_appended(source.unwrap().0, source.unwrap().1, 1, self.source@)
+        &&& table.unwrap().0 == (HStateProjection {
+            heap: source.unwrap().1.heap.push(Seq::<u64>::empty()), ..source.unwrap().1
+        })
+        &&& render::native_read_appended(table.unwrap().0, table.unwrap().1, 2, self.extra@)
+    }
+
+    // Check the original borrow on both sides of each read, before the next
+    // allocation or reuse of the input scratch space.
+    proof fn check_read(&self, h: &H, second: bool, returned: bool)
+        requires
+            self.bounded(), self.mode() == 0, self.status() == 0,
+            h.launch_clear(), h.mode == 0, h.table == 0, h.fault == 0,
+            h.fuel == 499_999_997, h.budget == 50_331_648,
+            h.heap@.len() == if second { 3nat } else { 2nat },
+            if second || returned {
+                h.heap@[1]@ == Seq::new(self.source@.len(), |i: int| self.source@[i] as u64)
+            } else { h.heap@[1]@.len() == 0 },
+            second ==> if returned {
+                h.heap@[2]@ == Seq::new(self.extra@.len(), |i: int| self.extra@[i] as u64)
+            } else { h.heap@[2]@.len() == 0 },
+            h.memory as int == 256_000_000
+                - (if second || returned { 8 * self.source@.len() as int } else { 0 })
+                - (if second && returned { 8 * self.extra@.len() as int } else { 0 }),
+        ensures ({
+            let pair = if second { self.reads@.1.unwrap() } else { self.reads@.0.unwrap() };
+            binary::relay::h_projection(h) == if returned { pair.1 } else { pair.0 }
+        }),
+    {
+        let (source, table) = self.reads@;
+        let pair = if second { table.unwrap() } else { source.unwrap() };
+        let point = if returned { pair.1 } else { pair.0 };
+        assert_seqs_equal!(point.heap, h.words(), i => {
+            if i == 0 { assert(h.heap@[0]@ =~= Seq::<u64>::empty()); }
+            if i == 1 { assert(point.heap[i] =~= h.heap@[i]@); }
+            if i == 2 { assert(point.heap[i] =~= h.heap@[i]@); }
+        });
+        binary::relay::ordinary_read_point(h, point);
     }
 
     spec fn valid(&self) -> bool {
@@ -1834,10 +1881,10 @@ if s0!=0{
 }
 let s0=r0;
 let s1=self.fresh();
-proof! { assert(s0==(if args.mode()==0 {1u64}else{2u64}) && s0<args.count && s1==1); }
+proof! { assert(s0==(if args.mode()==0 {1u64}else{2u64}) && s0<args.count && s1==1); if args.mode()==0 && args.status()==0 { args.check_read(self,false,false); } }
 let s0=self.read_into(s0,s1,args.src_error,&args.source,&mut cleanup,);
 if self.fault!=0 {return 0;}
-proof! { assert(ext_equal(self.heap@[1]@,Seq::new(args.source@.len(),|i:int|args.source@[i] as u64))); }
+proof! { assert(ext_equal(self.heap@[1]@,Seq::new(args.source@.len(),|i:int|args.source@[i] as u64))); if args.mode()==0 && args.status()==0 { args.check_read(self,false,true); } }
 let a=s0;let _=a;
 let s0=self.fresh();
 let a=s0;let _=a;
@@ -1845,10 +1892,10 @@ let s0=r1;
 if s0!=0{
 let s0=r1;
 let s1=2u64;
-proof! { assert(s0==(if args.mode()==0 {2u64}else{3u64}) && s0<args.count && s1==2); }
+proof! { assert(s0==(if args.mode()==0 {2u64}else{3u64}) && s0<args.count && s1==2); if args.mode()==0 && args.status()==0 { args.check_read(self,true,false); } }
 let s0=self.read_into(s0,s1,args.aux_error,&args.extra,&mut cleanup,);
 if self.fault!=0 {return 0;}
-proof! { assert(ext_equal(self.heap@[2]@,Seq::new(args.extra@.len(),|i:int|args.extra@[i] as u64))); }
+proof! { assert(ext_equal(self.heap@[2]@,Seq::new(args.extra@.len(),|i:int|args.extra@[i] as u64))); if args.mode()==0 && args.status()==0 { args.check_read(self,true,true); } }
 let a=s0;let _=a;
 }
 let s0=self.fresh();
@@ -1922,6 +1969,9 @@ fn ordinary_launch_entry(
             &&& root.initial(fs, compiler_bytes, 500_000_000)
             &&& final(h).ordinary_loaded(source, table)
             &&& binary::relay::ordinary_entry_projection(final(h), source, table, projection)
+            &&& NativeEntryObservation::from_reads(root.id, source, table).agrees(start.id, projection)
+            &&& render::ordinary_native_load_states(source, table).3 == projection
+            &&& render::ordinary_native_ready_after_reads(args.reads@.1.unwrap().1) == projection
             &&& first == (crate::front_guard::RowPoint { heaps: seq![crate::mode_transfer::rebased(&start.heap)],
                 ..root.first_point(fs) })
             &&& start.id == root.id && start.id == end.id && start.vm == first.active.vm
@@ -1945,6 +1995,7 @@ fn ordinary_launch_entry(
         let table = args.extra@;
         let (rows, states, turns, _) = ordinary_indexed_guard_prefix(source, table, h, fs, compiler_bytes,
             rust, split, nodes, end, seal, root);
+        bind_native_entry_observation(root.id, h, states[0], args);
         let files = render::Output { rust: rust.skip(split as int), nodes };
         let positions = choose |p: render::Positions|
             #[trigger] binary::ordinary_guard_at(fs, compiler_bytes, files, root.id, p);
@@ -2060,13 +2111,17 @@ fn native_launch_arguments<'a>(argv: &[String], source: NativeRead<'a>, table: N
         args.src_error == native_read_error(source), args.source@ == native_read_bytes(source),
         args.aux_error == native_read_error(table), args.extra@ == native_read_bytes(table),
         args.status() == native_ordinary_status(source, table),
+        args.reads@ == (native_read_states(source), native_read_states(table)),
         source.is_some() && table.is_some() ==> !native_ordinary_reads(argv@, table, source),
 {
     let (src_error, source_bytes) = native_read_arguments(source);
     let (aux_error, extra) = native_read_arguments(table);
     // Only the ordinary and usage paths reach this adapter. Their argument
     // branches are exactly the branches reached with the unflagged tag.
-    Arguments { count: argv.len() as u64, tag: 0, src_error, source: source_bytes, aux_error, extra }
+    Arguments {
+        count: argv.len() as u64, tag: 0, src_error, source: source_bytes, aux_error, extra,
+        reads: Ghost((native_read_states(source), native_read_states(table))),
+    }
 }
 
 struct NativeEntryObservation {
@@ -2100,21 +2155,18 @@ impl NativeEntryObservation {
 
 #[verifier::spinoff_prover]
 proof fn bind_native_entry_observation(
-    function: usize, h: &H, model: HStateProjection,
-    argv: Seq<String>, source: NativeRead, table: NativeRead,
+    function: usize, h: &H, model: HStateProjection, args: &Arguments,
 )
-    requires native_ordinary_reads(argv, source, table), native_ordinary_status(source, table) == 0,
-        binary::relay::ordinary_entry_projection(h, native_read_bytes(source), native_read_bytes(table), model),
-    ensures NativeEntryObservation::from_reads(function, native_read_bytes(source), native_read_bytes(table))
-            .agrees(function, model),
-        render::ordinary_native_load_states(native_read_bytes(source), native_read_bytes(table)).3 == model,
-        native_read_states(table).is_some(),
-        render::ordinary_native_ready_after_reads(native_read_states(table).unwrap().1) == model,
+    requires args.bounded(), args.mode() == 0, args.status() == 0,
+        binary::relay::ordinary_entry_projection(h, args.source@, args.extra@, model),
+    ensures NativeEntryObservation::from_reads(function, args.source@, args.extra@).agrees(function, model),
+        render::ordinary_native_load_states(args.source@, args.extra@).3 == model,
+        render::ordinary_native_ready_after_reads(args.reads@.1.unwrap().1) == model,
 {
-    let source_bytes = native_read_bytes(source);
-    let table_bytes = native_read_bytes(table);
-    let source_after = native_read_states(source).unwrap().1;
-    let table_after = native_read_states(table).unwrap().1;
+    let source_bytes = args.source@;
+    let table_bytes = args.extra@;
+    let source_after = args.reads@.0.unwrap().1;
+    let table_after = args.reads@.1.unwrap().1;
     render::ordinary_native_load_state_effect(source_bytes, table_bytes);
     let (_, model_source, model_table, entry) = render::ordinary_native_load_states(source_bytes, table_bytes);
     assert(source_after == model_source && table_after == model_table &&
@@ -2262,10 +2314,6 @@ where
         return None;
     }
     let ghost positions = entry.unwrap().3;
-    let ghost entry_h = *h;
-    proof {
-        bind_native_entry_observation(target, &entry_h, entry.unwrap().2, argv@, source, table);
-    }
     let (mut segment, Ghost(guard)) = ordinary_indexed_guard::<E, A, P>(program, root, h, Ghost(args.source@), Ghost(args.extra@),
         Ghost(compiler_bytes), Ghost(rust), Ghost(split), Ghost(nodes), Ghost(run), Ghost(approve), Ghost(project),
         Ghost(end), Ghost(seal), Ghost(witness), Ghost(positions));
@@ -18949,6 +18997,7 @@ impl H {
     {
         let args = Arguments {
             count: 4, tag: 3, src_error: false, source, aux_error: false, extra: &[],
+            reads: Ghost((None, None)),
         };
         self.launch_before(&args);
     }
