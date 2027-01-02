@@ -8929,6 +8929,18 @@ proof fn branch_failure(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plai
 }
 
 verus! {
+// The mismatch arm only increments the cursor and returns to the loop head.
+#[verifier::spinoff_prover]
+proof fn break_step_continue(fs: Seq<Function>, bytes: Seq<u8>, p: Plain)
+    requires break_code(fs,bytes), p.id == 27, p.pc == 370, p.x == Words::Empty,
+        p.l.len() == 30, p.l[26] < 64,
+    ensures p.run(fs,bytes,5) == Turn::Go(Plain {
+        pc:353, l:p.l.update(26,(p.l[26]+1) as u64), paid:p.paid+7, ..p
+    }),
+{
+    reveal_with_fuel(Plain::run,6);
+}
+
 /// PC353 checks for exhaustion before reading the current marker.
 /// The mismatch case advances exactly one slot.
 #[verifier::spinoff_prover]
@@ -8973,7 +8985,7 @@ proof fn break_step(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: int) -> (q: 
         q
     } else {
         let q = Plain { l:p.l.update(26,(i+1) as u64), paid:p.paid+30, ..p };
-        assert(c.run(fs,bytes,5) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,6); }
+        break_step_continue(fs,bytes,c);
         p.chain(fs,bytes,12,c,5);
         q
     }
