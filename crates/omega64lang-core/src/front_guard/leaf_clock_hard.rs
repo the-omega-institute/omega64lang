@@ -9400,6 +9400,104 @@ proof fn ordinary_short_band_wide(fs: Seq<Function>, bytes: Seq<u8>, path: Drive
     (next, trace)
 }
 
+/// Recover the single result above the saved stack at the first return.
+#[verifier::spinoff_prover]
+proof fn ordinary_short_band_return(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    round: TrialDispatch, visit: ShortTrialVisit, root: int, finish: int, next: int)
+    requires vm_prefix(fs, bytes, v), visit.on_path(fs, v, root, finish, round),
+        visit.call + 1 <= next < visit.back, v[next].callers == round.entered.callers,
+        v[next].active.kind(fs) == Return,
+    ensures next == visit.back - 1 && v[next] == round.exit,
+        v[next].active.vm.stack == round.entered.active.vm.stack.push(v[next].active.vm.stack.last()),
+{
+    ordinary_short_shifted_first_exit(fs, bytes, v, round, visit, root, finish, next);
+    let entry = visit.call + 1;
+    RowTrace::ordinary_first_shallow(fs, bytes, v, entry);
+    assert forall |j: int| entry <= j <= next implies
+        v[entry].callers.len() <= (#[trigger] v[j]).callers.len() by {}
+    ordinary_slot_child_context(fs, bytes, v, entry, next);
+    let e = v[entry].active.vm;
+    let z = v[next].active.vm;
+    vm_project(fs, bytes, v, next as nat);
+    vm_trace(fs, v, next as nat).nested_progress(fs, bytes, next as nat);
+    assert(v[next].active.linked(fs, v[next].callers, v[0].active));
+    assert(v[visit.call].call(fs, v[entry]));
+    assert(z.frame.base == e.frame.base);
+    assert(step_result::<()>(fs, v[next].active.id as int, z, z, Ok(ReplayProgress::Returned)));
+    assert(z.stack.len() == z.frame.base + 1 && e.stack.len() == e.frame.base);
+    assert(z.stack.take(z.frame.base as int) == e.stack);
+    assert(z.stack =~= e.stack.push(z.stack.last()));
+}
+
+/// Project the tests once and expose the reached arm without unfolding its trace.
+#[verifier::spinoff_prover]
+proof fn ordinary_short_band_head(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    first: int, limit: int, id: usize, neg: usize, prefix: SlotsOnesTrace)
+    -> (out: (int, SlotsOnesTrace))
+    requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+        slots_band_code(fs, id, neg), slots_probe_code(fs, id, neg), neg_code(fs, neg),
+        0 <= first <= limit < path.v.len(),
+        path.v[first].active.id == id && path.v[first].active.vm.frame.pc == 540,
+        path.v[limit].callers.len() <= path.v[first].callers.len(),
+        matches!(path.v.index(limit).active.kind(fs), Kind::Return | Kind::Finish),
+        prefix.code.at.len() > 540 && prefix.code.ready.len() >= 540,
+    ensures ({
+        let (next, prepared) = out;
+        let c = prepared.code;
+        let v = path.v;
+        let pc = if !c.trial_start_taken(546) {644int} else if c.trial_start_taken(550) {551int} else {603int};
+        &&& first < next <= limit && v[next].active.id == id && v[next].active.vm.frame.pc == pc
+        &&& v[next].callers == v[first].callers && v[next].heaps == v[first].heaps
+        &&& c.at.len() == 645 && c.ready.len() == 645 && c.at[540] == v[first] && c.at[pc] == v[next]
+        &&& prepared == (SlotsOnesTrace { code: c, band_test: prepared.band_test, ..prefix })
+        &&& forall |i: int| 0 <= i < 540 ==> (#[trigger] c.at[i]) == prefix.code.at[i]
+        &&& forall |i: int| 0 <= i < 540 ==> (#[trigger] c.ready[i]) == prefix.code.ready[i]
+        &&& c.steps(fs, id, 540, 545) && c.trial_start_if(fs, id, 546, 644)
+        &&& prepared.band_test.caller == c.at[545] && prepared.band_test.next == c.at[546]
+        &&& prepared.band_test.steps(fs, neg)
+        &&& c.trial_start_taken(546) ==> c.steps(fs, id, 547, 550) && c.trial_start_if(fs, id, 550, 603)
+    }),
+{
+    ordinary_short_band_code(fs, id, neg);
+    let v = path.v;
+    let a = v[first];
+    ordinary_proper_scalar_run(fs, bytes, path, first, limit, id, 540, 545);
+    let q545 = first + 5;
+    let band_test = ordinary_short_child_not(fs, bytes, path, q545, limit, neg);
+    band_test.advance(fs, neg);
+    let q546 = q545 + 5;
+    let take546 = v[q546].active.vm.stack.last().value != 0;
+    RowTrace::parse_recover_line_control(fs, bytes, v, q546, limit);
+    let target546 = q546 + 1;
+    let q550 = target546 + 3;
+    let target550 = q550 + 1;
+    let take550 = if take546 {
+        ordinary_proper_scalar_run(fs, bytes, path, target546, limit, id, 547, 550);
+        RowTrace::parse_recover_line_control(fs, bytes, v, q550, limit);
+        v[q550].active.vm.stack.last().value != 0
+    } else { false };
+    let at = Seq::new(645, |pc: int| {
+        if pc < 540 { prefix.code.at[pc] }
+        else if 540 <= pc <= 545 { v[first + pc - 540] }
+        else if pc == 546 { v[q546] }
+        else if take546 && 547 <= pc <= 550 { v[target546 + pc - 547] }
+        else if take546 && take550 && pc == 551 || take546 && !take550 && pc == 603 { v[target550] }
+        else if !take546 && pc == 644 { v[target546] }
+        else { a }
+    });
+    let head = SumPart { at, ready: Seq::new(645, |pc: int| {
+        if pc < 540 { prefix.code.ready[pc] } else { at[pc].active.vm }
+    }) };
+    let prepared = SlotsOnesTrace { code: head, band_test, ..prefix };
+    ordinary_short_band_line(fs, v, head, first, id, 540, 545);
+    assert(head.trial_start_taken(546) == take546 && head.trial_start_if(fs, id, 546, 644));
+    if take546 {
+        ordinary_short_band_line(fs, v, head, target546, id, 547, 550);
+        assert(head.trial_start_taken(550) == take550 && head.trial_start_if(fs, id, 550, 603));
+    }
+    (if take546 {target550} else {target546}, prepared)
+}
+
 /// Extend the same certificate from the actual PC540 snapshot. PC644
 /// remains the entry to the probe. The direct arms stop at the first return.
 #[verifier::spinoff_prover]
@@ -9443,51 +9541,21 @@ pub(super) proof fn ordinary_short_ones_band(fs: Seq<Function>, bytes: Seq<u8>, 
 {
     ordinary_short_band_code(fs, id, neg);
     let v = path.v;
-    let a = v[first];
     let entry = visit.call + 1;
     let limit = visit.back - 1;
     assert(matches!(v.index(limit).active.kind(fs), Kind::Return | Kind::Finish));
     RowTrace::ordinary_first_shallow(fs, bytes, v, entry);
-    ordinary_proper_scalar_run(fs, bytes, path, first, limit, id, 540, 545);
-    let q545 = first + 5;
-    let band_test = ordinary_short_child_not(fs, bytes, path, q545, limit, neg);
-    band_test.advance(fs, neg);
-    let q546 = q545 + 5;
-    let take546 = v[q546].active.vm.stack.last().value != 0;
-    RowTrace::parse_recover_line_control(fs, bytes, v, q546, limit);
-    let target546 = q546 + 1;
-    let q550 = target546 + 3;
-    let target550 = q550 + 1;
-    let take550 = if take546 {
-        ordinary_proper_scalar_run(fs, bytes, path, target546, limit, id, 547, 550);
-        RowTrace::parse_recover_line_control(fs, bytes, v, q550, limit);
-        v[q550].active.vm.stack.last().value != 0
-    } else { false };
-    let at = Seq::new(645, |pc: int| {
-        if pc < 540 { prefix.code.at[pc] }
-        else if 540 <= pc <= 545 { v[first + pc - 540] }
-        else if pc == 546 { v[q546] }
-        else if take546 && 547 <= pc <= 550 { v[target546 + pc - 547] }
-        else if take546 && take550 && pc == 551 || take546 && !take550 && pc == 603 { v[target550] }
-        else if !take546 && pc == 644 { v[target546] }
-        else { a }
-    });
-    let head = SumPart { at, ready: Seq::new(645, |pc: int| {
-        if pc < 540 { prefix.code.ready[pc] } else { at[pc].active.vm }
-    }) };
-    let prepared = SlotsOnesTrace { code: head, band_test, ..prefix };
-    ordinary_short_band_line(fs, v, head, first, id, 540, 545);
-    assert(head.trial_start_taken(546) == take546 && head.trial_start_if(fs, id, 546, 644));
-    if take546 {
-        ordinary_short_band_line(fs, v, head, target546, id, 547, 550);
-        assert(head.trial_start_taken(550) == take550 && head.trial_start_if(fs, id, 550, 603));
-    }
+    let (arm, prepared) = ordinary_short_band_head(fs, bytes, path, first, limit, id, neg, prefix);
+    let head = prepared.code;
+    let band_test = prepared.band_test;
+    let take546 = head.trial_start_taken(546);
+    let take550 = head.trial_start_taken(550);
     let (next, trace) = if !take546 {
-        (target546, prepared)
+        (arm, prepared)
     } else if take550 {
-        ordinary_short_band_small(fs, bytes, path, target550, limit, id, neg, round, prepared)
+        ordinary_short_band_small(fs, bytes, path, arm, limit, id, neg, round, prepared)
     } else {
-        ordinary_short_band_wide(fs, bytes, path, target550, limit, id, neg, round, prepared)
+        ordinary_short_band_wide(fs, bytes, path, arm, limit, id, neg, round, prepared)
     };
     let code = trace.code;
     ordinary_short_ones_copy_steps(fs, id, head, code, 540, 545);
@@ -9508,11 +9576,7 @@ pub(super) proof fn ordinary_short_ones_band(fs: Seq<Function>, bytes: Seq<u8>, 
         assert(next < limit);
     } else {
         assert(v[next].active.kind(fs) == Return && v[next].callers == v[entry].callers);
-        if next < limit {
-            assert(!matches!(v.index(next).active.kind(fs), Kind::Return | Kind::Finish));
-            assert(false);
-        }
-        assert(next == limit && v[next] == round.exit);
+        ordinary_short_band_return(fs, bytes, v, round, visit, root, finish, next);
     }
     if take546 && !take550 && trace.band_more() {
         assert(trace.wide_band_steps(round, fs, id, neg)) by {
@@ -9523,22 +9587,6 @@ pub(super) proof fn ordinary_short_ones_band(fs: Seq<Function>, bytes: Seq<u8>, 
     assert forall |j: int| first <= j <= next implies
         v[first].callers.len() <= (#[trigger] v[j]).callers.len() by {}
     ordinary_slot_child_context(fs, bytes, v, first, next);
-    if !trace.band_more() {
-        assert forall |j: int| entry <= j <= next implies
-            v[entry].callers.len() <= (#[trigger] v[j]).callers.len() by {}
-        ordinary_slot_child_context(fs, bytes, v, entry, next);
-        let e = v[entry].active.vm;
-        let z = v[next].active.vm;
-        vm_project(fs, bytes, v, next as nat);
-        vm_trace(fs, v, next as nat).nested_progress(fs, bytes, next as nat);
-        assert(v[next].active.linked(fs, v[next].callers, v[0].active));
-        assert(v[visit.call].call(fs, v[entry]));
-        assert(z.frame.base == e.frame.base);
-        assert(step_result::<()>(fs, id as int, z, z, Ok(ReplayProgress::Returned)));
-        assert(z.stack.len() == z.frame.base + 1 && e.stack.len() == e.frame.base);
-        assert(z.stack.take(z.frame.base as int) == e.stack);
-        assert(z.stack =~= e.stack.push(z.stack.last()));
-    }
     (next, trace)
 }
 
