@@ -15958,10 +15958,21 @@ impl ColumnCall {
             &&& c.active.vm.fuel+3 == a.active.vm.fuel
         }),
     {
-        reveal(ColumnCall::steps);
-        self.buffers.advance(fs,parent);
         let a = self.buffers.next;
         let l = a.active.slots;
+        let c = self.caller;
+        assert(self.buffers.steps(fs,parent)
+            && self.read.len() == 2
+            && parse_local(fs,parent,a.active.vm,self.read[0],l,l)
+            && parse_local(fs,parent,self.read[0],self.read[1],l,l)
+            && parse_local(fs,parent,self.read[1],c.active.vm,l,c.active.slots)
+            && c.active.id == parent && c.callers == a.callers && c.heaps == a.heaps
+            && c.call(fs,self.init.at[0])) by {
+            reveal(ColumnCall::steps);
+        }
+        assert(a.active.vm.frame.pc == 18 && l.len() == 36) by {
+            self.buffers.advance(fs,parent);
+        }
         assert(self.read[0].frame.pc == 19 && self.read[0].stack == a.active.vm.stack.push(l[25]));
         assert(self.read[1].frame.pc == 20 && self.read[1].stack == self.read[0].stack.push(l[26]));
         assert(self.caller.active.vm.frame.pc == 21 &&
@@ -16091,13 +16102,18 @@ impl ColumnCall {
             &&& b.heaps == self.body.exit.heaps
         }),
     {
-        reveal(ColumnCall::steps);
         let a = self.buffers.start;
         let b = self.next;
         let s = a.active.vm.stack;
         let c = self.caller;
         let r = self.resumed;
         let e = self.body.exit;
+        assert(e.resume(fs,r)
+            && r.moved(fs,seq![],b,self.dropped)
+            && crate::procedure::data_effect(r.active.kind(fs),PRIMITIVES@,r.active.vm.frame.base,
+                r.active.vm.stack,r.active.vm.fuel,self.dropped.stack,self.dropped.fuel)) by {
+            reveal(ColumnCall::steps);
+        }
         assert(e.callers.last() == c.active && e.callers.drop_last() == a.callers);
         assert(r.active.vm.frame.pc == 22 && r.active.vm.stack == s.push(arg(0)));
         assert(r.active.kind(fs) == Kind::Op(22));
