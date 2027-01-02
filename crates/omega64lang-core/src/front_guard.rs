@@ -66853,6 +66853,26 @@ impl SlotsOnesTrace {
     }
 
     #[verifier::spinoff_prover]
+    proof fn gap_input(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+        requires slots_ones_code(fs,id,neg,used),self.gap_steps(r,fs,id,neg),
+            self.code.at[420].active.vm.frame.pc == 420,self.code.at[420].active.slots.len() == 19,
+        ensures ({
+            let v = self.code.at[420].active;
+            let w = self.code.at[424].active;
+            &&& w.vm.frame.pc == 424 && w.vm.stack == v.vm.stack
+            &&& w.slots == v.slots.update(15,w.slots[15])
+            &&& w.slots[15].value == v.slots[2].value.wrapping_add(v.slots[4].value)
+            &&& w.vm.fuel + 7 == v.vm.fuel
+        }),
+    {
+        self.op(fs,id,neg,used,420);
+        self.op(fs,id,neg,used,421);
+        self.op(fs,id,neg,used,422);
+        self.op(fs,id,neg,used,423);
+        assert(ext_equal(self.code.at[424].active.vm.stack,self.code.at[420].active.vm.stack));
+    }
+
+    #[verifier::spinoff_prover]
     proof fn gap_value(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize,used:usize)
         requires slots_ones_code(fs,id,neg,used),self.gap_steps(r,fs,id,neg),
             self.code.at[420].active.vm.frame.pc == 420,self.code.at[420].active.slots.len() == 19,
@@ -66870,11 +66890,7 @@ impl SlotsOnesTrace {
     {
         let z = self.code.at;
         let s = z[420].active.vm.stack;
-        self.op(fs,id,neg,used,420);
-        self.op(fs,id,neg,used,421);
-        self.op(fs,id,neg,used,422);
-        self.op(fs,id,neg,used,423);
-        assert(ext_equal(z[424].active.vm.stack,s));
+        self.gap_input(r,fs,id,neg,used);
         self.op(fs,id,neg,used,424);
         self.op(fs,id,neg,used,425);
         self.op(fs,id,neg,used,426);
