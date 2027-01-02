@@ -10498,6 +10498,59 @@ proof fn ordinary_line_project_visit(
     (turns, answers, extended)
 }
 
+// Calls may change the saved frames, but a visit with no buffer operation
+// keeps the original heap history through its last point.
+#[verifier::spinoff_prover]
+proof fn ordinary_readonly_projection(
+    fs: Seq<Function>, bytes: Seq<u8>, w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath,
+    visit: Seq<ModeMachine>,
+) -> (out: (Seq<ModeMachine>, Seq<ModeAnswer>, DrivePath))
+    requires 121 <= w.len() && w.len() == o.len()+1 && path.v.len() == w.len(),
+        ordinary_after_second_mode(fs, bytes, w, o, 5, o.len() as int),
+        mode_zero_parse_prefix(fs, bytes, w, path), visit.len() > 0 && visit[0] == w.last(),
+        forall |i: int| 0 <= i < visit.len()-1 ==> #[trigger] mode_turn(fs, bytes, visit[i], visit[i+1], moved()),
+        forall |i: int| 0 <= i < visit.len()-1 ==> ({
+            let a = #[trigger] visit[i];
+            &&& a.id < fs.len() && a.vm.frame.pc < fs[a.id as int].code@.len()
+            &&& projected_parse_kind(fs, bytes, a)
+            &&& !buffer_kind(fs[a.id as int].code@[a.vm.frame.pc as int].kind)
+            &&& projected_buffer_growth(fs[a.id as int].code@[a.vm.frame.pc as int].kind, a.vm.stack) == 0
+        }),
+    ensures ({
+        let (turns, answers, extended) = out;
+        let j = w.len()-1;
+        &&& turns.len() == j+visit.len() && answers.len()+1 == turns.len()
+        &&& turns.take(w.len() as int) == w && answers.take(o.len() as int) == o
+        &&& turns.subrange(j, turns.len() as int) == visit && turns.last() == visit.last()
+        &&& ordinary_after_second_mode(fs, bytes, turns, answers, 5, answers.len() as int)
+        &&& mode_zero_parse_prefix(fs, bytes, turns, extended)
+        &&& extended.follows(path) && extended.v.len() == turns.len() && extended.seg.len() == turns.len()
+        &&& extended.v.last().heaps == path.v.last().heaps
+        &&& extended.v.last().active.id == visit.last().id
+        &&& extended.v.last().active.vm == visit.last().vm && extended.seg.last() == visit.last().segment
+    }),
+{
+    ordinary_parse_path_heap(fs, bytes, w, path);
+    let j = w.len()-1;
+    let (turns, answers) = ordinary_parse_append_visit(fs, bytes, w, o, visit);
+    ordinary_parse_keep_prefix(fs, bytes, turns, path);
+    ordinary_line_visit_sites(fs, bytes, turns, answers, visit, j);
+    let extended = mode_zero_parse_project_guard(fs, bytes, turns, answers, path, (visit.len()-1) as nat);
+    let v = extended.v;
+    let end = v.len()-1;
+    assert(turns.last() == visit.last()) by {
+        assert(turns.subrange(j, turns.len() as int)[visit.len()-1] == visit.last());
+    }
+    assert(v[j] == path.v.last());
+    assert forall |i: int| j <= i < end implies !buffer_kind((#[trigger] v[i]).active.kind(fs)) by {
+        ordinary_line_project_record_at(fs, bytes, turns, extended, i);
+        assert(turns[i] == visit[i-j]);
+    }
+    ordinary_parse_count_history(fs, bytes, v, j, end);
+    ordinary_parse_path_heap(fs, bytes, turns, extended);
+    (turns, answers, extended)
+}
+
 // Translate the local receipt indexes to their positions in the whole path.
 #[verifier::spinoff_prover]
 proof fn ordinary_line_visit_sites(
@@ -11733,38 +11786,20 @@ proof fn ordinary_fields_argument_path(
 {
     ordinary_zero_fields_code(fs, parse, line, fields, row);
     ordinary_parse_path_heap(fs, bytes, w, path);
-    reveal(mode_zero_parse_prefix);
-    reveal(projected_launch);
-    let j = w.len()-1;
     let a = w.last();
     let visit = ordinary_fields_argument_turns(fs, bytes, a, path.v.last().heaps,
         parse, line, fields, row, fuel);
-    let (turns, answers) = ordinary_parse_append_visit(fs, bytes, w, o, visit);
-    ordinary_parse_keep_prefix(fs, bytes, turns, path);
-    assert(guard_turns(fs, bytes, turns, answers, j, 5)) by {
-        assert forall |i: int| j <= i < j+5 implies ({
-            let x = #[trigger] turns[i];
-            &&& turned(fs, bytes, turns, answers, i) && answers[i] == moved()
-            &&& x.id < fs.len() && x.vm.frame.pc < fs[x.id as int].code@.len()
-            &&& projected_parse_kind(fs, bytes, x)
-            &&& projected_buffer_growth(fs[x.id as int].code@[x.vm.frame.pc as int].kind, x.vm.stack) == 0
-        }) by {
-            assert(turns.subrange(j, j+6)[i-j] == visit[i-j] && turns[i] == visit[i-j]);
-            ordinary_parse_turn_at(fs, bytes, turns, answers, i, j+5);
-            let k = fs[parse as int].code@[turns[i].vm.frame.pc as int].kind;
-            assert(k is Local);
-        }
+    assert forall |i: int| 0 <= i < 5 implies ({
+        let x = #[trigger] visit[i];
+        &&& x.id < fs.len() && x.vm.frame.pc < fs[x.id as int].code@.len()
+        &&& projected_parse_kind(fs, bytes, x)
+        &&& !buffer_kind(fs[x.id as int].code@[x.vm.frame.pc as int].kind)
+        &&& projected_buffer_growth(fs[x.id as int].code@[x.vm.frame.pc as int].kind, x.vm.stack) == 0
+    }) by {
+        assert(fs[parse as int].code@[20+i].kind is Local);
     }
-    let extended = mode_zero_parse_project_guard(fs, bytes, turns, answers, path, 5);
-    let v = extended.v;
-    assert(v[j] == path.v.last() && turns.last() == visit[5]) by {
-        assert(turns.subrange(j, j+6)[5] == visit[5]);
-    }
-    assert forall |i: int| j <= i < j+5 implies !buffer_kind((#[trigger] v[i]).active.kind(fs)) by {
-        assert(turns[i] == visit[i-j] && v[i] == turns[i].launch_point(v[i].heaps));
-        assert(v[i].active.kind(fs) is Local);
-    }
-    ordinary_parse_count_history(fs, bytes, v, j, j+5);
+    let (turns, answers, extended) = ordinary_readonly_projection(fs, bytes, w, o, path, visit);
+    assert(visit.last() == visit[5]);
     (turns, answers, extended)
 }
 
@@ -14982,26 +15017,20 @@ pub(crate) proof fn ordinary_width_between_not_path(
     assert forall |k: int| 0 <= k < 5 implies #[trigger] mode_turn(fs, bytes, visit[k], visit[k+1], moved()) by {
         assert(k == 0 || k == 1 || k == 2 || k == 3 || k == 4);
     }
-    let (turns, answers) = ordinary_parse_append_visit(fs, bytes, w, o, visit);
-    let j = w.len()-1;
-    ordinary_parse_keep_prefix(fs, bytes, turns, path);
     assert forall |k: int| 0 <= k < 5 implies ({
         let state = #[trigger] visit[k];
         &&& state.id < fs.len() && state.vm.frame.pc < fs[state.id as int].code@.len()
         &&& projected_parse_kind(fs, bytes, state)
+        &&& !buffer_kind(fs[state.id as int].code@[state.vm.frame.pc as int].kind)
         &&& projected_buffer_growth(fs[state.id as int].code@[state.vm.frame.pc as int].kind, state.vm.stack) == 0
     }) by { assert(k == 0 || k == 1 || k == 2 || k == 3 || k == 4); };
-    ordinary_line_visit_sites(fs, bytes, turns, answers, visit, j);
-    let extended = mode_zero_parse_project_guard(fs, bytes, turns, answers, path, 5);
+    let (turns, answers, extended) = ordinary_readonly_projection(fs, bytes, w, o, path, visit);
+    let j = w.len()-1;
     assert(visit.len() == 6 && visit[5] == body[4]);
     assert(turns.subrange(j, turns.len() as int)[5] == turns[j+5]);
     assert(turns.last() == turns[j+5] && turns[j+5] == body[4]);
     ordinary_width_between_not_depth(turns, j, a, body);
     assert(a.vm.stack.take(a.vm.stack.len()-1) =~= a.vm.stack.drop_last());
-    ordinary_line_project_record_at(fs, bytes, turns, extended, j+5);
-    reveal(mode_zero_parse_prefix);
-    assert(extended.v.last() == extended.v[j+5]);
-    ordinary_parse_count_history(fs, bytes, extended.v, j, j+5);
     (turns, answers, extended)
 }
 
@@ -15857,26 +15886,7 @@ pub(crate) proof fn ordinary_row_name_guard_path(
             assert(visit[i] == body[i-1]);
         }
     }
-    let j = w.len()-1;
-    let (turns, answers) = ordinary_parse_append_visit(fs, bytes, w, o, visit);
-    ordinary_parse_keep_prefix(fs, bytes, turns, path);
-    ordinary_line_visit_sites(fs, bytes, turns, answers, visit, j);
-    let extended = mode_zero_parse_project_guard(fs, bytes, turns, answers, path, 6);
-    let v = extended.v;
-    ordinary_line_project_record_at(fs, bytes, turns, extended, j+6);
-    assert forall |i: int| j <= i < j+6 implies (#[trigger] v[i+1]).heaps == v[i].heaps by {
-        ordinary_line_project_record_at(fs, bytes, turns, extended, i);
-        assert(turns[i] == visit[i-j]);
-        reveal(ModeMachine::launch_point);
-        reveal(mode_zero_parse_prefix);
-        RowTrace::launch_vm_step(fs, bytes, v, i);
-        assert(!buffer_kind(v[i].active.kind(fs)));
-        ordinary_parse_guard_heap_step(fs, bytes, v[i], v[i+1]);
-    }
-    assert(v[j] == path.v.last());
-    assert(v[j+1].heaps == heaps && v[j+2].heaps == heaps && v[j+3].heaps == heaps
-        && v[j+4].heaps == heaps && v[j+5].heaps == heaps && v[j+6].heaps == heaps);
-    (turns, answers, extended)
+    ordinary_readonly_projection(fs, bytes, w, o, path, visit)
 }
 
 // Extend the original PC17 with the measured argument intake.
