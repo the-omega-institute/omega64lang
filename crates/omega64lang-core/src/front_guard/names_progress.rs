@@ -516,14 +516,16 @@ pub(super) open spec fn length_result(p: Plain) -> Turn {
     }
 }
 
-proof fn check_length(fs: Seq<Function>, bytes: Seq<u8>, p: Plain)
+#[verifier::spinoff_prover]
+proof fn check_length_test(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (c: Plain)
     requires render_genesis_code(fs, bytes, p.id), super::neg_code(fs, 0),
         fs[p.id as int].code@[3].kind == Kind::Local(Local::Set(4)),
         p.pc == 3, p.l.len() == 12, 0 < p.id, p.depth < 128,
         p.x == Words::Put(42, Box::new(Words::Empty)),
         42 < p.h.len() < u64::MAX, p.h[2].len() <= u64::MAX,
-    ensures p.run(fs, bytes, if p.h[2].len() == GENESIS_BYTES { 11 } else { 13 }) == length_result(p),
-        p.leads(fs, bytes, length_result(p)),
+    ensures p.run(fs, bytes, 10) == Turn::Go(c),
+        c == (Plain { pc: 9, l: p.l.update(4, 42), paid: p.paid + 17,
+            x: Words::Put(bit(p.h[2].len() != GENESIS_BYTES), Box::new(Words::Empty)), ..p }),
 {
     reveal(render_genesis_code);
     let e = Words::Empty;
@@ -537,11 +539,26 @@ proof fn check_length(fs: Seq<Function>, bytes: Seq<u8>, p: Plain)
         reveal_with_fuel(top, 2);
         reveal_with_fuel(Plain::run, 6);
     }
-    let tail: nat = if same { 1 } else { 3 };
+    b.chain(fs, bytes, 5, c, 0);
+    a.chain(fs, bytes, 3, b, 5);
+    p.chain(fs, bytes, 2, a, 8);
+    c
+}
+
+proof fn check_length(fs: Seq<Function>, bytes: Seq<u8>, p: Plain)
+    requires render_genesis_code(fs, bytes, p.id), super::neg_code(fs, 0),
+        fs[p.id as int].code@[3].kind == Kind::Local(Local::Set(4)),
+        p.pc == 3, p.l.len() == 12, 0 < p.id, p.depth < 128,
+        p.x == Words::Put(42, Box::new(Words::Empty)),
+        42 < p.h.len() < u64::MAX, p.h[2].len() <= u64::MAX,
+    ensures p.run(fs, bytes, if p.h[2].len() == GENESIS_BYTES { 11 } else { 13 }) == length_result(p),
+        p.leads(fs, bytes, length_result(p)),
+{
+    reveal(render_genesis_code);
+    let c = check_length_test(fs, bytes, p);
+    let tail: nat = if p.h[2].len() == GENESIS_BYTES { 1 } else { 3 };
     assert(c.run(fs, bytes, tail) == length_result(p)) by { reveal_with_fuel(Plain::run, 4); }
-    b.chain(fs, bytes, 5, c, tail);
-    a.chain(fs, bytes, 3, b, 5 + tail);
-    p.chain(fs, bytes, 2, a, 8 + tail);
+    p.chain(fs, bytes, 10, c, tail);
     assert(p.run(fs, bytes, 10 + tail) == length_result(p));
 }
 }
