@@ -12378,6 +12378,51 @@ proof fn ordinary_short_mixed_gate(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<Row
     assert(v[q919+1].active.kind(fs) == L(Get(0)));
 }
 
+#[verifier::spinoff_prover]
+proof fn ordinary_short_mixed_arguments(fs: Seq<Function>, id: usize, neg: usize, code: SumPart, e: RowPoint)
+    requires mixed_code(fs,id,neg), code.at.len() == 985,
+        code.at[916].active.vm.frame.pc == 916, code.at[916].active.slots.len() == 19,
+        code.steps(fs,id,916,919), code.trial_start_if(fs,id,919,923),
+        !code.trial_start_taken(919), code.steps(fs,id,923,930),
+        code.at[930].call(fs,e),
+    ensures ({
+        let a = code.at[916].active;
+        let l = a.slots;
+        &&& e.active.id == mixed_id(fs,id) && e.active.vm.frame.pc == 0 && e.active.slots.len() == 13
+        &&& e.active.slots.take(7) == seq![l[0],l[1],l[2],l[13],l[17],l[5],l[14]]
+        &&& e.active.vm.stack == a.vm.stack
+    }),
+{
+    reveal(mixed_code);
+    reveal(SumPart::steps);
+    let at = code.at;
+    let a = at[916];
+    code.execute(fs,id,916,L(Push(1)));
+    code.execute(fs,id,917,L(Get(3)));
+    code.execute(fs,id,918,Op(11));
+    assert(at[923].active.vm.stack =~= a.active.vm.stack);
+    assert(at[923].active.slots == a.active.slots);
+    code.execute(fs,id,923,L(Get(0)));
+    code.execute(fs,id,924,L(Get(1)));
+    code.execute(fs,id,925,L(Get(2)));
+    code.execute(fs,id,926,L(Get(13)));
+    code.execute(fs,id,927,L(Get(17)));
+    code.execute(fs,id,928,L(Get(5)));
+    code.execute(fs,id,929,L(Get(14)));
+    let l = a.active.slots;
+    let args = seq![l[0],l[1],l[2],l[13],l[17],l[5],l[14]];
+    assert(at[930].active.vm.stack =~= a.active.vm.stack + args);
+    assert(e.active.id == mixed_id(fs,id) && e.active.slots.len() == 13);
+    assert(e.active.vm.frame.base == a.active.vm.stack.len());
+    assert(e.active.vm.stack =~= a.active.vm.stack);
+    assert forall |i: int| 0 <= i < 7 implies e.active.slots.take(7)[i] == args[i] by {
+        let base = e.active.vm.frame.base as int;
+        assert(e.active.slots[i] == at[930].active.vm.stack[base+i]);
+        assert(at[930].active.vm.stack[base+i] == args[i]);
+    }
+    assert(e.active.slots.take(7) =~= args);
+}
+
 /// Attach the PC930 call and its first resume to the PC916 arm of this visit.
 #[verifier::spinoff_prover]
 proof fn ordinary_short_mixed_parent(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
@@ -12472,32 +12517,8 @@ proof fn ordinary_short_mixed_parent(fs: Seq<Function>, bytes: Seq<u8>, path: Dr
     assert(code.steps(fs,id,916,919) && code.trial_start_if(fs,id,919,923));
     assert(!code.trial_start_taken(919) && code.steps(fs,id,923,930));
 
-    code.execute(fs,id,916,L(Push(1)));
-    code.execute(fs,id,917,L(Get(3)));
-    code.execute(fs,id,918,Op(11));
-    assert(at[923].active.vm.stack =~= a.active.vm.stack);
-    assert(at[923].active.slots == a.active.slots);
-    code.execute(fs,id,923,L(Get(0)));
-    code.execute(fs,id,924,L(Get(1)));
-    code.execute(fs,id,925,L(Get(2)));
-    code.execute(fs,id,926,L(Get(13)));
-    code.execute(fs,id,927,L(Get(17)));
-    code.execute(fs,id,928,L(Get(5)));
-    code.execute(fs,id,929,L(Get(14)));
-    let l = a.active.slots;
-    let args = seq![l[0],l[1],l[2],l[13],l[17],l[5],l[14]];
-    assert(at[930].active.vm.stack =~= a.active.vm.stack + args);
     let e = v[call+1];
-    assert(v[call].call(fs,e));
-    assert(e.active.id == mixed_id(fs,id) && e.active.slots.len() == 13);
-    assert(e.active.vm.frame.base == a.active.vm.stack.len());
-    assert(e.active.vm.stack =~= a.active.vm.stack);
-    assert forall |i: int| 0 <= i < 7 implies e.active.slots.take(7)[i] == args[i] by {
-        let base = e.active.vm.frame.base as int;
-        assert(e.active.slots[i] == v[call].active.vm.stack[base+i]);
-        assert(v[call].active.vm.stack[base+i] == args[i]);
-    }
-    assert(e.active.slots.take(7) =~= args);
+    ordinary_short_mixed_arguments(fs,id,neg,code,e);
     assert(ordinary_short_mixed_parent_steps(fs,id,code,e,v[back-1],round));
     (call,code)
 }
