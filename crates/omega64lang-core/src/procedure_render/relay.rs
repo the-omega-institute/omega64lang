@@ -1747,16 +1747,20 @@ pub closed spec fn audit_path(fs:Seq<Function>,bytes:Seq<u8>,rust:Seq<u8>,split:
         && p.budget==500000000 && render::root_outcome(fs,bytes,files,p,end,Ok(seal))
 }
 
-// The successful audit and host projection concern the same complete file.
+// Both audit entry points supply a successful preparation and comparison
+// on the same complete file. Interpret the audit's selected path.
 #[verifier::spinoff_prover]
-fn from_audit<'a,E,C:FnOnce(&'a [u8])->Result<render::RuntimeRun,E>>(fs:&[Function],bytes:&[u8],end:&ReplayStart,
+fn from_audit<'a,E,Args,C:FnWithRequiresEnsures<Args,Result<render::RuntimeRun,E>>>(
+        fs:&[Function],bytes:&[u8],end:&ReplayStart,
         Ghost(rust):Ghost<Seq<u8>>,Ghost(split):Ghost<usize>,Ghost(nodes):Ghost<Seq<u8>>,
-        Ghost(seal):Ghost<Option<Seal>>,Ghost(check):Ghost<C>)->(machine:H)
+        Ghost(seal):Ghost<Option<Seal>>,Ghost(check):Ghost<C>,
+        Ghost(arguments):Ghost<spec_fn(&'a [u8])->Args>,
+        Ghost(prepared):Ghost<spec_fn(Seq<u8>,render::RuntimeRun)->bool>)->(machine:H)
     requires bytes@.len()<=524288,
         render::audited(fs@,bytes@,rust,split,nodes,500000000,*end,seal),
-        render::runtime_checked(rust,split,check),
+        render::runtime_checked_by(rust,split,check,arguments,prepared),
     ensures
-        render::runtime_checked(rust,split,check),
+        render::runtime_checked_by(rust,split,check,arguments,prepared),
         machine.fault==0,machine.mode==3,machine.stack@.len()==0,
         machine.files.view().rust==Some(rust),machine.files.view().nodes==Some(nodes),
         matched(&machine,&end.heap),machine.fuel==end.fuel,
