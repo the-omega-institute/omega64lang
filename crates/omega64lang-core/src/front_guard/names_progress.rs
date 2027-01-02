@@ -2919,14 +2919,16 @@ proof fn find_scan(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, list: u64, word:
     q
 }
 
-/// The final loop test is paid even for an empty list.
-pub(super) proof fn find_call(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, list: u64, word: u64)
-    requires calls(fs,p,6), find_code(fs), absent(p.h,list,word),
+/// Both searches enter the same two-argument call before selecting a scan.
+#[verifier::spinoff_prover]
+proof fn find_enter(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, list: u64, word: u64)
+    -> (a: Plain)
+    requires calls(fs,p,6), find_code(fs),
         p.x == Words::Put(word,Box::new(Words::Put(list,Box::new(Words::Empty)))),
-    ensures p.run(fs,bytes,17*p.h[list as int].len()+10) == Turn::Go(
-        gave(p,p.h[list as int].len() as u64,Words::Empty,p.paid+14+30*p.h[list as int].len())),
-        p.leads(fs,bytes,Turn::Go(gave(p,p.h[list as int].len() as u64,Words::Empty,
-        p.paid+14+30*p.h[list as int].len()))),
+    ensures p.run(fs,bytes,1) == Turn::Go(a),
+        a == (Plain { id: 6, pc: 0, l: seq![list,word,0u64], x: Words::Empty, depth: p.depth+1,
+            rest: Frames::Above { id: p.id, pc: p.pc, x: Words::Empty, l: p.l, rest: Box::new(p.rest) },
+            paid: p.paid+2, ..p }),
 {
     let e = Words::Empty;
     let rest = Frames::Above { id: p.id, pc: p.pc, x: e, l: p.l, rest: Box::new(p.rest) };
@@ -2937,6 +2939,20 @@ pub(super) proof fn find_call(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, list:
         reveal_with_fuel(Plain::run,2);
         assert(ext_equal(a.l,p.turn(fs,bytes)->Go_0.l));
     }
+    a
+}
+
+/// The final loop test is paid even for an empty list.
+pub(super) proof fn find_call(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, list: u64, word: u64)
+    requires calls(fs,p,6), find_code(fs), absent(p.h,list,word),
+        p.x == Words::Put(word,Box::new(Words::Put(list,Box::new(Words::Empty)))),
+    ensures p.run(fs,bytes,17*p.h[list as int].len()+10) == Turn::Go(
+        gave(p,p.h[list as int].len() as u64,Words::Empty,p.paid+14+30*p.h[list as int].len())),
+        p.leads(fs,bytes,Turn::Go(gave(p,p.h[list as int].len() as u64,Words::Empty,
+        p.paid+14+30*p.h[list as int].len()))),
+{
+    let e = Words::Empty;
+    let a = find_enter(fs,bytes,p,list,word);
     let b = find_scan(fs,bytes,a,list,word,0);
     let q = gave(p,p.h[list as int].len() as u64,e,b.paid+1);
     assert(b.run(fs,bytes,2) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,3); }
@@ -5037,14 +5053,7 @@ proof fn read_key_hit(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, list: u64, wo
     ensures p.run(fs,bytes,(15+17*j) as nat) == Turn::Go(gave(p,j,Words::Empty,p.paid+26+30*j)),
 {
     let e = Words::Empty;
-    let rest = Frames::Above { id: p.id, pc: p.pc, x: e, l: p.l, rest: Box::new(p.rest) };
-    let a = Plain { id: 6, pc: 0, l: seq![list,word,0u64], x: e, depth: p.depth+1, rest,
-        paid: p.paid+2, ..p };
-    assert(p.run(fs,bytes,1) == Turn::Go(a)) by {
-        reveal_with_fuel(top,3);
-        reveal_with_fuel(Plain::run,2);
-        assert(ext_equal(a.l,p.turn(fs,bytes)->Go_0.l));
-    }
+    let a = find_enter(fs,bytes,p,list,word);
     let d = read_key_scan(fs,bytes,a,list,word,0,j);
     let q = gave(p,j,e,d.paid+1);
     assert(d.run(fs,bytes,2) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,3); }
