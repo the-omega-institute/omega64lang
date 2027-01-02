@@ -3261,11 +3261,9 @@ pub(super) proof fn identifier_call(fs: Seq<Function>, bytes: Seq<u8>, w: Parser
     b.chain(fs,bytes,x,c,y+z+1);
     a.chain(fs,bytes,35,b,x+y+z+1);
     p.chain(fs,bytes,1,a,x+y+z+36);
-    d.follow(fs,bytes,f,Turn::Go(q));
-    c.follow(fs,bytes,d,Turn::Go(q));
-    b.follow(fs,bytes,c,Turn::Go(q));
-    a.follow(fs,bytes,b,Turn::Go(q));
-    p.follow(fs,bytes,a,Turn::Go(q));
+    // The exact run already witnesses reachability.
+    assert(p.run(fs,bytes,identifier_steps(p.h,word,ins,syntax)) == Turn::Go(q));
+    assert(p.leads(fs,bytes,Turn::Go(q)));
 }
 }
 
