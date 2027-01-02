@@ -2995,6 +2995,22 @@ pub enum RuntimePreparationFault<E> {
     Sections(RuntimeSectionFault<E>, Vec<RuntimeMark>, [String; 14]),
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+#[verifier::prophetic]
+pub open spec fn prepared_run<'a, E, A, P, F>(
+    prefix: Seq<u8>, run: RuntimeRun, approve: A, project: P, make_run: F,
+) -> bool
+where
+    A: FnOnce(&'a [u8], (usize, usize), &[RuntimeMark]) -> Result<[String; 14], E>,
+    P: FnOnce() -> Result<(String, String), E>,
+    F: FnOnce(usize, &str, &str) -> Result<(usize, Vec<u8>), E>,
+{
+    runtime_prepared(prefix, run, approve, project)
+        && runtime_constructor_projected(prefix, run, project, make_run)
+}
+}
+
 /// Prepare the original runtime on the exact slice supplied by the audit.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires read_reference.requires((prefix,)),
@@ -3004,8 +3020,7 @@ pub enum RuntimePreparationFault<E> {
         forall |line: usize, publication: &str, launch: &str|
             #[trigger] make_run.requires((line, publication, launch)),
     ensures match out {
-        Ok(run) => runtime_prepared(prefix@, run, approve, project)
-            && runtime_constructor_projected(prefix@, run, project, make_run),
+        Ok(run) => prepared_run(prefix@, run, approve, project, make_run),
         Err(_) => true,
     },
 ))]
@@ -3154,8 +3169,7 @@ pub fn audit_with_runtime<'a, O: ReplayObserver, E, C: FnOnce(&'a [u8]) -> Resul
             &&& audited(fs@, bytes@, rust@, split, nodes@, budget, root, seal)
             &&& split <= rust.len()
             &&& exists |run: RuntimeRun| #[trigger]
-                runtime_prepared(rust@.take(split as int), run, approve, project)
-                && runtime_constructor_projected(rust@.take(split as int), run, project, make_run)
+                prepared_run(rust@.take(split as int), run, approve, project, make_run)
                 && runtime_run_matches(rust@, split, rust@.take(split as int), run)
                 && audited_native_entry(fs@, bytes@, rust@, split, nodes@, root.id, run, approve, project)
                 && audited_native_load_sites(rust@, split, run, approve, project)
@@ -3188,7 +3202,19 @@ where
         Err(e) => return Err(RuntimeAuditError::Core(e)),
     };
     let prefix = &rust[..split];
-    let run = match prepare_runtime(prefix, read_reference, approve, project, make_run) {
+    #[cfg(verus_keep_ghost)]
+    let constructor: Ghost<F> = verus_exec_expr!(Ghost(make_run));
+    let prepare = |input: &'a [u8]| {
+        #[cfg(verus_keep_ghost)]
+        vstd::prelude::ensures(|out: Result<RuntimeRun, RuntimePreparationFault<E>>| [
+            match out {
+                Ok(run) => prepared_run(input.view(), run, approve, project, constructor.view()),
+                Err(_) => true,
+            }
+        ]);
+        prepare_runtime(input, read_reference, approve, project, make_run)
+    };
+    let run = match prepare(prefix) {
         Ok(run) => run,
         Err(RuntimePreparationFault::Sections(RuntimeSectionFault::Run(run, first), _, _)) =>
             return Err(RuntimeAuditError::Run(run, first)),
@@ -3205,6 +3231,8 @@ where
             prefix@.subrange(run.start as int, prefix.len() as int),
         ));
         assert(runtime_run_matches(rust@, split, prefix@, run));
+        assert(prepare.ensures((prefix,), Ok(run)));
+        assert(runtime_checked(rust@, split, prepare));
         assert(fs.len() <= usize::MAX);
         audited_native_entry_witness(fs@, bytes@, rust@, split, nodes@, budget, root, seal, run, approve, project);
         if bytes@.len() <= 524288 && budget == 500000000 {
