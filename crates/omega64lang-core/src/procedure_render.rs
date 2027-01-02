@@ -862,7 +862,7 @@ pub(crate) proof fn indexed_ordinary_main_call(fs: Seq<Function>, bytes: Seq<u8>
 {
     let q = v[115];
     let r = v[116];
-    assert(q.vm_step(fs, bytes, r));
+    crate::front_guard::RowTrace::launch_vm_step(fs, bytes, v, 115);
     flow::prove_action(fs, bytes, q, r);
     entry_done_proof(fs, bytes, files, q, r);
     let slots = values(r.active.slots);

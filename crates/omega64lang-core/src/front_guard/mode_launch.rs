@@ -12662,7 +12662,12 @@ pub(crate) proof fn ordinary_zero_fields_path(
     let a = w.last();
     let visit = ordinary_zero_fields_visit(fs, bytes, parse, line, fields, row, a, path.v.last().heaps,
         steps, heap, compared, next, equal, condition);
-    let (turns, answers, extended) = ordinary_line_project_visit(fs, bytes, w, o, path, visit);
+    // The fields call saves a caller and restores it at the last point.
+    let (turns, answers) = ordinary_parse_append_visit(fs, bytes, w, o, visit);
+    ordinary_parse_keep_prefix(fs, bytes, turns, path);
+    ordinary_line_visit_sites(fs, bytes, turns, answers, visit, j);
+    let extended = mode_zero_parse_project_guard(fs, bytes, turns, answers, path, 11);
+    ordinary_line_project_record_at(fs, bytes, turns, extended, j);
     ordinary_zero_fields_code(fs, parse, line, fields, row);
     ordinary_zero_fields_project_visit(fs, bytes, parse, fields, turns, extended, j, visit);
     assert(turns.last() == visit[11]);

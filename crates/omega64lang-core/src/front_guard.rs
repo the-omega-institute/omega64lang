@@ -47654,6 +47654,7 @@ impl RowTrace {
         self.read_table(fs,bytes,t,j+1,6);
         let len = self.points[j+2];
         assert(len.heaps == z.heaps && len.active.vm.stack.len() == len.active.vm.frame.base+1);
+        self.ordinary(fs,bytes,t,j+2);
         self.pad_len(fs,bytes,t,j+2);
         assert(self.edge(fs,bytes,j+2) && len.moved(fs,bytes,self.points[j+3],self.ready[j+2]));
         assert(self.points[j+3].active.vm.stack.last().value == 0);

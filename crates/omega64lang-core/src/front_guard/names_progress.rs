@@ -117,11 +117,23 @@ proof fn name_pushed(fs: Seq<Function>, bytes: Seq<u8>, id: usize, old: Seq<Seq<
     p.follow(fs, bytes, a, Turn::Go(q));
     let t = q.h[n as int];
     assert(t == p.h[n as int].push(v));
+    assert(v as int == n + 1 + i);
+    assert(q.h.len() == n + 1 + (i + 1) && t.len() == i + 1);
     assert forall |j: int| 0 <= j < i + 1 implies (#[trigger] t[j]) == n + 1 + j
         && q.h[n + 1 + j] == cells(names()[j]) by {
-        if j < i { assert(p.h[n as int][j] == n + 1 + j); }
+        let handle = n + 1 + j;
+        assert(q.h[handle] == a.h[handle]);
+        if j < i {
+            assert(t[j] == p.h[n as int][j]);
+            assert(p.h[n as int][j] == handle);
+            assert(a.h[handle] == p.h[handle]);
+        } else {
+            assert(j == i);
+            assert(t[j] == v && a.h[handle] == cells(word));
+        }
     }
     assert forall |j: int| 0 <= j < n implies #[trigger] q.h[j] == old[j] by { assert(p.h[j] == old[j]); }
+    assert(listed(old, q.h, i + 1));
     q
 }
 
